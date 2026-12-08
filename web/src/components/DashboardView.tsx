@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  BarChart3,
   CheckCircle2,
   ChevronDown,
   Cloud,
@@ -93,7 +94,15 @@ function smoothPath(points: { x: number; y: number }[]): string {
   return d
 }
 
-function TrafficSparkline({ servers, trend }: { servers: Server[]; trend?: TrafficTrend }) {
+function TrafficSparkline({
+  servers,
+  trend,
+  onAnalyze,
+}: {
+  servers: Server[]
+  trend?: TrafficTrend
+  onAnalyze?: () => void
+}) {
   const hasRealTrend = Boolean(trend && trend.points.length >= 2)
   const { usagePath, areaPath, thresholdPath } = useMemo(() => {
     const W = 600
@@ -202,6 +211,11 @@ function TrafficSparkline({ servers, trend }: { servers: Server[]; trend?: Traff
             {hasRealTrend && trend ? ` ${trend.threshold_pct.toFixed(0)}%` : ''}
           </span>
           <span>{hasRealTrend ? '实测采样' : '实时'}</span>
+          {onAnalyze && servers.length > 0 && (
+            <button type="button" className="ink-analyze-btn" onClick={onAnalyze}>
+              <BarChart3 size={11} /> 流量分析
+            </button>
+          )}
         </span>
       </div>
     </div>
@@ -374,7 +388,8 @@ export default function DashboardView({
                 <button
                   type="button"
                   className="ink-top-highlight"
-                  onClick={() => onNavigate('servers')}
+                  title="打开该实例的账期流量分析抽屉"
+                  onClick={() => setHistoryServer(telemetry.topServer)}
                 >
                   <span>流量最高</span>
                   <strong>{telemetry.topServer.label}</strong>
@@ -406,7 +421,15 @@ export default function DashboardView({
             </div>
 
             {/* 双线面积曲线（近 24 小时真实采样走势 vs 停机阈值） */}
-            <TrafficSparkline servers={servers} trend={overview.traffic_trend} />
+            <TrafficSparkline
+              servers={servers}
+              trend={overview.traffic_trend}
+              onAnalyze={
+                servers.length > 0
+                  ? () => setHistoryServer(telemetry.topServer ?? servers[0])
+                  : undefined
+              }
+            />
 
             {/* 四栏细竖线分割汇总 <dl> */}
             <dl className="ink-summary">
@@ -519,6 +542,15 @@ export default function DashboardView({
                 onClick={() => setSelectedRegion('')}
               >
                 <X size={12} /> 清除筛选
+              </button>
+            )}
+            {servers.length > 0 && (
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => setHistoryServer(telemetry.topServer ?? servers[0])}
+              >
+                <BarChart3 size={13} /> 流量分析
               </button>
             )}
             <button type="button" className="btn sm" onClick={() => onNavigate('servers')}>
@@ -685,7 +717,12 @@ export default function DashboardView({
       </div>
 
       {historyServer && (
-        <TrafficHistoryModal server={historyServer} onClose={() => setHistoryServer(null)} />
+        <TrafficHistoryModal
+          server={historyServer}
+          servers={servers}
+          onSelectServer={setHistoryServer}
+          onClose={() => setHistoryServer(null)}
+        />
       )}
     </>
   )

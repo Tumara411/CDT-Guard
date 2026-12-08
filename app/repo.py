@@ -834,23 +834,83 @@ def server_traffic_history(
     points: int | None = None,
     tz_offset_seconds: int = 8 * 3600,
     now_ts: int | None = None,
+    range_key: str = "",
+    retain_days: int = 90,
 ) -> dict[str, Any]:
-    """聚合单台实例过去 24h / 7d 的历史流量曲线、按日增量与预计触达阈值时间（ETA）。
+    """聚合单台实例的历史流量曲线、双口径消耗速率、月底预测与阈值触达 ETA。
 
-    - 自动处理月初 CDT 流量归零（只累计正增量，跨月不出现负消耗）。
-    - 输出固定桶数 points（供前端绘制累计面积线 + 分段增量柱状图）与按日统计 daily。
+    支持 5 个分析窗口（range_key）：
+      - 24h   ：近 24 小时（捕捉突发跑量 / 异常泄漏，下表展示 2 小时时段分布）
+      - 7d    ：近 7 天（周级作息与高频轮班，下表展示近 7 日每日新增）
+      - month ：本月自然月账期（1 日 00:00 至今，对齐阿里云 CDT 清零周期，核心默认视图）
+      - 30d   ：近 30 天（覆盖双日/周/半月/月轮班完整周期）
+      - 90d   ：近 90 天（覆盖近 3 个完整账期，下表展示按月总消耗对比）
+
+    科学口径：
+      - 自动处理月初 CDT 归零与窗口起点线性插值；
+      - 同时计算「自然日均速率（计入换班停机，用于日历 ETA 与月底预测）」和
+        「在线实际速率（仅计 Running 时段，用于衡量真实带宽负载）」与在线占比。
     """
+    import calendar as _calendar
+
     server_id = int(server["id"])
     now = int(now_ts if now_ts is not None else time.time())
-    span_hours = max(1, min(int(hours), 720))
-    span_secs = span_hours * 3600
-    since = now - span_secs
-    buckets = points if points is not None else (24 if span_hours <= 24 else 42)
-    buckets = max(6, min(int(buckets), 60))
+    tz = dt.timezone(dt.timedelta(seconds=tz_offset_seconds))
+    now_dt = dt.datetime.fromtimestamp(now, tz=tz)
+
+    # 计算当前自然月账期边界（阿里云 CDT 按自然月 1 日 00:00 重置）
+    month_start_dt = dt.datetime(now_dt.year, now_dt.month, 1, 0, 0, 0, tzinfo=tz)
+    days_in_month = _calendar.monthrange(now_dt.year, now_dt.month)[1]
+    next_month_dt = month_start_dt + dt.timedelta(days=days_in_month)
+    month_start_ts = int(month_start_dt.timestamp())
+    next_reset_ts = int(next_month_dt.timestamp())
+    month_total_secs = max(3600, next_reset_ts - month_start_ts)
+    month_elapsed_pct = round(min(100.0, max(0.0, (now - month_start_ts) / month_total_secs * 100.0)), 1)
+    days_left_in_month = round(max(0.0, (next_reset_ts - now) / 86400.0), 1)
+
+    rkey = (range_key or "").strip().lower()
+    if rkey == "24h":
+        span_hours = 24
+        since = now - 24 * 3600
+        default_buckets = 24
+    elif rkey == "7d":
+        span_hours = 168
+        since = now - 168 * 3600
+        default_buckets = 42
+    elif rkey == "month":
+        since = month_start_ts
+        span_hours = max(1, int(math.ceil((now - since) / 3600.0)))
+        default_buckets = min(45, max(16, int((now - since) / 86400.0) * 2))
+    elif rkey == "30d":
+        span_hours = 720
+        since = now - 720 * 3600
+        default_buckets = 45
+    elif rkey == "90d":
+        span_hours = 2160
+        since = now - 2160 * 3600
+        default_buckets = 45
+    else:
+        span_hours = max(1, min(int(hours), 2160))
+        since = now - span_hours * 3600
+        if span_hours <= 24:
+            rkey = "24h"
+            default_buckets = 24
+        elif span_hours <= 168:
+            rkey = "7d"
+            default_buckets = 42
+        elif span_hours <= 744:
+            rkey = "30d"
+            default_buckets = 45
+        else:
+            rkey = "90d"
+            default_buckets = 45
+
+    buckets = max(6, min(int(points if points is not None else default_buckets), 60))
 
     quota_gb = float(server.get("quota_gb") or 200.0)
     threshold_gb = float(server.get("threshold_gb") or quota_gb * 0.9)
     current_gb = float(server.get("traffic_used")) if server.get("traffic_used") is not None else 0.0
+    threshold_used_pct = round(min(999.0, (current_gb / threshold_gb) * 100.0), 1) if threshold_gb > 0 else 0.0
 
     rows = db.query(
         "SELECT ts, used, status FROM traffic_samples WHERE server_id=? AND ts>=? ORDER BY ts ASC",
@@ -863,30 +923,45 @@ def server_traffic_history(
         (server_id, since),
     )
 
-    tz = dt.timezone(dt.timedelta(seconds=tz_offset_seconds))
-
     def _day_key(ts_val: int) -> str:
         return dt.datetime.fromtimestamp(ts_val, tz=tz).strftime("%Y-%m-%d")
+
+    def _month_key(ts_val: int) -> str:
+        return dt.datetime.fromtimestamp(ts_val, tz=tz).strftime("%Y-%m")
 
     def _empty_result() -> dict[str, Any]:
         remaining = round(max(0.0, threshold_gb - current_gb), 2)
         reached = server.get("traffic_used") is not None and current_gb >= threshold_gb
         return {
             "server_id": server_id,
+            "range": rkey,
             "hours": span_hours,
+            "retain_days": retain_days,
             "sample_count": len(items),
             "current_gb": round(current_gb, 2),
             "quota_gb": round(quota_gb, 2),
             "threshold_gb": round(threshold_gb, 2),
+            "threshold_used_pct": threshold_used_pct,
             "remaining_gb": remaining,
             "delta_gb": 0.0,
             "burn_rate_gbh": 0.0,
             "burn_rate_day": 0.0,
+            "active_hours": 0.0,
+            "duty_ratio_pct": 0.0,
+            "active_rate_gbh": 0.0,
+            "active_rate_day": 0.0,
+            "month_start_ts": month_start_ts,
+            "next_reset_ts": next_reset_ts,
+            "month_elapsed_pct": month_elapsed_pct,
+            "days_left_in_month": days_left_in_month,
+            "projected_month_end_gb": round(current_gb, 1),
+            "verdict": "reached" if reached else "insufficient",
             "eta_hours": 0.0 if reached else None,
             "eta_ts": now if reached else None,
             "eta_state": "reached" if reached else "insufficient",
             "points": [],
             "daily": [],
+            "breakdown": {"mode": "daily", "unit": "GB", "avg_gb": 0.0, "peak": None, "items": []},
         }
 
     if len(items) < 2 and seed is None:
@@ -894,17 +969,21 @@ def server_traffic_history(
     if not items:
         return _empty_result()
 
-    # 逐条计算正增量（兼容月初流量清零），同时按本地自然日汇总 daily。
-    # 若窗口起点前有 seed 样本且未跨月清零，则在 since 边界做线性插值，
-    # 避免把窗口之前那段间隔的流量误算进当前 24h / 7d 增量里。
-    prev_status = str(seed["status"] or "") if seed is not None else str(items[0]["status"] or "")
+    # 窗口起点边界线性插值（跳过超过 48 小时断档的陈旧基线，且跨自然月清零时归零起步）
     first_ts = int(items[0]["ts"])
+    if seed is not None and (first_ts - int(seed["ts"])) > 48 * 3600:
+        seed = None
+
+    prev_status = str(seed["status"] or "") if seed is not None else str(items[0]["status"] or "")
     if seed is not None:
         t0, u0 = int(seed["ts"]), float(seed["used"] or 0.0)
         u1 = float(items[0]["used"] or 0.0)
         if first_ts >= since and first_ts > t0 and u1 >= u0:
             frac = max(0.0, min(1.0, (since - t0) / (first_ts - t0)))
             prev_used = u0 + (u1 - u0) * frac
+        elif rkey == "month" and u1 < u0:
+            # 本月账期视角：1 日 00:00 阿里云 CDT 清零，起点按 0 GB 计，避免把上月累计值画在月初
+            prev_used = 0.0
         else:
             prev_used = u0
         start_ts = since
@@ -912,7 +991,6 @@ def server_traffic_history(
         prev_used = float(items[0]["used"] or 0.0)
         start_ts = first_ts
 
-    # 若只有一条窗口内样本且无更早时间差，退回空曲线
     last_sample_t = int(items[-1]["ts"])
     if last_sample_t <= start_ts and len(items) < 2:
         return _empty_result()
@@ -920,8 +998,13 @@ def server_traffic_history(
     sample_events: list[tuple[int, float, float, str]] = []
     daily_delta: dict[str, float] = {}
     daily_peak: dict[str, float] = {}
+    monthly_delta: dict[str, float] = {}
+    hourly2_delta: dict[int, float] = {}
     total_delta = 0.0
+    active_secs = 0.0
     baseline_used = prev_used
+    prev_t = start_ts
+    prev_st_iter = prev_status
 
     for idx_i, row in enumerate(items):
         ts_val = int(row["ts"])
@@ -934,12 +1017,31 @@ def server_traffic_history(
         else:
             # 跨月清零：新月从 0 涨到 used_val
             seg = used_val
+
+        dt_sec = max(0, ts_val - prev_t)
+        if prev_st_iter == "Running" or (not prev_st_iter and st_val == "Running"):
+            active_secs += dt_sec
+
         total_delta += seg
         dkey = _day_key(ts_val)
         daily_delta[dkey] = daily_delta.get(dkey, 0.0) + seg
         daily_peak[dkey] = max(daily_peak.get(dkey, 0.0), used_val)
+        mkey = _month_key(ts_val)
+        monthly_delta[mkey] = monthly_delta.get(mkey, 0.0) + seg
+
+        if rkey == "24h":
+            h2 = (dt.datetime.fromtimestamp(ts_val, tz=tz).hour // 2) * 2
+            hourly2_delta[h2] = hourly2_delta.get(h2, 0.0) + seg
+
         sample_events.append((ts_val, used_val, seg, st_val))
         prev_used = used_val
+        prev_t = ts_val
+        if st_val:
+            prev_st_iter = st_val
+
+    # 补齐末尾采样点到 now 之间的在线时长估算
+    if now > prev_t and str(server.get("instance_status") or prev_st_iter) == "Running":
+        active_secs += min(now - prev_t, 3600)
 
     effective_span = max(60, now - start_ts)
     step = effective_span / (buckets - 1)
@@ -966,15 +1068,24 @@ def server_traffic_history(
                 "used_gb": round(cur_used, 2),
                 "delta_gb": round(bucket_delta, 3),
                 "status": cur_status,
+                "active": cur_status == "Running",
             }
         )
 
-    # 补齐最近 N 天的自然日列表（即使某天没消耗也占一格，柱状图才整齐）
-    day_count = max(1, min(7, (span_hours + 23) // 24))
-    today_dt = dt.datetime.fromtimestamp(now, tz=tz).date()
+    # 构造每日列表（兼容旧字段 daily，并作为 7d / month / 30d 的下表柱状图）
+    today_date = now_dt.date()
+    if rkey == "month":
+        day_count = max(1, (today_date - month_start_dt.date()).days + 1)
+    elif rkey == "30d":
+        day_count = 30
+    elif rkey == "7d":
+        day_count = 7
+    else:
+        day_count = max(1, min(7, (span_hours + 23) // 24))
+
     daily_list: list[dict[str, Any]] = []
     for offset in range(day_count - 1, -1, -1):
-        d = today_dt - dt.timedelta(days=offset)
+        d = today_date - dt.timedelta(days=offset)
         dkey = d.isoformat()
         daily_list.append(
             {
@@ -985,19 +1096,72 @@ def server_traffic_history(
             }
         )
 
-    # 有效采样跨度：用首尾实际观测时间（含前导基线）估算真实速率，避免刚添加机器被 7 天分母摊薄
+    # 自适应下表 breakdown：24h 按 2 小时分布；7d/month/30d 按日分布；90d 按自然月分布
+    if rkey == "24h":
+        bd_mode = "hourly"
+        raw_items = [
+            {"key": f"{h:02d}", "label": f"{h:02d}h", "delta_gb": round(hourly2_delta.get(h, 0.0), 2)}
+            for h in range(0, 24, 2)
+        ]
+    elif rkey == "90d":
+        bd_mode = "monthly"
+        months: list[tuple[int, int]] = []
+        y, m = now_dt.year, now_dt.month
+        for _ in range(3):
+            months.append((y, m))
+            m -= 1
+            if m == 0:
+                m = 12
+                y -= 1
+        months.reverse()
+        raw_items = []
+        for yy, mm in months:
+            mk = f"{yy:04d}-{mm:02d}"
+            raw_items.append(
+                {
+                    "key": mk,
+                    "label": f"{mm} 月",
+                    "delta_gb": round(monthly_delta.get(mk, 0.0), 2),
+                }
+            )
+    else:
+        bd_mode = "daily"
+        raw_items = [
+            {"key": d["date"], "label": d["label"], "delta_gb": d["delta_gb"]}
+            for d in daily_list
+        ]
+
+    max_bd = max((it["delta_gb"] for it in raw_items), default=0.0)
+    peak_bucket: dict[str, Any] | None = None
+    bd_items: list[dict[str, Any]] = []
+    for it in raw_items:
+        is_peak = max_bd > 0 and it["delta_gb"] == max_bd and peak_bucket is None
+        if is_peak:
+            peak_bucket = {"key": it["key"], "label": it["label"], "delta_gb": it["delta_gb"]}
+        bd_items.append({**it, "is_peak": is_peak})
+    non_zero = [it["delta_gb"] for it in bd_items if it["delta_gb"] > 0]
+    avg_bd = round(sum(non_zero) / len(non_zero), 2) if non_zero else 0.0
+
+    # 双口径消耗速率：自然日均（计入轮班周期）vs 在线实速（仅计 Running 时长）
     obs_span_secs = max(60, (last_sample_t - start_ts) if seed is not None else (last_sample_t - first_ts))
     obs_hours = max(obs_span_secs / 3600.0, 1.0 / 60.0)
+    active_hours = round(min(obs_hours, active_secs / 3600.0), 1)
+    duty_ratio_pct = round(min(100.0, (active_hours / obs_hours) * 100.0), 1) if obs_hours > 0 else 0.0
+
     burn_rate_gbh = round(total_delta / obs_hours, 3) if total_delta > 0 else 0.0
     burn_rate_day = round(burn_rate_gbh * 24.0, 2)
+    active_rate_gbh = round(total_delta / active_hours, 3) if (total_delta > 0 and active_hours >= 0.05) else burn_rate_gbh
+    active_rate_day = round(active_rate_gbh * 24.0, 2)
 
     latest_used = current_gb if server.get("traffic_used") is not None else cur_used
     remaining_gb = round(max(0.0, threshold_gb - latest_used), 2)
+    projected_month_end_gb = round(latest_used + burn_rate_day * days_left_in_month, 1)
 
     if latest_used >= threshold_gb:
         eta_hours: float | None = 0.0
         eta_ts: int | None = now
         eta_state = "reached"
+        verdict = "reached"
     elif burn_rate_gbh >= 0.005:
         raw_eta = remaining_gb / burn_rate_gbh
         if raw_eta <= 24.0 * 365.0:
@@ -1008,27 +1172,54 @@ def server_traffic_history(
             eta_hours = None
             eta_ts = None
             eta_state = "idle"
+        if eta_hours is not None and eta_hours < days_left_in_month * 24.0:
+            verdict = "will_exceed"
+        elif threshold_gb > 0 and projected_month_end_gb >= threshold_gb * 0.85:
+            verdict = "tight"
+        else:
+            verdict = "safe"
     else:
         eta_hours = None
         eta_ts = None
         eta_state = "idle"
+        verdict = "safe"
 
     return {
         "server_id": server_id,
+        "range": rkey,
         "hours": span_hours,
+        "retain_days": retain_days,
         "sample_count": len(items),
         "current_gb": round(latest_used, 2),
         "quota_gb": round(quota_gb, 2),
         "threshold_gb": round(threshold_gb, 2),
+        "threshold_used_pct": round(min(999.0, (latest_used / threshold_gb) * 100.0), 1) if threshold_gb > 0 else 0.0,
         "remaining_gb": remaining_gb,
         "delta_gb": round(total_delta, 2),
         "burn_rate_gbh": burn_rate_gbh,
         "burn_rate_day": burn_rate_day,
+        "active_hours": active_hours,
+        "duty_ratio_pct": duty_ratio_pct,
+        "active_rate_gbh": active_rate_gbh,
+        "active_rate_day": active_rate_day,
+        "month_start_ts": month_start_ts,
+        "next_reset_ts": next_reset_ts,
+        "month_elapsed_pct": month_elapsed_pct,
+        "days_left_in_month": days_left_in_month,
+        "projected_month_end_gb": projected_month_end_gb,
+        "verdict": verdict,
         "eta_hours": eta_hours,
         "eta_ts": eta_ts,
         "eta_state": eta_state,
         "points": series,
         "daily": daily_list,
+        "breakdown": {
+            "mode": bd_mode,
+            "unit": "GB",
+            "avg_gb": avg_bd,
+            "peak": peak_bucket,
+            "items": bd_items,
+        },
     }
 
 
@@ -2106,7 +2297,7 @@ def _parse_progress(raw: str) -> list[dict[str, Any]]:
         return []
 
 
-def prune_events(days: int) -> None:
+def prune_events(days: int, sample_days: int = 90) -> None:
     now = int(time.time())
     cutoff = now - days * 86400
     # 还在 running 的事件不删：保活 / 换班事件本来就允许跨天，一台机器持续起不来
@@ -2119,4 +2310,6 @@ def prune_events(days: int) -> None:
     # shift_runs 必须留得比「最长班次」久：抢占恢复要靠上一轮 phase 判断，
     # 提前删掉会让重启后的当班被当成新班次，重复推一条换班完成
     db.execute("DELETE FROM shift_runs WHERE updated_at<?", (now - 30 * 86400,))
-    db.execute("DELETE FROM traffic_samples WHERE ts<?", (now - 7 * 86400,))
+    # traffic_samples 默认保留 90 天（近 3 个完整 CDT 自然月账期），兼顾月轮班分析与低磁盘占用
+    keep_days = max(7, min(int(sample_days), 365))
+    db.execute("DELETE FROM traffic_samples WHERE ts<?", (now - keep_days * 86400,))

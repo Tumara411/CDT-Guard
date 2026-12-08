@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import {
   AlertTriangle,
+  BarChart3,
   GripVertical,
   Globe2,
   Hand,
@@ -262,6 +263,15 @@ export default function ServersView({
                 <List size={13} /> 列表
               </button>
             </div>
+          )}
+          {servers.length > 0 && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setHistoryServer(visible[0] ?? servers[0])}
+            >
+              <BarChart3 size={14} /> 流量分析
+            </button>
           )}
           <button
             className="btn"
@@ -578,7 +588,12 @@ export default function ServersView({
       )}
 
       {historyServer && (
-        <TrafficHistoryModal server={historyServer} onClose={() => setHistoryServer(null)} />
+        <TrafficHistoryModal
+          server={historyServer}
+          servers={servers}
+          onSelectServer={setHistoryServer}
+          onClose={() => setHistoryServer(null)}
+        />
       )}
     </>
   )

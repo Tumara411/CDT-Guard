@@ -1005,6 +1005,71 @@ class TestV2Enhancements(unittest.TestCase):
         self.assertEqual(len(s24["points"]), 24)
         self.assertGreaterEqual(s24["delta_gb"], 23.5)
         self.assertLessEqual(s24["delta_gb"], 24.5)
+        self.assertEqual(s24["breakdown"]["mode"], "hourly")
+        self.assertEqual(len(s24["breakdown"]["items"]), 12)
+
+    # 14) 90 天采样保留、5 档周期（month/30d/90d）、轮班双口径速率与过月预测
+    def test_90d_retention_shift_dual_rate_and_month_verdict(self) -> None:
+        import datetime as dt
+
+        self._setup_admin()
+        sid = repo.upsert_server(
+            {
+                "label": "香港-24h轮班分析",
+                "access_key_id": "AK_ROT_1",
+                "access_key_secret": "SK_ROT_1",
+                "region_id": "cn-hongkong",
+                "instance_id": "i-rot1",
+                "quota_gb": 200,
+                "threshold_gb": 180,
+            }
+        )
+        # 模拟 4 天（96h）内 24h 开/停交替轮班：共在线 48h（占比 50%），消耗 48 GB
+        # 自然日均 = 12 GB/天 (0.5 GB/h)；在线实速 = 1.0 GB/在线h (24 GB/在线天)
+        repo.update_server_runtime(sid, traffic=88.0, status="Stopped")
+        now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
+        shift_samples = [
+            (now_ts - 95 * 86400, 120.0, "Running"),   # 95 天前：应被 90 天清理删掉
+            (now_ts - 60 * 86400, 140.0, "Running"),   # 60 天前：应保留（近 3 个月）
+            (now_ts - 96 * 3600, 40.0, "Running"),
+            (now_ts - 72 * 3600, 64.0, "Stopped"),     # 在线 24h，+24 GB
+            (now_ts - 48 * 3600, 64.0, "Running"),     # 停机 24h，+0 GB
+            (now_ts - 24 * 3600, 88.0, "Stopped"),     # 在线 24h，+24 GB
+            (now_ts - 60, 88.0, "Stopped"),            # 停机 24h，+0 GB
+        ]
+        for ts_v, used_v, st_v in shift_samples:
+            db.execute(
+                "INSERT INTO traffic_samples (server_id, ts, used, status) VALUES (?, ?, ?, ?)",
+                (sid, ts_v, used_v, st_v),
+            )
+
+        # 验证 90 天保留清理：删掉 95 天前样本，保留 60 天前样本
+        repo.prune_events(14, sample_days=90)
+        rem_rows = db.query("SELECT ts FROM traffic_samples WHERE server_id=? ORDER BY ts", (sid,))
+        self.assertEqual(len(rem_rows), 6)
+
+        # 验证 7d 窗口的双口径速率（自然速率 ~0.5 GB/h，在线实速 ~1.0 GB/h，在线占比 ~50%）
+        r7 = self.client.get(f"/api/v1/servers/{sid}/samples?range=7d")
+        self.assertEqual(r7.status_code, 200, r7.text)
+        s7 = r7.json()["summary"]
+        self.assertEqual(s7["range"], "7d")
+        self.assertAlmostEqual(s7["duty_ratio_pct"], 50.0, delta=3.0)
+        self.assertAlmostEqual(s7["burn_rate_gbh"], 0.5, delta=0.05)
+        self.assertAlmostEqual(s7["active_rate_gbh"], 1.0, delta=0.1)
+        self.assertIn(s7["verdict"], ("safe", "tight", "will_exceed", "reached"))
+
+        # 验证 month 与 90d 窗口（90d 下表返回近 3 个自然月对比）
+        rm = self.client.get(f"/api/v1/servers/{sid}/samples?range=month")
+        self.assertEqual(rm.status_code, 200)
+        self.assertEqual(rm.json()["summary"]["range"], "month")
+        self.assertIn("month_elapsed_pct", rm.json()["summary"])
+        self.assertIn("projected_month_end_gb", rm.json()["summary"])
+
+        r90 = self.client.get(f"/api/v1/servers/{sid}/samples?range=90d")
+        self.assertEqual(r90.status_code, 200)
+        s90 = r90.json()["summary"]
+        self.assertEqual(s90["breakdown"]["mode"], "monthly")
+        self.assertEqual(len(s90["breakdown"]["items"]), 3)
 
 
 if __name__ == "__main__":

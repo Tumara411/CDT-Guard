@@ -980,9 +980,18 @@ def register(app: FastAPI) -> None:
         return engine.manual_action(server_id, action)
 
     @app.get("/api/v1/servers/{server_id}/samples")
-    def server_samples(server_id: int, hours: int = 168, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
-        clamped = max(1, min(hours, 720))
-        items = repo.list_samples(server_id, clamped)
+    def server_samples(
+        server_id: int,
+        hours: int = 168,
+        range: str = "",  # noqa: A002
+        user: str = Depends(require_admin),  # noqa: ANN202, ARG001
+    ):
+        clamped = max(1, min(hours, 2160))
+        rkey = (range or "").strip().lower()
+        if rkey not in ("", "24h", "7d", "month", "30d", "90d"):
+            raise ValueError("不支持的时间范围，可选 24h / 7d / month / 30d / 90d")
+        list_hours = {"24h": 24, "7d": 168, "month": 744, "30d": 720, "90d": 2160}.get(rkey, clamped)
+        items = repo.list_samples(server_id, list_hours)
         srv = repo.get_server(server_id)
         if srv is None:
             return {"items": items, "summary": None}
@@ -995,6 +1004,8 @@ def register(app: FastAPI) -> None:
             hours=clamped,
             tz_offset_seconds=offset,
             now_ts=int(now_dt.timestamp()),
+            range_key=rkey,
+            retain_days=settings.SAMPLE_RETAIN_DAYS,
         )
         return {"items": items, "summary": summary}
 

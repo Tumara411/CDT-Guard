@@ -222,7 +222,7 @@ O(n) 且无状态。`anchor_at` 是唯一需要持久化的东西 —— 手动�
 | `events` | 14 天（可配） | 只是给人看的流水 |
 | `flags` | 90 天起 | 里面混着「已让位」「已熔断」这类长期状态，不能跟事件一起删 |
 | `shift_runs` | 30 天 | 抢占恢复要靠上一轮 `phase` 判断，班次最长可到 7 天，删早了会重复推「换班完成」 |
-| `traffic_samples` | 7 天 | 画曲线用 |
+| `traffic_samples` | 90 天（可配 `CDT_SAMPLE_RETAIN_DAYS`） | 覆盖近 3 个自然月 CDT 账期与月轮班分析 |
 
 ## 单机保活与换班的互斥
 
@@ -346,7 +346,7 @@ idle → starting（已下发开机、等 Running）
 ## 通知、运维与在线热升级（v2.x 演进）
 
 - **统一通知与并发派发（`app/messages.py` + `app/notify.py`）**：文案采用「墨池 · Claude」极简编辑风，统一写入结构化 `fields`（`tone / badge / summary / body_html / body_text`），分别渲染为 Telegram HTML、Bark iOS 锁屏精简正文（紧急告警自动升级 `timeSensitive`）、暖宣纸 HTML 邮件卡片与 Webhook JSON；多渠道通过线程池并发派发并共享 `requests.Session` 连接池。
-- **历史采样聚合与 ETA（`app/repo.py`）**：复用 `traffic_samples` 7 天明细表，提供全盘 24h 去重趋势（`traffic_trend`）与单实例 24h / 7 天分桶聚合及阈值触达时间估算（`server_traffic_history`，自动处理跨月清零与边界线性插值）。
+- **历史采样聚合与账期预测（`app/repo.py`）**：`traffic_samples` 默认保留 90 天（近 3 个自然月账期），提供全盘 24h 去重趋势（`traffic_trend`）与单实例 5 档周期分析（`server_traffic_history`，支持 `24h / 7d / month / 30d / 90d`，输出自然日均 vs 在线实速双口径速率、在线占比、月底预测总量与过月判定，自动处理跨月清零与边界线性插值）。
 - **无 `docker.sock` 在线热升级（`app/updater.py` + `docker-entrypoint.py`）**：CI 随 Release 发布 `cdt-management-bundle.tar.gz` 与 `.sha256`；在线升级经 SHA-256 校验、防目录穿越解压、Python 依赖核验后落盘至 `/data/updates/releases/vX.Y.Z`，通过 `uvicorn` 优雅退出 + `os.execv` 原地替换进程保持容器 PID 1 不掉线；若连续 2 次未完成健康启动自动回滚，若基础镜像升级到 ≥ 热更版本则自动清理过期热更目录。
 - **运维与可观测（`app/ops.py`）**：提供 `PBKDF2-SHA256 + AES-256-GCM` 跨机加密备份/恢复、`readonly` / `admin` 分权 API Token（SHA-256 哈希落库）与标准 Prometheus `/metrics` 指标输出。
 

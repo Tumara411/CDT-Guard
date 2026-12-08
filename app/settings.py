@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "cdt-management"
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 
 DATA_DIR = Path(os.environ.get("CDT_DATA_DIR", "./data")).resolve()
 DB_PATH = DATA_DIR / "cdt-management.db"
@@ -39,6 +39,9 @@ HTTP_TIMEOUT = float(os.environ.get("CDT_HTTP_TIMEOUT", "12"))
 
 # 事件保留天数
 EVENT_RETAIN_DAYS = max(1, int(os.environ.get("CDT_EVENT_RETAIN_DAYS", "14")))
+
+# 流量采样保留天数（默认 90 天，覆盖近 3 个完整 CDT 自然月账期）
+SAMPLE_RETAIN_DAYS = max(7, min(365, int(os.environ.get("CDT_SAMPLE_RETAIN_DAYS", "90"))))
 
 # 换班超时（分钟）：超时仍未就绪判定为换班异常
 SHIFT_TIMEOUT_MINUTES = max(2, int(os.environ.get("CDT_SHIFT_TIMEOUT_MINUTES", "10")))

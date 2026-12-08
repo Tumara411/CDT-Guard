@@ -243,6 +243,7 @@ export type ServerTrafficPoint = {
   used_gb: number
   delta_gb: number
   status: string
+  active?: boolean
 }
 
 export type ServerTrafficDaily = {
@@ -252,22 +253,51 @@ export type ServerTrafficDaily = {
   peak_gb: number
 }
 
+export type ServerTrafficBreakdownItem = {
+  key: string
+  label: string
+  delta_gb: number
+  is_peak: boolean
+}
+
+export type ServerTrafficBreakdown = {
+  mode: 'hourly' | 'daily' | 'monthly'
+  unit: string
+  avg_gb: number
+  peak: { key: string; label: string; delta_gb: number } | null
+  items: ServerTrafficBreakdownItem[]
+}
+
 export type ServerTrafficSummary = {
   server_id: number
+  range?: '24h' | '7d' | 'month' | '30d' | '90d'
   hours: number
+  retain_days?: number
   sample_count: number
   current_gb: number
   quota_gb: number
   threshold_gb: number
+  threshold_used_pct?: number
   remaining_gb: number
   delta_gb: number
   burn_rate_gbh: number
   burn_rate_day: number
+  active_hours?: number
+  duty_ratio_pct?: number
+  active_rate_gbh?: number
+  active_rate_day?: number
+  month_start_ts?: number
+  next_reset_ts?: number
+  month_elapsed_pct?: number
+  days_left_in_month?: number
+  projected_month_end_gb?: number
+  verdict?: 'reached' | 'will_exceed' | 'tight' | 'safe' | 'insufficient'
   eta_hours: number | null
   eta_ts: number | null
   eta_state: 'reached' | 'critical' | 'warn' | 'ok' | 'idle' | 'insufficient'
   points: ServerTrafficPoint[]
   daily: ServerTrafficDaily[]
+  breakdown?: ServerTrafficBreakdown
 }
 
 export type ServerSamplesResponse = {

@@ -58,13 +58,13 @@
   </tr>
 </table>
 
-### 单实例 7 天历史流量与阈值触达预测（ETA）
+### 实例级多周期流量分析与账期预测抽屉（90 天留存）
 
-在「运行概览」或「实例管理」中点击任意实例的流量条或曲线图标，即可查看近 24 小时 / 近 7 天累计流量走势、时段增量柱、每日新增分布与预计触达停机阈值的时间（ETA），自动兼容月初 CDT 清零且不产生额外阿里云 API 调用：
+在「运行概览」首屏趋势栏、「实例状态」表头/流量条或「实例管理」页头点击「**流量分析**」，即可从右侧滑出完整分析抽屉（支持抽屉内直接切换任意实例），提供 **`24 小时 / 7 天 / 本月账期（默认）/ 30 天 / 90 天`** 五档视角——同时展示**过月健康判定**、**时间进度 vs 额度消耗对照**、**自然日均 vs 在线实速双口径速率**、**当班在线时段背景带**、**月底趋势外推虚线**及**按时段 / 按日 / 跨月消耗对比柱状图**，零额外阿里云 API 调用：
 
 <p align="center">
   <a href="docs/screenshots/traffic-history-dark.png">
-    <img src="docs/screenshots/traffic-history-dark.png" alt="单实例 7 天历史流量曲线与 ETA 预测" width="92%">
+    <img src="docs/screenshots/traffic-history-dark.png" alt="实例级多周期流量分析与账期预测抽屉" width="94%">
   </a>
 </p>
 
@@ -230,6 +230,7 @@ docker run -d --name cdt-management --restart unless-stopped --init \
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `CDT_DATA_DIR` | `/data` | SQLite 数据库、加密主密钥 `master.key` 与热更包目录 |
+| `CDT_SAMPLE_RETAIN_DAYS` | `90` | 流量历史采样保留天数（7–365，默认 90 天覆盖近 3 个完整 CDT 账期） |
 | `CDT_REFRESH_WORKERS` | `6` | 并发巡检最大工作线程数（1–16） |
 | `CDT_SECURE_COOKIE` | `auto` | Cookie `Secure` 策略：`auto`（自动识别 HTTPS/反代）/ `1` / `0` |
 | `CDT_GITHUB_PROXY` | — | 在线升级默认 GitHub 加速前缀（亦可在 WebUI 中直接配置） |

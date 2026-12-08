@@ -153,7 +153,7 @@ def _loop() -> None:
         if now - last_prune > 3600:
             last_prune = now
             try:
-                repo.prune_events(settings.EVENT_RETAIN_DAYS)
+                repo.prune_events(settings.EVENT_RETAIN_DAYS, sample_days=settings.SAMPLE_RETAIN_DAYS)
             except Exception:  # noqa: BLE001
                 log.exception("清理历史事件失败")
 
