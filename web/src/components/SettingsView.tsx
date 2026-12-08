@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import {
+  ArrowUpCircle,
   BellRing,
   Check,
   Cloud,
   Copy,
   Download,
+  ExternalLink,
   Github,
   Globe2,
   Info,
@@ -12,6 +14,8 @@ import {
   LoaderCircle,
   Palette,
   Plus,
+  RefreshCw,
+  RotateCcw,
   Save,
   Send,
   ShieldCheck,
@@ -21,8 +25,8 @@ import {
   Upload,
   UserRound,
 } from 'lucide-react'
-import { SLOW_TIMEOUT_MS, api, del, fetchLatestRelease, post } from '../api'
-import type { ApiTokenItem, Settings } from '../types'
+import { SLOW_TIMEOUT_MS, api, del, post } from '../api'
+import type { ApiTokenItem, Settings, UpdateCheck, UpdateStatus } from '../types'
 import { applySkin } from '../theme'
 import { Badge, Segmented, Switch } from './ui'
 import Time24Input from './Time24Input'
@@ -1366,7 +1370,13 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
 
             {tab === 'ops' && <OpsPanel onRestored={onSaved} />}
 
-            {tab === 'about' && <AboutPanel repo={form.repo ?? ''} version={form.version ?? ''} />}
+            {tab === 'about' && (
+              <AboutPanel
+                repo={form.repo ?? ''}
+                version={form.version ?? ''}
+                initialProxy={form.update_github_proxy ?? ''}
+              />
+            )}
 
             {testResult && (
               <div
@@ -1752,41 +1762,194 @@ function OpsPanel({ onRestored }: { onRestored: (message: string) => void }) {
   )
 }
 
-function AboutPanel({ repo, version }: { repo: string; version: string }) {
-  const [latest, setLatest] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return ''
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
 
-  async function check() {
+function AboutPanel({
+  repo,
+  version,
+  initialProxy,
+}: {
+  repo: string
+  version: string
+  initialProxy: string
+}) {
+  const [info, setInfo] = useState<UpdateCheck | null>(null)
+  const [status, setStatus] = useState<UpdateStatus | null>(null)
+  const [proxy, setProxy] = useState(initialProxy)
+  const [checking, setChecking] = useState(false)
+  const [error, setError] = useState('')
+  const [reconnecting, setReconnecting] = useState(false)
+  const [upgradedTo, setUpgradedTo] = useState('')
+  const [confirmRollback, setConfirmRollback] = useState(false)
+  const [showNotes, setShowNotes] = useState(false)
+  const [copiedCmd, setCopiedCmd] = useState('')
+  const pollTimer = useRef<number | null>(null)
+
+  useEffect(() => {
+    setProxy(initialProxy)
+  }, [initialProxy])
+
+  useEffect(() => {
+    return () => {
+      if (pollTimer.current) window.clearInterval(pollTimer.current)
+    }
+  }, [])
+
+  function stopPolling() {
+    if (pollTimer.current) {
+      window.clearInterval(pollTimer.current)
+      pollTimer.current = null
+    }
+  }
+
+  function startHealthWait(targetVer: string) {
+    stopPolling()
+    setReconnecting(true)
+    const started = Date.now()
+    let sawDown = false
+    pollTimer.current = window.setInterval(() => {
+      if (Date.now() - started > 90_000) {
+        stopPolling()
+        setReconnecting(false)
+        setError('等待服务重启超时，请手动刷新页面确认容器状态')
+        return
+      }
+      void fetch('/api/health', { cache: 'no-store' })
+        .then((res) => (res.ok ? res.json() : Promise.reject(new Error('not ready'))))
+        .then((data: { status?: string; version?: string }) => {
+          const liveVer = String(data?.version || '').replace(/^v/i, '')
+          const wanted = targetVer.replace(/^v/i, '')
+          const elapsed = Date.now() - started
+          if (data?.status === 'ok' && (liveVer === wanted || (sawDown && elapsed > 1800) || elapsed > 5000)) {
+            stopPolling()
+            setReconnecting(false)
+            setUpgradedTo(liveVer || wanted)
+            window.setTimeout(() => window.location.reload(), 1200)
+          }
+        })
+        .catch(() => {
+          sawDown = true
+        })
+    }, 1100)
+  }
+
+  function startStatusPoll() {
+    stopPolling()
+    pollTimer.current = window.setInterval(() => {
+      void api<UpdateStatus>('/api/v1/system/update/status')
+        .then((next) => {
+          setStatus(next)
+          if (next.state === 'restarting') {
+            startHealthWait(next.target_version)
+          } else if (next.state === 'error') {
+            stopPolling()
+            setError(next.error || '在线升级失败')
+          } else if (next.state === 'idle') {
+            stopPolling()
+          }
+        })
+        .catch(() => {
+          // 后端可能已经进入优雅重启瞬间断开，直接转为探活等待
+          const target = status?.target_version || info?.latest_version || ''
+          startHealthWait(target)
+        })
+    }, 700)
+  }
+
+  async function check(force = false) {
     if (!repo) {
       setError('未配置仓库地址')
       return
     }
-    setBusy(true)
+    setChecking(true)
     setError('')
     try {
-      setLatest(await fetchLatestRelease(repo))
+      const params = new URLSearchParams()
+      if (force) params.set('force', '1')
+      if (proxy.trim()) params.set('proxy', proxy.trim())
+      const qs = params.toString() ? `?${params.toString()}` : ''
+      const data = await api<UpdateCheck>(`/api/v1/system/update${qs}`)
+      setInfo(data)
+      setStatus(data.upgrade_status)
+      if (data.has_update && data.notes) setShowNotes(true)
+      if (
+        data.upgrade_status &&
+        ['checking', 'downloading', 'verifying', 'extracting', 'activating'].includes(
+          data.upgrade_status.state,
+        )
+      ) {
+        startStatusPoll()
+      } else if (data.upgrade_status?.state === 'restarting') {
+        startHealthWait(data.upgrade_status.target_version)
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '检查失败')
+      setError(err instanceof Error ? err.message : '检查更新失败')
     } finally {
-      setBusy(false)
+      setChecking(false)
     }
   }
 
-  // 打开「关于」时自动查一次最新版本，无需手动点
+  async function applyUpgrade() {
+    setError('')
+    setConfirmRollback(false)
+    try {
+      const res = await post<{ ok: boolean; status: UpdateStatus }>('/api/v1/system/update/apply', {
+        proxy: proxy.trim(),
+      })
+      setStatus(res.status)
+      startStatusPoll()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '启动在线升级失败')
+    }
+  }
+
+  async function doRollback() {
+    setError('')
+    setConfirmRollback(false)
+    try {
+      const res = await post<{ ok: boolean; status: UpdateStatus }>('/api/v1/system/update/rollback')
+      setStatus(res.status)
+      startHealthWait(res.status.target_version)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '版本回滚失败')
+    }
+  }
+
+  function copyCmd(key: string, cmd: string) {
+    void navigator.clipboard?.writeText(cmd)
+    setCopiedCmd(key)
+    window.setTimeout(() => setCopiedCmd((cur) => (cur === key ? '' : cur)), 1800)
+  }
+
+  // 打开「关于」时自动查一次最新版本
   useEffect(() => {
-    if (repo) void check()
+    if (repo) void check(false)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repo])
 
-  const newer = Boolean(latest) && latest.replace(/^v/, '') !== version
+  const upgrading = Boolean(
+    reconnecting ||
+      (status &&
+        ['checking', 'downloading', 'verifying', 'extracting', 'activating', 'restarting'].includes(
+          status.state,
+        )),
+  )
+  const curVer = info?.current_version || version || '未知'
   const repoUrl = repo ? `https://github.com/${repo}` : ''
-  const latestText = latest ? latest.replace(/^v/, 'v') : ''
+  const dockerCmd =
+    info?.docker_upgrade_cmd ||
+    `curl -fsSL https://raw.githubusercontent.com/${repo || 'Tumara411/cdt-management'}/main/install.sh | sudo bash`
+  const composeCmd = info?.compose_upgrade_cmd || 'docker compose pull && docker compose up -d'
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <div>
-        <h3 className="about-title">关于本项目</h3>
+        <h3 className="about-title">关于与在线升级</h3>
       </div>
 
       {repoUrl && (
@@ -1805,23 +1968,46 @@ function AboutPanel({ repo, version }: { repo: string; version: string }) {
       <div className="about-versions">
         <div className="about-version-row">
           <span className="about-key">当前版本</span>
-          <b>v{version || '未知'}</b>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <b className="tnum">v{curVer}</b>
+            {info?.running_overlay ? (
+              <Badge tone="green">在线热更 · 镜像基线 v{info.builtin_version}</Badge>
+            ) : (
+              <Badge tone="gray">镜像内置</Badge>
+            )}
+          </div>
         </div>
         <div className="about-version-row">
           <span className="about-key">最新版本</span>
-          {busy ? (
+          {checking ? (
             <span className="about-latest checking">
               <LoaderCircle size={12} className="spin" /> 检查中…
+            </span>
+          ) : info ? (
+            <span className={`about-latest ${info.has_update ? 'newer' : 'latest'}`}>
+              <span className="about-dot" />
+              <span className="tnum">v{info.latest_version}</span>
+              {info.has_update ? '（有新版本）' : '（已是最新）'}
+              {info.bundle_size > 0 && (
+                <span style={{ opacity: 0.75, fontSize: 11, marginLeft: 4 }}>
+                  · 升级包 {formatBytes(info.bundle_size)}
+                </span>
+              )}
+              {info.release_url && (
+                <a
+                  href={info.release_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  style={{ marginLeft: 6, display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                  title="查看 GitHub Release"
+                >
+                  <ExternalLink size={11} />
+                </a>
+              )}
             </span>
           ) : error ? (
             <span className="about-latest error" title={error}>
               获取失败
-            </span>
-          ) : latest ? (
-            <span className={`about-latest ${newer ? 'newer' : 'latest'}`}>
-              <span className="about-dot" />
-              {latestText}
-              {newer ? '（可更新）' : '（已是最新）'}
             </span>
           ) : (
             <span className="about-latest dim">未检查</span>
@@ -1829,11 +2015,179 @@ function AboutPanel({ repo, version }: { repo: string; version: string }) {
         </div>
       </div>
 
-      <div>
-        <button className="btn" onClick={check} disabled={busy || !repo}>
-          {busy ? <LoaderCircle size={14} className="spin" /> : <Download size={14} />}
+      {/* 在线升级操作栏 */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        {info?.has_update && info.can_hot_update && (
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() => void applyUpgrade()}
+            disabled={upgrading || checking}
+          >
+            {upgrading ? <LoaderCircle size={14} className="spin" /> : <ArrowUpCircle size={14} />}
+            立即在线升级到 v{info.latest_version}
+          </button>
+        )}
+        <button
+          type="button"
+          className="btn"
+          onClick={() => void check(true)}
+          disabled={checking || upgrading || !repo}
+        >
+          {checking ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />}
           检查更新
         </button>
+        {info?.can_rollback && (
+          confirmRollback ? (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <button
+                type="button"
+                className="btn danger sm"
+                onClick={() => void doRollback()}
+                disabled={upgrading}
+              >
+                <RotateCcw size={12} /> 确认回滚到 v{info.previous_version}
+              </button>
+              <button
+                type="button"
+                className="btn ghost sm"
+                onClick={() => setConfirmRollback(false)}
+                disabled={upgrading}
+              >
+                取消
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="btn ghost"
+              onClick={() => setConfirmRollback(true)}
+              disabled={upgrading}
+            >
+              <RotateCcw size={13} /> 回滚到 v{info.previous_version}
+            </button>
+          )
+        )}
+      </div>
+
+      {/* 实时升级进度条 */}
+      {(upgrading || upgradedTo) && (
+        <div className="account-card update-progress-card">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <strong style={{ fontSize: 13, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              {upgradedTo ? (
+                <>
+                  <Check size={14} style={{ color: 'var(--green)' }} /> 已成功切换至 v{upgradedTo}，正在刷新界面…
+                </>
+              ) : (
+                <>
+                  <LoaderCircle size={14} className="spin" />
+                  {reconnecting
+                    ? '服务正在优雅重启，等待新版本响应…'
+                    : status?.message || '正在执行在线升级…'}
+                </>
+              )}
+            </strong>
+            <span className="tnum" style={{ fontSize: 12, color: 'var(--muted)' }}>
+              {upgradedTo ? '100%' : `${status?.progress_pct ?? 0}%`}
+            </span>
+          </div>
+          <div className="update-bar-track">
+            <div
+              className="update-bar-fill"
+              style={{ width: `${upgradedTo ? 100 : Math.max(4, status?.progress_pct ?? 4)}%` }}
+            />
+          </div>
+          {status && status.downloaded_bytes > 0 && status.state === 'downloading' && (
+            <div className="hint tnum">
+              已下载 {formatBytes(status.downloaded_bytes)}
+              {status.total_bytes > 0 ? ` / ${formatBytes(status.total_bytes)}` : ''} · 完成后将自动校验 SHA-256 并原地平滑重启
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 版本存在但无法热更的清晰提示（例如未带 bundle 或禁用了热更） */}
+      {info?.has_update && !info.can_hot_update && (
+        <div className="hint">
+          {info.disabled
+            ? '当前容器设置了 CDT_DISABLE_SELF_UPDATE=1，已禁用容器内热升级，请使用下方 Docker 命令更新。'
+            : !info.bundle_available
+              ? `v${info.latest_version} 未附带在线热更包，请使用下方宿主机 Docker 命令升级。`
+              : '当前数据目录不可写，无法落盘热更包，请使用下方 Docker 命令升级。'}
+        </div>
+      )}
+
+      {error && (
+        <div className="auth-error">
+          <TriangleAlert size={14} />
+          <span>{error}</span>
+        </div>
+      )}
+
+      {/* 更新日志预览 */}
+      {info?.notes && (
+        <div className="account-card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <strong style={{ fontSize: 13 }}>v{info.latest_version} 更新说明</strong>
+            <button
+              type="button"
+              className="btn ghost sm"
+              onClick={() => setShowNotes((v) => !v)}
+            >
+              {showNotes ? '收起' : '展开'}
+            </button>
+          </div>
+          {showNotes && <pre className="update-notes-pre">{info.notes}</pre>}
+        </div>
+      )}
+
+      {/* 在线升级设置与 Docker 兜底命令 */}
+      <div className="account-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <strong style={{ fontSize: 13 }}>在线升级机制与加速设置</strong>
+          <span className="hint" style={{ margin: 0 }}>SHA-256 校验 · 崩溃自动回滚</span>
+        </div>
+        <div className="field" style={{ margin: 0 }}>
+          <label htmlFor="updproxy">GitHub 下载加速前缀（可选，直连不通时填写）</label>
+          <input
+            id="updproxy"
+            className="input"
+            value={proxy}
+            onChange={(event) => setProxy(event.target.value)}
+            placeholder="留空直连；国内 VPS 可填例如 https://gh-proxy.com/"
+            disabled={upgrading}
+          />
+          <div className="hint">
+            在线升级仅替换应用与前端代码（约 300 KB，无需挂载 docker.sock），原地重启保持容器不断线；若后续通过 Docker 拉取了更新的镜像，会自动切换回镜像内置版本。
+          </div>
+        </div>
+        <div className="update-cmd-group">
+          <div className="update-cmd-row">
+            <span className="update-cmd-label">一键脚本整镜像升级</span>
+            <code>{dockerCmd}</code>
+            <button
+              type="button"
+              className="btn ghost icon sm"
+              title="复制命令"
+              onClick={() => copyCmd('sh', dockerCmd)}
+            >
+              {copiedCmd === 'sh' ? <Check size={12} /> : <Copy size={12} />}
+            </button>
+          </div>
+          <div className="update-cmd-row">
+            <span className="update-cmd-label">Docker Compose 升级</span>
+            <code>{composeCmd}</code>
+            <button
+              type="button"
+              className="btn ghost icon sm"
+              title="复制命令"
+              onClick={() => copyCmd('dc', composeCmd)}
+            >
+              {copiedCmd === 'dc' ? <Check size={12} /> : <Copy size={12} />}
+            </button>
+          </div>
+        </div>
       </div>
 
       <div className="account-card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>

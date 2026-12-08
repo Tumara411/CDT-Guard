@@ -8,6 +8,7 @@ import ipaddress
 import json
 import logging
 import math
+import os
 import threading
 import time
 from typing import Any
@@ -15,7 +16,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from . import aliyun, balance, billing, ddns, dns, messages, notify, ops, owners, repo, security, settings
+from . import aliyun, balance, billing, ddns, dns, messages, notify, ops, owners, repo, security, settings, updater
 from .shift import (
     PHASE_BREAKER,
     PHASE_ERROR,
@@ -190,6 +191,7 @@ SETTING_LABELS = {
     "notify_bark_sound": "Bark 铃声",
     "notify_bark_level": "Bark 通知级别",
     "notify_bark_icon": "Bark 图标",
+    "update_github_proxy": "在线升级代理",
     "admin_username": "用户名",
     "admin_password": "登录密码",
 }
@@ -978,8 +980,23 @@ def register(app: FastAPI) -> None:
         return engine.manual_action(server_id, action)
 
     @app.get("/api/v1/servers/{server_id}/samples")
-    def server_samples(server_id: int, hours: int = 72, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
-        return {"items": repo.list_samples(server_id, max(1, min(hours, 720)))}
+    def server_samples(server_id: int, hours: int = 168, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        clamped = max(1, min(hours, 720))
+        items = repo.list_samples(server_id, clamped)
+        srv = repo.get_server(server_id)
+        if srv is None:
+            return {"items": items, "summary": None}
+        config = repo.get_settings()
+        tz = _timezone(config.get("timezone") or "Asia/Shanghai")
+        now_dt = dt.datetime.now(tz)
+        offset = int((now_dt.utcoffset() or dt.timedelta(hours=8)).total_seconds())
+        summary = repo.server_traffic_history(
+            srv,
+            hours=clamped,
+            tz_offset_seconds=offset,
+            now_ts=int(now_dt.timestamp()),
+        )
+        return {"items": items, "summary": summary}
 
     # -- 单机保活 -------------------------------------------------------
     @app.get("/api/v1/keepalives")
@@ -1332,6 +1349,7 @@ def register(app: FastAPI) -> None:
                 "icon": config.get("notify_bark_icon") or "",
             },
             "channels": notify.enabled_channels(config),
+            "update_github_proxy": config.get("update_github_proxy") or "",
             "sdk_ready": aliyun.sdk_ready(),
             "dry_run": settings.DRY_RUN,
             "repo": settings.REPO,
@@ -1540,6 +1558,9 @@ def register(app: FastAPI) -> None:
                 if str(bark["key"]).strip().startswith(("http://", "https://")):
                     updates["notify_bark_server"] = srv_parsed
 
+        if payload.get("update_github_proxy") is not None:
+            updates["update_github_proxy"] = updater.normalize_proxy(str(payload.get("update_github_proxy") or ""))
+
         bumped_epoch: int | None = None
         new_session_user: str | None = None
         new_username = str(payload.get("new_username") or "").strip()
@@ -1682,6 +1703,61 @@ def register(app: FastAPI) -> None:
             ops.render_prometheus_metrics(),
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
+
+    # -- 在线自升级 -----------------------------------------------------
+    @app.get("/api/v1/system/update")
+    def check_system_update(force: bool = False, proxy: str | None = None, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        config = repo.get_settings()
+        eff_proxy = (
+            proxy
+            if proxy is not None
+            else (config.get("update_github_proxy") or os.environ.get("CDT_GITHUB_PROXY") or "")
+        )
+        try:
+            return updater.check_update(settings.REPO, proxy=eff_proxy, force=force)
+        except ValueError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=str(exc)) from None
+
+    @app.get("/api/v1/system/update/status")
+    def system_update_status(user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        return updater.get_status()
+
+    @app.post("/api/v1/system/update/apply")
+    def apply_system_update(
+        request: Request,
+        payload: dict[str, Any] | None = None,
+        user: str = Depends(require_full_admin),  # noqa: ARG001
+    ):  # noqa: ANN202
+        require_csrf(request)
+        body = payload or {}
+        config = repo.get_settings()
+        if "proxy" in body and body["proxy"] is not None:
+            norm_proxy = updater.normalize_proxy(str(body["proxy"] or ""))
+            repo.set_settings({"update_github_proxy": norm_proxy})
+        else:
+            norm_proxy = config.get("update_github_proxy") or os.environ.get("CDT_GITHUB_PROXY") or ""
+
+        restart_cb = getattr(request.app.state, "request_restart", None)
+        status = updater.start_upgrade(
+            settings.REPO,
+            proxy=norm_proxy,
+            force=bool(body.get("force", False)),
+            on_restart=restart_cb,
+            on_event=lambda title, detail: repo.add_event("system", messages.ev(title), detail),
+        )
+        return {"ok": True, "status": status}
+
+    @app.post("/api/v1/system/update/rollback")
+    def rollback_system_update(request: Request, user: str = Depends(require_full_admin)):  # noqa: ANN202, ARG001
+        require_csrf(request)
+        restart_cb = getattr(request.app.state, "request_restart", None)
+        status = updater.rollback(
+            on_restart=restart_cb,
+            on_event=lambda title, detail: repo.add_event("system", messages.ev(title), detail),
+        )
+        return {"ok": True, "status": status}
 
     # -- 事件 -----------------------------------------------------------
     @app.get("/api/v1/events")

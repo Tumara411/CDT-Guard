@@ -63,7 +63,7 @@
     <g>
       <rect x="0" y="0" width="234" height="28" rx="14" fill="#FDFCFA" stroke="#262523" stroke-opacity="0.14"/>
       <circle cx="16" cy="14" r="3.8" fill="#C8623F"/>
-      <text x="29" y="18.5" fill="#68635C" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600" letter-spacing="0.06em">ALIYUN CDT · v2.2.0</text>
+      <text x="29" y="18.5" fill="#68635C" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600" letter-spacing="0.06em">ALIYUN CDT · v2.3.0</text>
     </g>
 
     <!-- Title -->

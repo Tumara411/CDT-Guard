@@ -277,5 +277,76 @@ class MainTest(unittest.TestCase):
         execvp.assert_not_called()
 
 
+class OverlayTest(unittest.TestCase):
+    """在线热更目录激活、镜像反超自动清理、连续崩溃自动回滚。"""
+
+    def test_activates_newer_overlay_and_tracks_boot_attempts(self) -> None:
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            rel = data / "updates" / "releases" / "v2.4.0"
+            (rel / "app").mkdir(parents=True)
+            (rel / "app" / "main.py").write_text("# v2.4.0\n", encoding="utf-8")
+            active_path = data / "updates" / "active.json"
+            active_path.write_text(
+                json.dumps({"version": "2.4.0", "path": str(rel), "status": "pending", "boot_attempts": 0}),
+                encoding="utf-8",
+            )
+
+            picked = entry.resolve_active_overlay(data, Path(tmp), "2.3.0")
+            self.assertEqual(picked, rel.resolve())
+            saved = json.loads(active_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["boot_attempts"], 1)
+
+    def test_clears_overlay_when_builtin_image_caught_up(self) -> None:
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            rel = data / "updates" / "releases" / "v2.3.0"
+            (rel / "app").mkdir(parents=True)
+            (rel / "app" / "main.py").write_text("# v2.3.0\n", encoding="utf-8")
+            active_path = data / "updates" / "active.json"
+            active_path.write_text(
+                json.dumps({"version": "2.3.0", "path": str(rel), "status": "healthy", "boot_attempts": 0}),
+                encoding="utf-8",
+            )
+
+            picked = entry.resolve_active_overlay(data, Path(tmp), "2.4.0")
+            self.assertIsNone(picked)
+            self.assertFalse(active_path.exists())
+
+    def test_auto_rollbacks_after_two_failed_pending_boots(self) -> None:
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            rel_bad = data / "updates" / "releases" / "v2.5.0"
+            (rel_bad / "app").mkdir(parents=True)
+            (rel_bad / "app" / "main.py").write_text("# broken\n", encoding="utf-8")
+            active_path = data / "updates" / "active.json"
+            active_path.write_text(
+                json.dumps(
+                    {
+                        "version": "2.5.0",
+                        "path": str(rel_bad),
+                        "status": "pending",
+                        "boot_attempts": 2,
+                        "previous_version": "2.3.0",
+                        "previous_path": "",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            picked = entry.resolve_active_overlay(data, Path(tmp), "2.3.0")
+            self.assertIsNone(picked)
+            self.assertFalse(active_path.exists())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

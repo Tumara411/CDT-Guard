@@ -238,6 +238,83 @@ export type TrafficTrend = {
   threshold_pct: number
 }
 
+export type ServerTrafficPoint = {
+  ts: number
+  used_gb: number
+  delta_gb: number
+  status: string
+}
+
+export type ServerTrafficDaily = {
+  date: string
+  label: string
+  delta_gb: number
+  peak_gb: number
+}
+
+export type ServerTrafficSummary = {
+  server_id: number
+  hours: number
+  sample_count: number
+  current_gb: number
+  quota_gb: number
+  threshold_gb: number
+  remaining_gb: number
+  delta_gb: number
+  burn_rate_gbh: number
+  burn_rate_day: number
+  eta_hours: number | null
+  eta_ts: number | null
+  eta_state: 'reached' | 'critical' | 'warn' | 'ok' | 'idle' | 'insufficient'
+  points: ServerTrafficPoint[]
+  daily: ServerTrafficDaily[]
+}
+
+export type ServerSamplesResponse = {
+  items: { ts: number; used: number; status: string }[]
+  summary: ServerTrafficSummary | null
+}
+
+export type UpdateStatus = {
+  state: 'idle' | 'checking' | 'downloading' | 'verifying' | 'extracting' | 'activating' | 'restarting' | 'error'
+  target_version: string
+  progress_pct: number
+  downloaded_bytes: number
+  total_bytes: number
+  message: string
+  error: string
+  started_at: number
+  finished_at: number
+  current_version?: string
+  builtin_version?: string
+  running_overlay?: boolean
+}
+
+export type UpdateCheck = {
+  repo: string
+  current_version: string
+  builtin_version: string
+  running_overlay: boolean
+  overlay_status: string
+  latest_tag: string
+  latest_version: string
+  has_update: boolean
+  release_url: string
+  published_at: string
+  notes: string
+  bundle_available: boolean
+  bundle_size: number
+  can_hot_update: boolean
+  disabled: boolean
+  can_rollback: boolean
+  previous_version: string
+  github_proxy: string
+  docker_upgrade_cmd: string
+  compose_upgrade_cmd: string
+  checked_at: number
+  upgrade_status: UpdateStatus
+}
+
 export type Overview = {
   now: string
   now_ts: number
@@ -352,6 +429,7 @@ export type Settings = {
     icon: string
   }
   channels: string[]
+  update_github_proxy?: string
   sdk_ready: boolean
   dry_run: boolean
   repo?: string

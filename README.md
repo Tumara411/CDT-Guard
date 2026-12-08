@@ -115,8 +115,8 @@ flowchart LR
 | **并发与性能** | 保活、换班、均衡、闲散与账单全面升级为有界线程池并发巡检（`CDT_REFRESH_WORKERS`）；同周期内自动合并同 AK 的 CDT 查询与同地域 100 台批量 `DescribeInstances` 预取；内置 `AcsClient` 连接池复用；后端启用 **GZip 压缩**、静态资源强缓存、SQLite 页缓存与 `/overview` N+1 查询消除；前端支持后台标签页暂停轮询与基于历史采样的 **24 小时流量真实走势与速率估算**。 |
 | **防烧钱护盾** | 停机默认使用 `StoppedMode=StopCharging`（节省停机）；超限与熔断支持自动携带 `ForceStop=true` 强制停机防止死机拖延；新增**多级流量提前预警**（按月去重）、**低余额预警（CNY/USD）**与**月账单预算预警**。 |
 | **DDNS 与通知** | 原生支持 **Cloudflare** 与 **阿里云 DNS（Alidns）**；支持 **IPv4（`A`）与 IPv6（`AAAA`）双栈同步**；支持 `.com.cn` / `.co.uk` / `.eu.org` 等多级后缀自动拆根；Cloudflare 支持 Zone/Record 缓存与缺失记录自动创建；通知支持 **Telegram（含自定义反代）**、**Bark（iOS 原生推送，支持自建服务、粘贴完整 URL 自动拆分与专注模式智能分级穿透）**、**SMTP 邮件**与 **Webhook**，多渠道并发派发且共用连接池。 |
-| **安全与运维** | 自动识别 HTTPS / 反代下发 `Secure` Cookie 并注入安全响应头；提供 `readonly` / `admin` 分权 **外部 API Token**；内置标准 **Prometheus `/metrics`** 指标端点；支持 **PBKDF2 + AES-256-GCM 加密配置备份与跨机恢复**、CSV/JSON 批量导入实例。 |
-| **界面与工程** | 默认切换为 **墨池 · Claude（Inkpond）** 双色编辑风 WebUI；合并双套前端为单工程单次构建；迁移至 FastAPI `lifespan`；GitHub Actions 集成 30 套全量自动化测试与 `amd64` / `arm64` 多架构自动发版。 |
+| **安全与运维** | 自动识别 HTTPS / 反代下发 `Secure` Cookie 并注入安全响应头；提供 `readonly` / `admin` 分权 **外部 API Token**；内置标准 **Prometheus `/metrics`** 指标端点；支持 **WebUI 在线一键升级与自动崩溃回滚**（SHA-256 校验、原地热重启，无需挂载 `docker.sock`，支持可选 GitHub 加速前缀与一键回滚）；支持 **PBKDF2 + AES-256-GCM 加密配置备份与跨机恢复**、CSV/JSON 批量导入实例。 |
+| **界面与工程** | 默认切换为 **墨池 · Claude（Inkpond）** 双色编辑风 WebUI，新增 **单实例 24h / 7 天历史流量曲线与阈值触达时间（ETA）预测弹窗**；合并双套前端为单工程单次构建；迁移至 FastAPI `lifespan`；GitHub Actions 集成全量自动化测试、Release 热更包与 `amd64` / `arm64` 多架构自动发版。 |
 
 ---
 

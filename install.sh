@@ -228,9 +228,13 @@ docker info >/dev/null 2>&1 ||
 
 say "拉取镜像"
 if ! docker pull "$IMAGE"; then
-    warn "从 ghcr.io 拉取失败（国内网络常见），改用 Docker Hub 同名镜像"
-    IMAGE="${DOCKERHUB_IMAGE:-beacherz/cdt-management:latest}"
-    docker pull "$IMAGE" || die "镜像拉取失败。可以自己 build（见 README），或用 IMAGE=你的镜像地址 重跑。"
+    if [ -n "${DOCKERHUB_IMAGE:-}" ]; then
+        warn "从 ghcr.io 拉取失败，改用自定义备用镜像 $DOCKERHUB_IMAGE"
+        IMAGE="$DOCKERHUB_IMAGE"
+        docker pull "$IMAGE" || die "镜像拉取失败。可以自行构建（见 README），或用 IMAGE=镜像加速地址 重跑。"
+    else
+        die "从 ghcr.io 拉取镜像失败（国内网络可配置 Docker 镜像加速，或用 IMAGE=代理前缀/ghcr.io/tumara411/cdt-management:latest 重跑）。"
+    fi
 fi
 LATEST="$(image_version)"
 

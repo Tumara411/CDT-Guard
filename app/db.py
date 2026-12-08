@@ -377,6 +377,8 @@ DEFAULTS: dict[str, str] = {
     "notify_bark_sound": "",
     "notify_bark_level": "auto",
     "notify_bark_icon": "",
+    # 在线升级：可选 GitHub 加速前缀（例如 https://gh-proxy.com/）
+    "update_github_proxy": "",
 }
 
 

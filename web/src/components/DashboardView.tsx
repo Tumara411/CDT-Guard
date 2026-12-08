@@ -16,6 +16,7 @@ import {
   Scale,
   Server as ServerIcon,
   ShieldAlert,
+  TrendingUp,
   UserMinus,
   UserPlus,
   X,
@@ -30,6 +31,7 @@ import { ownerBase, ownerIcon, ownerLabel } from '../owners'
 import { Badge, Empty, Meter, OwnerIcon, money, statusLabel, statusTone } from './ui'
 import KoiPondCanvas, { type SceneMode } from './KoiPondCanvas'
 import RegionGlobe from './RegionGlobe'
+import TrafficHistoryModal from './TrafficHistoryModal'
 
 const EVENT_ICON: Record<string, typeof Info> = {
   shift_done: Zap,
@@ -217,6 +219,7 @@ export default function DashboardView({
 }) {
   const [eventCount, setEventCount] = useState(RECENT_EVENT_PAGE)
   const [selectedRegion, setSelectedRegion] = useState('')
+  const [historyServer, setHistoryServer] = useState<Server | null>(null)
 
   const servers = overview.servers
   const running = servers.filter((s) => s.instance_status === 'Running').length
@@ -619,7 +622,12 @@ export default function DashboardView({
                         </div>
                       </td>
                       <td data-label="流量">
-                        <div className="inst-flow">
+                        <button
+                          type="button"
+                          className="inst-flow inst-flow-btn"
+                          title="点击查看 24h / 7 天历史流量曲线与预计触达阈值时间（ETA）"
+                          onClick={() => setHistoryServer(server)}
+                        >
                           <Meter
                             used={server.traffic_used}
                             quota={server.quota_gb}
@@ -627,7 +635,8 @@ export default function DashboardView({
                             region={server.region_id}
                             compact
                           />
-                        </div>
+                          <TrendingUp size={11} className="inst-flow-hint" aria-hidden />
+                        </button>
                       </td>
                     </tr>
                   )
@@ -674,6 +683,10 @@ export default function DashboardView({
           )}
         </div>
       </div>
+
+      {historyServer && (
+        <TrafficHistoryModal server={historyServer} onClose={() => setHistoryServer(null)} />
+      )}
     </>
   )
 }

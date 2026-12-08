@@ -18,6 +18,7 @@ import {
   Scale,
   Server as ServerIcon,
   Trash2,
+  TrendingUp,
   Upload,
 } from 'lucide-react'
 import { post } from '../api'
@@ -44,6 +45,7 @@ import {
   statusTone,
   stoppedModeLabel,
 } from './ui'
+import TrafficHistoryModal from './TrafficHistoryModal'
 
 /**
  * 归属胶囊：卡片和列表共用这一份。
@@ -157,6 +159,7 @@ export default function ServersView({
     errors: { row: number; label: string; error: string }[]
   } | null>(null)
   const [batchErr, setBatchErr] = useState('')
+  const [historyServer, setHistoryServer] = useState<Server | null>(null)
 
   async function runBatchImport() {
     const raw = batchText.trim()
@@ -329,6 +332,7 @@ export default function ServersView({
           onAction={onAction}
           onAddToKeepalive={onAddToKeepalive}
           onBilling={onBilling}
+          onHistory={setHistoryServer}
         />
       ) : (
         <div className="server-grid">
@@ -378,6 +382,13 @@ export default function ServersView({
                   <div className="actions">
                     <button
                       className="btn ghost icon sm"
+                      title="历史流量与阈值预测"
+                      onClick={() => setHistoryServer(server)}
+                    >
+                      <TrendingUp size={13} />
+                    </button>
+                    <button
+                      className="btn ghost icon sm"
                       title="刷新状态"
                       disabled={busy}
                       onClick={() => onRefresh(server)}
@@ -424,12 +435,19 @@ export default function ServersView({
                   </span>
                 </div>
 
-                <Meter
-                  used={server.traffic_used}
-                  quota={server.quota_gb}
-                  threshold={server.threshold_gb}
-                  region={server.region_id}
-                />
+                <button
+                  type="button"
+                  className="meter-click-wrap"
+                  title="点击查看 24h / 7 天历史流量曲线与预计触达阈值时间（ETA）"
+                  onClick={() => setHistoryServer(server)}
+                >
+                  <Meter
+                    used={server.traffic_used}
+                    quota={server.quota_gb}
+                    threshold={server.threshold_gb}
+                    region={server.region_id}
+                  />
+                </button>
 
                 <CostRow
                   billing={server.billing}
@@ -558,6 +576,10 @@ export default function ServersView({
           )}
         </Modal>
       )}
+
+      {historyServer && (
+        <TrafficHistoryModal server={historyServer} onClose={() => setHistoryServer(null)} />
+      )}
     </>
   )
 }
@@ -574,6 +596,7 @@ function ServerTable({
   onAction,
   onAddToKeepalive,
   onBilling,
+  onHistory,
 }: {
   servers: Server[]
   owners: Map<number, Managed>
@@ -585,6 +608,7 @@ function ServerTable({
   onAction: (server: Server, action: 'start' | 'stop') => void
   onAddToKeepalive: (server: Server) => void
   onBilling: (server: Server) => void
+  onHistory: (server: Server) => void
 }) {
   return (
     <div className="card server-table-card">
@@ -670,7 +694,12 @@ function ServerTable({
                   </div>
                 </td>
                 <td data-label="流量 / 配额">
-                  <div className="server-table-meter">
+                  <button
+                    type="button"
+                    className="server-table-meter server-table-meter-btn"
+                    title="点击查看 24h / 7 天历史流量曲线与预计触达阈值时间（ETA）"
+                    onClick={() => onHistory(server)}
+                  >
                     <span className="server-table-mono">
                       {(server.traffic_used ?? 0).toFixed(1)}
                     </span>
@@ -678,7 +707,8 @@ function ServerTable({
                     {(server.traffic_used ?? 0) >= server.threshold_gb && (
                       <AlertTriangle size={11} style={{ color: 'var(--red)' }} />
                     )}
-                  </div>
+                    <TrendingUp size={11} className="inst-flow-hint" aria-hidden />
+                  </button>
                 </td>
                 <td className="server-table-cost" data-label="费用">
                   <CostRow
@@ -693,6 +723,13 @@ function ServerTable({
                 </td>
                 <td data-label="操作">
                   <div className="server-table-actions">
+                    <button
+                      className="btn ghost icon sm"
+                      title="历史流量与阈值预测"
+                      onClick={() => onHistory(server)}
+                    >
+                      <TrendingUp size={13} />
+                    </button>
                     <button
                       className="btn ghost icon sm"
                       title="刷新状态"

@@ -42,7 +42,7 @@ if str(ROOT) not in sys.path:
 
 from fastapi.testclient import TestClient
 
-from app import aliyun, api, billing, db, ddns, dns, main, notify, ops, repo, shift
+from app import aliyun, api, billing, db, ddns, dns, main, notify, ops, repo, settings, shift, updater
 
 
 def _reset_db() -> None:
@@ -805,6 +805,206 @@ class TestV2Enhancements(unittest.TestCase):
         ov_data = r_ov.json()
         self.assertIn("traffic_trend", ov_data)
         self.assertIn("bark", ov_data["notifications"])
+
+    # 12) 在线自升级：版本检查、SHA-256 校验、防穿越、依赖校验、热更激活与回滚
+    def test_online_updater_e2e_security_and_rollback(self) -> None:
+        import hashlib
+        import io
+        import tarfile
+        import time as _time
+
+        self.assertGreater(updater.parse_version("v2.10.0"), updater.parse_version("v2.3.0"))
+        self.assertEqual(updater.parse_version("2.3.0"), updater.parse_version("v2.3.0"))
+
+        def make_bundle(version: str = "9.9.9", extra_req: str = "", evil_path: str = "") -> tuple[bytes, str]:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                files = {
+                    "app/main.py": b"# upgraded app\n",
+                    "app/static/index.html": b"<!doctype html><html></html>",
+                    "manifest.json": json.dumps({"version": version}).encode("utf-8"),
+                    "requirements.txt": (extra_req or "fastapi>=0.115.0\nrequests>=2.32.0\n").encode("utf-8"),
+                }
+                if evil_path:
+                    files[evil_path] = b"pwned"
+                for name, raw in files.items():
+                    ti = tarfile.TarInfo(name=name)
+                    ti.size = len(raw)
+                    tf.addfile(ti, io.BytesIO(raw))
+            data = buf.getvalue()
+            return data, hashlib.sha256(data).hexdigest()
+
+        repo_slug = settings.REPO
+        bundle_url = f"https://github.com/{repo_slug}/releases/download/v9.9.9/{updater.BUNDLE_NAME}"
+        sha_url = f"https://github.com/{repo_slug}/releases/download/v9.9.9/{updater.CHECKSUM_NAME}"
+        release_json = {
+            "tag_name": "v9.9.9",
+            "html_url": f"https://github.com/{repo_slug}/releases/tag/v9.9.9",
+            "published_at": "2026-12-09T00:00:00Z",
+            "body": "- 新增在线升级测试版",
+            "assets": [
+                {"name": updater.BUNDLE_NAME, "browser_download_url": bundle_url, "size": 1024},
+                {"name": updater.CHECKSUM_NAME, "browser_download_url": sha_url, "size": 96},
+            ],
+        }
+
+        def fake_get_factory(bundle_bytes: bytes, sha_text: str):
+            def _fake_get(url: str, **_kwargs):
+                resp = mock.Mock()
+                resp.status_code = 200
+                resp.__enter__ = lambda s: s
+                resp.__exit__ = lambda s, *a: False
+                if "api.github.com" in url:
+                    resp.json.return_value = release_json
+                    resp.headers = {}
+                elif url.endswith(".sha256"):
+                    raw = sha_text.encode("utf-8")
+                    resp.headers = {"content-length": str(len(raw))}
+                    resp.iter_content = lambda chunk_size=32768: [raw]
+                else:
+                    resp.headers = {"content-length": str(len(bundle_bytes))}
+                    resp.iter_content = lambda chunk_size=32768: [bundle_bytes]
+                return resp
+
+            return _fake_get
+
+        headers = self._setup_admin()
+        updater._check_cache.clear()
+        updater._set_state(state="idle", error="", message="", target_version="")
+
+        # 1) SHA-256 篡改拦截
+        good_bytes, good_sha = make_bundle("9.9.9")
+        with mock.patch("app.updater.requests.get", side_effect=fake_get_factory(good_bytes, "0" * 64)):
+            updater._run_upgrade_worker(repo_slug, "", False, None, None)
+        self.assertEqual(updater.get_status()["state"], "error")
+        self.assertIn("SHA-256", updater.get_status()["error"])
+        self.assertIsNone(updater.read_active())
+
+        # 2) 目录穿越 tar 拦截
+        evil_bytes, evil_sha = make_bundle("9.9.9", evil_path="../../escape.txt")
+        with mock.patch("app.updater.requests.get", side_effect=fake_get_factory(evil_bytes, evil_sha)):
+            updater._run_upgrade_worker(repo_slug, "", False, None, None)
+        self.assertEqual(updater.get_status()["state"], "error")
+        self.assertIn("非法路径", updater.get_status()["error"])
+
+        # 3) 新增未安装 Python 依赖拦截
+        req_bytes, req_sha = make_bundle("9.9.9", extra_req="nonexistent-cdt-dep-xyz>=9.0\n")
+        with mock.patch("app.updater.requests.get", side_effect=fake_get_factory(req_bytes, req_sha)):
+            updater._run_upgrade_worker(repo_slug, "", False, None, None)
+        self.assertEqual(updater.get_status()["state"], "error")
+        self.assertIn("Python 依赖", updater.get_status()["error"])
+
+        # 4) 完整合法升级流程（通过 HTTP API 触发，校验激活状态 + 重启回调 + 权限拦截）
+        updater._set_state(state="idle", error="", message="")
+        restarted: list[bool] = []
+        self.app.state.request_restart = lambda: restarted.append(True)
+
+        r_tok = self.client.post("/api/v1/tokens", json={"name": "ro-upd", "scope": "readonly"}, headers=headers)
+        ro_tok = r_tok.json()["token"]
+        raw_client = TestClient(self.app)
+        self.assertEqual(
+            raw_client.post("/api/v1/system/update/apply", headers={"Authorization": f"Bearer {ro_tok}"}).status_code,
+            403,
+        )
+
+        with mock.patch(
+            "app.updater.requests.get",
+            side_effect=fake_get_factory(good_bytes, f"{good_sha}  {updater.BUNDLE_NAME}\n"),
+        ):
+            r_chk = self.client.get("/api/v1/system/update?force=1")
+            self.assertEqual(r_chk.status_code, 200, r_chk.text)
+            chk = r_chk.json()
+            self.assertTrue(chk["has_update"])
+            self.assertTrue(chk["can_hot_update"])
+            self.assertEqual(chk["latest_version"], "9.9.9")
+
+            r_apply = self.client.post(
+                "/api/v1/system/update/apply",
+                json={"proxy": "https://gh-proxy.com"},
+                headers=headers,
+            )
+            self.assertEqual(r_apply.status_code, 200, r_apply.text)
+
+            deadline = _time.time() + 5.0
+            while _time.time() < deadline:
+                st = self.client.get("/api/v1/system/update/status").json()
+                if st["state"] in ("restarting", "error"):
+                    break
+                _time.sleep(0.05)
+
+        st_final = updater.get_status()
+        self.assertEqual(st_final["state"], "restarting", st_final)
+        self.assertEqual(len(restarted), 1)
+        active = updater.read_active()
+        self.assertIsNotNone(active)
+        self.assertEqual(active["version"], "9.9.9")
+        self.assertEqual(active["status"], "pending")
+        self.assertTrue((Path(active["path"]) / "app" / "main.py").is_file())
+
+        # 5) 模拟重启后标记健康 & 执行一键回滚
+        with mock.patch.object(settings, "VERSION", "9.9.9"):
+            updater.mark_boot_healthy()
+        self.assertEqual(updater.read_active()["status"], "healthy")
+
+        updater._set_state(state="idle", error="", message="")
+        r_rb = self.client.post("/api/v1/system/update/rollback", headers=headers)
+        self.assertEqual(r_rb.status_code, 200, r_rb.text)
+        self.assertIsNone(updater.read_active())
+        self.assertEqual(len(restarted), 2)
+        updater._set_state(state="idle", error="", message="")
+
+    # 13) 实例级 7 天 / 24 小时历史流量曲线、跨月归零兼容与 ETA 预测
+    def test_server_traffic_history_7d_eta_and_month_reset(self) -> None:
+        import datetime as dt
+
+        self._setup_admin()
+        sid = repo.upsert_server(
+            {
+                "label": "香港-历史曲线",
+                "access_key_id": "AK_HIST_1",
+                "access_key_secret": "SK_HIST_1",
+                "region_id": "cn-hongkong",
+                "instance_id": "i-hist1",
+                "quota_gb": 200,
+                "threshold_gb": 180,
+            }
+        )
+        repo.update_server_runtime(sid, traffic=100.0, status="Running")
+
+        now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
+        samples = [
+            (now_ts - 120 * 3600, 150.0, "Running"),
+            (now_ts - 96 * 3600, 170.0, "Running"),   # +20 GB
+            (now_ts - 72 * 3600, 10.0, "Running"),    # 跨月清零，新月已用 +10 GB
+            (now_ts - 48 * 3600, 40.0, "Running"),    # +30 GB
+            (now_ts - 24 * 3600, 76.0, "Running"),    # +36 GB
+            (now_ts - 12 * 3600, 88.0, "Running"),    # +12 GB
+            (now_ts - 60, 100.0, "Running"),          # +12 GB（近 24h 共 +24 GB => ~1.0 GB/h）
+        ]
+        for ts_v, used_v, st_v in samples:
+            db.execute(
+                "INSERT INTO traffic_samples (server_id, ts, used, status) VALUES (?, ?, ?, ?)",
+                (sid, ts_v, used_v, st_v),
+            )
+
+        r7 = self.client.get(f"/api/v1/servers/{sid}/samples?hours=168")
+        self.assertEqual(r7.status_code, 200, r7.text)
+        s7 = r7.json()["summary"]
+        self.assertEqual(len(s7["points"]), 42)
+        self.assertEqual(len(s7["daily"]), 7)
+        self.assertAlmostEqual(s7["delta_gb"], 120.0, places=1)
+        self.assertAlmostEqual(s7["burn_rate_gbh"], 1.0, places=1)
+        self.assertAlmostEqual(s7["remaining_gb"], 80.0, places=1)
+        self.assertIsNotNone(s7["eta_hours"])
+        self.assertAlmostEqual(s7["eta_hours"], 80.0, delta=2.0)
+        self.assertEqual(s7["eta_state"], "ok")
+
+        r24 = self.client.get(f"/api/v1/servers/{sid}/samples?hours=24")
+        self.assertEqual(r24.status_code, 200)
+        s24 = r24.json()["summary"]
+        self.assertEqual(len(s24["points"]), 24)
+        self.assertGreaterEqual(s24["delta_gb"], 23.5)
+        self.assertLessEqual(s24["delta_gb"], 24.5)
 
 
 if __name__ == "__main__":

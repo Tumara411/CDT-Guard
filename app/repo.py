@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import math
 import threading
@@ -824,6 +825,210 @@ def traffic_trend(
         "delta_gb": delta_gb,
         "burn_rate_gbh": burn_rate,
         "threshold_pct": threshold_pct,
+    }
+
+
+def server_traffic_history(
+    server: dict[str, Any],
+    hours: int = 168,
+    points: int | None = None,
+    tz_offset_seconds: int = 8 * 3600,
+    now_ts: int | None = None,
+) -> dict[str, Any]:
+    """聚合单台实例过去 24h / 7d 的历史流量曲线、按日增量与预计触达阈值时间（ETA）。
+
+    - 自动处理月初 CDT 流量归零（只累计正增量，跨月不出现负消耗）。
+    - 输出固定桶数 points（供前端绘制累计面积线 + 分段增量柱状图）与按日统计 daily。
+    """
+    server_id = int(server["id"])
+    now = int(now_ts if now_ts is not None else time.time())
+    span_hours = max(1, min(int(hours), 720))
+    span_secs = span_hours * 3600
+    since = now - span_secs
+    buckets = points if points is not None else (24 if span_hours <= 24 else 42)
+    buckets = max(6, min(int(buckets), 60))
+
+    quota_gb = float(server.get("quota_gb") or 200.0)
+    threshold_gb = float(server.get("threshold_gb") or quota_gb * 0.9)
+    current_gb = float(server.get("traffic_used")) if server.get("traffic_used") is not None else 0.0
+
+    rows = db.query(
+        "SELECT ts, used, status FROM traffic_samples WHERE server_id=? AND ts>=? ORDER BY ts ASC",
+        (server_id, since),
+    )
+    items = [dict(r) for r in rows]
+
+    seed = db.query_one(
+        "SELECT ts, used, status FROM traffic_samples WHERE server_id=? AND ts<? ORDER BY ts DESC LIMIT 1",
+        (server_id, since),
+    )
+
+    tz = dt.timezone(dt.timedelta(seconds=tz_offset_seconds))
+
+    def _day_key(ts_val: int) -> str:
+        return dt.datetime.fromtimestamp(ts_val, tz=tz).strftime("%Y-%m-%d")
+
+    def _empty_result() -> dict[str, Any]:
+        remaining = round(max(0.0, threshold_gb - current_gb), 2)
+        reached = server.get("traffic_used") is not None and current_gb >= threshold_gb
+        return {
+            "server_id": server_id,
+            "hours": span_hours,
+            "sample_count": len(items),
+            "current_gb": round(current_gb, 2),
+            "quota_gb": round(quota_gb, 2),
+            "threshold_gb": round(threshold_gb, 2),
+            "remaining_gb": remaining,
+            "delta_gb": 0.0,
+            "burn_rate_gbh": 0.0,
+            "burn_rate_day": 0.0,
+            "eta_hours": 0.0 if reached else None,
+            "eta_ts": now if reached else None,
+            "eta_state": "reached" if reached else "insufficient",
+            "points": [],
+            "daily": [],
+        }
+
+    if len(items) < 2 and seed is None:
+        return _empty_result()
+    if not items:
+        return _empty_result()
+
+    # 逐条计算正增量（兼容月初流量清零），同时按本地自然日汇总 daily。
+    # 若窗口起点前有 seed 样本且未跨月清零，则在 since 边界做线性插值，
+    # 避免把窗口之前那段间隔的流量误算进当前 24h / 7d 增量里。
+    prev_status = str(seed["status"] or "") if seed is not None else str(items[0]["status"] or "")
+    first_ts = int(items[0]["ts"])
+    if seed is not None:
+        t0, u0 = int(seed["ts"]), float(seed["used"] or 0.0)
+        u1 = float(items[0]["used"] or 0.0)
+        if first_ts >= since and first_ts > t0 and u1 >= u0:
+            frac = max(0.0, min(1.0, (since - t0) / (first_ts - t0)))
+            prev_used = u0 + (u1 - u0) * frac
+        else:
+            prev_used = u0
+        start_ts = since
+    else:
+        prev_used = float(items[0]["used"] or 0.0)
+        start_ts = first_ts
+
+    # 若只有一条窗口内样本且无更早时间差，退回空曲线
+    last_sample_t = int(items[-1]["ts"])
+    if last_sample_t <= start_ts and len(items) < 2:
+        return _empty_result()
+
+    sample_events: list[tuple[int, float, float, str]] = []
+    daily_delta: dict[str, float] = {}
+    daily_peak: dict[str, float] = {}
+    total_delta = 0.0
+    baseline_used = prev_used
+
+    for idx_i, row in enumerate(items):
+        ts_val = int(row["ts"])
+        used_val = float(row["used"] or 0.0)
+        st_val = str(row["status"] or "")
+        if idx_i == 0 and seed is None:
+            seg = 0.0
+        elif used_val >= prev_used:
+            seg = used_val - prev_used
+        else:
+            # 跨月清零：新月从 0 涨到 used_val
+            seg = used_val
+        total_delta += seg
+        dkey = _day_key(ts_val)
+        daily_delta[dkey] = daily_delta.get(dkey, 0.0) + seg
+        daily_peak[dkey] = max(daily_peak.get(dkey, 0.0), used_val)
+        sample_events.append((ts_val, used_val, seg, st_val))
+        prev_used = used_val
+
+    effective_span = max(60, now - start_ts)
+    step = effective_span / (buckets - 1)
+
+    cur_used = baseline_used
+    cur_status = prev_status
+    ev_idx = 0
+    n_ev = len(sample_events)
+    series: list[dict[str, Any]] = []
+
+    for b in range(buckets):
+        edge = int(start_ts + b * step) if b < buckets - 1 else now
+        bucket_delta = 0.0
+        while ev_idx < n_ev and sample_events[ev_idx][0] <= edge:
+            _, u_val, seg_val, st_val = sample_events[ev_idx]
+            cur_used = u_val
+            if st_val:
+                cur_status = st_val
+            bucket_delta += seg_val
+            ev_idx += 1
+        series.append(
+            {
+                "ts": edge,
+                "used_gb": round(cur_used, 2),
+                "delta_gb": round(bucket_delta, 3),
+                "status": cur_status,
+            }
+        )
+
+    # 补齐最近 N 天的自然日列表（即使某天没消耗也占一格，柱状图才整齐）
+    day_count = max(1, min(7, (span_hours + 23) // 24))
+    today_dt = dt.datetime.fromtimestamp(now, tz=tz).date()
+    daily_list: list[dict[str, Any]] = []
+    for offset in range(day_count - 1, -1, -1):
+        d = today_dt - dt.timedelta(days=offset)
+        dkey = d.isoformat()
+        daily_list.append(
+            {
+                "date": dkey,
+                "label": d.strftime("%m-%d"),
+                "delta_gb": round(daily_delta.get(dkey, 0.0), 2),
+                "peak_gb": round(daily_peak.get(dkey, 0.0), 2),
+            }
+        )
+
+    # 有效采样跨度：用首尾实际观测时间（含前导基线）估算真实速率，避免刚添加机器被 7 天分母摊薄
+    obs_span_secs = max(60, (last_sample_t - start_ts) if seed is not None else (last_sample_t - first_ts))
+    obs_hours = max(obs_span_secs / 3600.0, 1.0 / 60.0)
+    burn_rate_gbh = round(total_delta / obs_hours, 3) if total_delta > 0 else 0.0
+    burn_rate_day = round(burn_rate_gbh * 24.0, 2)
+
+    latest_used = current_gb if server.get("traffic_used") is not None else cur_used
+    remaining_gb = round(max(0.0, threshold_gb - latest_used), 2)
+
+    if latest_used >= threshold_gb:
+        eta_hours: float | None = 0.0
+        eta_ts: int | None = now
+        eta_state = "reached"
+    elif burn_rate_gbh >= 0.005:
+        raw_eta = remaining_gb / burn_rate_gbh
+        if raw_eta <= 24.0 * 365.0:
+            eta_hours = round(raw_eta, 1)
+            eta_ts = int(now + raw_eta * 3600.0)
+            eta_state = "critical" if raw_eta <= 12.0 else ("warn" if raw_eta <= 48.0 else "ok")
+        else:
+            eta_hours = None
+            eta_ts = None
+            eta_state = "idle"
+    else:
+        eta_hours = None
+        eta_ts = None
+        eta_state = "idle"
+
+    return {
+        "server_id": server_id,
+        "hours": span_hours,
+        "sample_count": len(items),
+        "current_gb": round(latest_used, 2),
+        "quota_gb": round(quota_gb, 2),
+        "threshold_gb": round(threshold_gb, 2),
+        "remaining_gb": remaining_gb,
+        "delta_gb": round(total_delta, 2),
+        "burn_rate_gbh": burn_rate_gbh,
+        "burn_rate_day": burn_rate_day,
+        "eta_hours": eta_hours,
+        "eta_ts": eta_ts,
+        "eta_state": eta_state,
+        "points": series,
+        "daily": daily_list,
     }
 
 

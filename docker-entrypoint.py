@@ -17,7 +17,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -145,6 +147,120 @@ def fail_not_writable(path: Path, uid: int, gid: int) -> None:
     )
 
 
+def _parse_version(raw: str) -> tuple[int, ...]:
+    text = (raw or "").strip()
+    if text.startswith(("v", "V")):
+        text = text[1:]
+    core = re.split(r"[-+]", text, maxsplit=1)[0]
+    parts: list[int] = []
+    for seg in core.split("."):
+        if not seg.isdigit():
+            return (0,)
+        parts.append(int(seg))
+    return tuple(parts) if parts else (0,)
+
+
+def _read_builtin_version(builtin_dir: Path) -> str:
+    settings_py = builtin_dir / "app" / "settings.py"
+    try:
+        text = settings_py.read_text(encoding="utf-8")
+        matched = re.search(r'^VERSION\s*=\s*"([^"]+)"', text, re.MULTILINE)
+        if matched:
+            return matched.group(1).strip()
+    except OSError:
+        pass
+    return "0.0.0"
+
+
+def _write_json_atomic(path: Path, data: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def resolve_active_overlay(data_dir: Path, builtin_dir: Path, builtin_ver: str) -> Path | None:
+    """检查 /data/updates/active.json：若存在更新的在线热更版本则返回其目录。
+
+    包含两道自动护栏：
+      1) 若 Docker 镜像本身已升级到 >= 热更版本，自动清理旧指针并切回镜像内置代码；
+      2) 若新热更版本连续 2 次未完成健康启动（pending 且 boot_attempts >= 2），
+         自动回滚至上一健康版本或镜像内置版本，防止面板被升挂。
+    """
+    active_path = data_dir / "updates" / "active.json"
+    try:
+        raw = active_path.read_text(encoding="utf-8")
+        active = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(active, dict):
+        return None
+
+    ver = str(active.get("version") or "").lstrip("vV")
+    rel_raw = str(active.get("path") or "").strip()
+    if not ver or not rel_raw:
+        return None
+
+    # 镜像版本已追平或反超热更版本：清理过期热更，直接跑新镜像
+    if _parse_version(ver) <= _parse_version(builtin_ver):
+        log(f"镜像内置版本 v{builtin_ver} 已不低于热更版本 v{ver}，自动切换回镜像内置代码")
+        try:
+            active_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+
+    releases_root = (data_dir / "updates" / "releases").resolve()
+    try:
+        target = Path(rel_raw).resolve()
+        if not target.is_relative_to(releases_root) or not (target / "app" / "main.py").is_file():
+            log(f"忽略无效热更目录：{rel_raw}")
+            return None
+    except (OSError, ValueError):
+        return None
+
+    status = str(active.get("status") or "healthy")
+    attempts = int(active.get("boot_attempts") or 0)
+    if status == "pending":
+        if attempts >= 2:
+            log(f"热更版本 v{ver} 连续 {attempts} 次启动未就绪，触发自动回滚")
+            prev_raw = str(active.get("previous_path") or "").strip()
+            prev_ver = str(active.get("previous_version") or "").lstrip("vV")
+            if prev_raw and prev_ver and _parse_version(prev_ver) > _parse_version(builtin_ver):
+                try:
+                    prev_target = Path(prev_raw).resolve()
+                    if prev_target.is_relative_to(releases_root) and (prev_target / "app" / "main.py").is_file():
+                        _write_json_atomic(
+                            active_path,
+                            {
+                                "version": prev_ver,
+                                "path": str(prev_target),
+                                "status": "healthy",
+                                "boot_attempts": 0,
+                                "previous_version": builtin_ver,
+                                "previous_path": "",
+                            },
+                        )
+                        log(f"已自动回滚至上一健康版本 v{prev_ver}")
+                        return prev_target
+                except (OSError, ValueError):
+                    pass
+            try:
+                active_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            log(f"已自动回滚至镜像内置版本 v{builtin_ver}")
+            return None
+
+        active["boot_attempts"] = attempts + 1
+        try:
+            _write_json_atomic(active_path, active)
+        except OSError:
+            pass
+
+    log(f"已激活在线升级版本 v{ver}（镜像内置 v{builtin_ver}）")
+    return target
+
+
 def main() -> int:
     data_dir = Path(os.environ.get("CDT_DATA_DIR") or "/data").expanduser()
     try:
@@ -193,6 +309,25 @@ def main() -> int:
     if not probe_writable(data_dir):
         fail_not_writable(data_dir, uid, gid)
         return 1
+
+    # 4. 暴露内置目录与入口脚本路径，供在线升级模块核对依赖与执行原地重启
+    builtin_dir = Path(__file__).resolve().parent
+    builtin_ver = _read_builtin_version(builtin_dir)
+    os.environ["CDT_DATA_DIR"] = str(data_dir)
+    os.environ["CDT_BUILTIN_APP_DIR"] = str(builtin_dir)
+    os.environ["CDT_BUILTIN_VERSION"] = builtin_ver
+    os.environ["CDT_ENTRYPOINT"] = str(Path(__file__).resolve())
+
+    # 5. 默认拉起面板时检查 /data/updates/active.json；自定义命令（如排障 bash）不劫持
+    if not sys.argv[1:]:
+        overlay = resolve_active_overlay(data_dir, builtin_dir, builtin_ver)
+        if overlay is not None:
+            os.chdir(str(overlay))
+            old_pp = os.environ.get("PYTHONPATH") or ""
+            os.environ["PYTHONPATH"] = f"{overlay}{os.pathsep}{old_pp}" if old_pp else str(overlay)
+            os.environ["CDT_ACTIVE_OVERLAY"] = str(overlay)
+        else:
+            os.environ.pop("CDT_ACTIVE_OVERLAY", None)
 
     # 用 sys.executable 而不是裸 "python"：容器里两者等价，但本地用虚拟环境跑时
     # 裸 "python" 会解析到系统解释器，装好的依赖一个都看不见。
