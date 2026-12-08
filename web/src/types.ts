@@ -94,6 +94,183 @@ export type Server = {
   billing: Billing
   /** 绑定的 DNS 域名；空串 = 没占任何记录 */
   dns_record?: string
+  /** 手动绑定的 Monitor 探针节点 ID（0=自动匹配，-1=不绑定，>0=指定节点） */
+  monitor_node_id?: number
+  /** Monitor 探针实时遥测叠加层（未启用或未匹配时为 null / undefined） */
+  probe?: ServerProbe | null
+}
+
+/** 单台实例的 Monitor 探针实时遥测叠加快照 */
+export type ServerProbe = {
+  node_id: number
+  node_name: string
+  match_mode: string
+  online: boolean
+  country: string
+  group: string
+  os: string
+  kernel: string
+  arch: string
+  virt: string
+  cpu_name: string
+  cpu_cores: number
+  agent_version: string
+  last_seen: number
+  uptime: number
+  cpu: number
+  load: [number, number, number]
+  mem_used: number
+  mem_total: number
+  mem_pct: number
+  swap_used: number
+  swap_total: number
+  swap_pct: number
+  disk_used: number
+  disk_total: number
+  disk_pct: number
+  net_rx_bps: number
+  net_tx_bps: number
+  tcp: number
+  udp: number
+  procs: number
+  day_rx_gb: number
+  day_tx_gb: number
+  month_rx_gb: number
+  month_tx_gb: number
+  total_rx_gb: number
+  total_tx_gb: number
+  /** 自上次阿里云 CDT 官方同步以来的探针未入账公网出向估算（GB） */
+  unbilled_tx_gb: number
+  /** 官方 CDT + 探针未入账估算合计（GB，仅供参考，默认不替代官方停机判定） */
+  estimated_total_gb: number
+  since_cdt_sec: number
+  est_plausible: boolean
+}
+
+export type ProbeSpeedPoint = {
+  ts: number
+  rx_bps: number
+  tx_bps: number
+}
+
+export type ProbeOverview = {
+  enabled: boolean
+  connected: boolean
+  hub_url: string
+  site_name: string
+  last_ok_at: number
+  last_error: string
+  node_count: number
+  matched_count: number
+  online_matched: number
+  total_rx_bps: number
+  total_tx_bps: number
+  day_rx_gb: number
+  day_tx_gb: number
+  total_rx_gb: number
+  total_tx_gb: number
+  top_cpu: { server_id: number; label: string; cpu: number } | null
+  speed_points: ProbeSpeedPoint[]
+  ping_hours: number
+  burst_mbps: number
+  assist_stop: boolean
+}
+
+export type ProbePingSlot = {
+  ts: number
+  ms: number | null
+  tone: 'none' | 'ok' | 'warn' | 'hot' | 'timeout'
+  depth: 0 | 1 | 2
+  loss_pct?: number | null
+  loss_tone?: 'none' | 'ok' | 'warn' | 'hot'
+}
+
+export type ProbePingSeriesPoint = {
+  ts: number
+  ms: number | null
+  loss: number | null
+}
+
+export type ProbePingStrip = {
+  task_id: string
+  name: string
+  latest_ms: number | null
+  typical_ms: number | null
+  avg_ms: number | null
+  p95_ms: number | null
+  loss_pct: number
+  slots: ProbePingSlot[]
+  series?: ProbePingSeriesPoint[]
+}
+
+export type ProbeMetricPoint = {
+  ts: number
+  cpu: number
+  mem_pct: number
+  rx_bps: number
+  tx_bps: number
+}
+
+export type ProbeHistoryResponse = {
+  enabled: boolean
+  bound: boolean
+  match_mode?: string
+  node_id?: number
+  hours: number
+  step?: number
+  cached?: boolean
+  probe?: ServerProbe | null
+  metrics: ProbeMetricPoint[]
+  pings: ProbePingStrip[]
+}
+
+export type ProbeNodeOption = {
+  id: number
+  name: string
+  online: boolean
+  country: string
+  group: string
+  ip: string
+  os: string
+  cpu_cores: number
+}
+
+export type ProbeMatchPreview = {
+  server_id: number
+  server_label: string
+  node_id: number
+  node_name: string
+  node_online: boolean
+  match_mode: string
+}
+
+export type ProbeTestResult = {
+  ok: boolean
+  status: string
+  detail: string
+  hub_url?: string
+  site_name?: string
+  public_page?: boolean | null
+  authed?: boolean
+  node_count?: number
+  online_count?: number
+  nodes?: ProbeNodeOption[]
+  matches?: ProbeMatchPreview[]
+}
+
+export type ProbeSettings = {
+  enabled: boolean
+  url: string
+  auth_mode: 'none' | 'password' | 'cookie'
+  password_configured: boolean
+  cookie_configured: boolean
+  headers_configured: boolean
+  poll_interval: string
+  auto_match: boolean
+  burst_mbps: string
+  burst_seconds: string
+  assist_stop: boolean
+  ping_hours: string
 }
 
 export type Keepalive = {
@@ -303,6 +480,7 @@ export type ServerTrafficSummary = {
 export type ServerSamplesResponse = {
   items: { ts: number; used: number; status: string }[]
   summary: ServerTrafficSummary | null
+  probe?: ServerProbe | null
 }
 
 export type UpdateStatus = {
@@ -364,6 +542,7 @@ export type Overview = {
   balances: BalanceGroup[]
   dns: DnsState
   traffic_trend?: TrafficTrend
+  probe?: ProbeOverview
   notifications: {
     channels: string[]
     telegram: boolean
@@ -377,13 +556,13 @@ export type Overview = {
 /** 外观：存在后端，light / dark 固定，system 才跟随客户端系统主题 */
 export type ThemeMode = 'light' | 'dark' | 'system'
 
-/** 皮肤：classic 墨池 · Claude / glass 蓝色玻璃，整份前端 bundle 切换 */
-export type SkinMode = 'classic' | 'glass'
+/** 顶栏背景场景：锦鲤（ascii-pond）/ 幽灵（ascii-ghost）/ 收起 */
+export type SceneMode = 'koi' | 'wraith' | 'off'
 
 export type Settings = {
   admin_username: string
   theme: ThemeMode
-  skin: SkinMode
+  skin?: string
   timezone: string
   traffic_threshold_pct: string
   traffic_warn_pct?: string
@@ -458,6 +637,7 @@ export type Settings = {
     level: string
     icon: string
   }
+  probe?: ProbeSettings
   channels: string[]
   update_github_proxy?: string
   sdk_ready: boolean

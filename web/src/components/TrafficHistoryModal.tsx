@@ -15,12 +15,21 @@ import {
   X,
 } from 'lucide-react'
 import { api } from '../api'
-import type { Server, ServerSamplesResponse, ServerTrafficSummary } from '../types'
+import type {
+  ProbeHistoryResponse,
+  Server,
+  ServerProbe,
+  ServerSamplesResponse,
+  ServerTrafficSummary,
+} from '../types'
+import { formatGb } from '../lib/format'
 import { regionLabel } from '../regions'
 import { clockText, dateText, monthDayTimeText } from '../time'
 import { Badge, Segmented, statusLabel, statusTone } from './ui'
+import ProbeLatencyPanel from './ProbeLatencyPanel'
 
 type RangeKey = '24h' | '7d' | 'month' | '30d' | '90d'
+export type DrawerTab = 'cdt' | 'probe'
 
 const RANGE_OPTIONS: { value: RangeKey; label: string }[] = [
   { value: '24h', label: '24 小时' },
@@ -69,21 +78,45 @@ function formatEtaDuration(hours: number): string {
 export default function TrafficHistoryModal({
   server,
   servers,
+  initialTab = 'cdt',
+  defaultPingHours = 6,
   onSelectServer,
   onClose,
 }: {
   server: Server
   servers?: Server[]
+  initialTab?: DrawerTab
+  defaultPingHours?: number
   onSelectServer?: (srv: Server) => void
   onClose: () => void
 }) {
+  const hasProbe = Boolean(server.probe)
+  const [activeTab, setActiveTab] = useState<DrawerTab>(() =>
+    initialTab === 'probe' && server.probe ? 'probe' : 'cdt',
+  )
   // 默认聚焦「本月账期」，直接对齐阿里云 CDT 自然月 1 日清零周期
   const [range, setRange] = useState<RangeKey>('month')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [summary, setSummary] = useState<ServerTrafficSummary | null>(null)
+  const [liveProbe, setLiveProbe] = useState<ServerProbe | null>(server.probe ?? null)
   const [hoverIdx, setHoverIdx] = useState<number | null>(null)
   const [hoverBarIdx, setHoverBarIdx] = useState<number | null>(null)
+
+  // Monitor 探针历史与延迟曲线状态
+  const [pingHours, setPingHours] = useState<number>(() =>
+    [1, 6, 24].includes(defaultPingHours) ? defaultPingHours : 6,
+  )
+  const [probeLoading, setProbeLoading] = useState(false)
+  const [probeError, setProbeError] = useState('')
+  const [probeHistory, setProbeHistory] = useState<ProbeHistoryResponse | null>(null)
+
+  useEffect(() => {
+    setLiveProbe(server.probe ?? null)
+    if (!server.probe && activeTab === 'probe') {
+      setActiveTab('cdt')
+    }
+  }, [server.id, server.probe, activeTab])
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -109,6 +142,7 @@ export default function TrafficHistoryModal({
           `/api/v1/servers/${server.id}/samples?range=${r}`,
         )
         setSummary(res.summary)
+        if (res.probe !== undefined) setLiveProbe(res.probe ?? null)
       } catch (err) {
         setError(err instanceof Error ? err.message : '加载历史流量失败')
       } finally {
@@ -118,9 +152,36 @@ export default function TrafficHistoryModal({
     [server.id],
   )
 
+  const fetchProbeHistory = useCallback(
+    async (hrs: number) => {
+      if (!server.probe) return
+      setProbeLoading(true)
+      setProbeError('')
+      try {
+        const res = await api<ProbeHistoryResponse>(
+          `/api/v1/servers/${server.id}/probe-history?hours=${hrs}`,
+        )
+        setProbeHistory(res)
+        if (res.probe) setLiveProbe(res.probe)
+      } catch (err) {
+        setProbeError(err instanceof Error ? err.message : '拉取探针历史失败')
+      } finally {
+        setProbeLoading(false)
+      }
+    },
+    [server.id, server.probe],
+  )
+
   useEffect(() => {
     void fetchHistory(range)
   }, [fetchHistory, range])
+
+  useEffect(() => {
+    setProbeHistory(null)
+    if (activeTab === 'probe' && server.probe) {
+      void fetchProbeHistory(pingHours)
+    }
+  }, [activeTab, server.id, pingHours, fetchProbeHistory, server.probe])
 
   const chart = useMemo(() => {
     if (!summary || summary.points.length < 2) return null
@@ -375,10 +436,17 @@ export default function TrafficHistoryModal({
                 type="button"
                 className="btn ghost icon sm"
                 title="重新拉取分析数据"
-                disabled={loading}
-                onClick={() => void fetchHistory(range)}
+                disabled={activeTab === 'probe' ? probeLoading : loading}
+                onClick={() =>
+                  activeTab === 'probe'
+                    ? void fetchProbeHistory(pingHours)
+                    : void fetchHistory(range)
+                }
               >
-                <RefreshCw size={13} className={loading ? 'spin' : ''} />
+                <RefreshCw
+                  size={13}
+                  className={(activeTab === 'probe' ? probeLoading : loading) ? 'spin' : ''}
+                />
               </button>
               <button
                 type="button"
@@ -390,6 +458,29 @@ export default function TrafficHistoryModal({
               </button>
             </div>
           </div>
+
+          {hasProbe && (
+            <div className="drawer-tabs" role="tablist" aria-label="分析维度切换">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'cdt'}
+                className={`drawer-tab${activeTab === 'cdt' ? ' is-active' : ''}`}
+                onClick={() => setActiveTab('cdt')}
+              >
+                CDT 账期与预测
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'probe'}
+                className={`drawer-tab${activeTab === 'probe' ? ' is-active' : ''}`}
+                onClick={() => setActiveTab('probe')}
+              >
+                实时探针与延迟
+              </button>
+            </div>
+          )}
 
           <div className="th-head-bar">
             <div className="th-meta-pills">
@@ -404,40 +495,81 @@ export default function TrafficHistoryModal({
               </span>
               <code className="th-meta-chip">{server.instance_id}</code>
             </div>
-            <Segmented
-              value={range}
-              onChange={(val) => setRange(val as RangeKey)}
-              options={RANGE_OPTIONS}
-            />
+            {activeTab === 'cdt' && (
+              <Segmented
+                value={range}
+                onChange={(val) => setRange(val as RangeKey)}
+                options={RANGE_OPTIONS}
+              />
+            )}
           </div>
         </div>
 
         {/* 主体可滚动分析区 */}
         <div className="drawer-body">
-          {error && (
-            <div className="auth-error">
-              <AlertTriangle size={14} />
-              <span>{error}</span>
-            </div>
-          )}
-
-          {loading && !summary ? (
-            <div className="th-loading">
-              <LoaderCircle size={18} className="spin" />
-              <span>正在聚合历史采样与计算账期预测…</span>
-            </div>
-          ) : summary ? (
+          {activeTab === 'probe' && hasProbe ? (
+            <ProbeLatencyPanel
+              probe={liveProbe}
+              history={probeHistory}
+              hours={pingHours}
+              loading={probeLoading}
+              error={probeError}
+              onChangeHours={setPingHours}
+            />
+          ) : (
             <>
-              {/* 1) 月底过月健康结论横幅 */}
-              {verdictInfo && (
-                <div className={`th-verdict tone-${verdictInfo.tone}`}>
-                  <verdictInfo.icon size={15} className="th-verdict-icon" />
-                  <div className="th-verdict-text">
-                    <strong>{verdictInfo.title}</strong>
-                    <span>{verdictInfo.detail}</span>
-                  </div>
+              {error && (
+                <div className="auth-error">
+                  <AlertTriangle size={14} />
+                  <span>{error}</span>
                 </div>
               )}
+
+              {loading && !summary ? (
+                <div className="th-loading">
+                  <LoaderCircle size={18} className="spin" />
+                  <span>正在聚合历史采样与计算账期预测…</span>
+                </div>
+              ) : summary ? (
+                <>
+                  {/* 1) 月底过月健康结论横幅 */}
+                  {verdictInfo && (
+                    <div className={`th-verdict tone-${verdictInfo.tone}`}>
+                      <verdictInfo.icon size={15} className="th-verdict-icon" />
+                      <div className="th-verdict-text">
+                        <strong>{verdictInfo.title}</strong>
+                        <span>{verdictInfo.detail}</span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 1b) 双轨口径对照条（仅在关联 Monitor 探针时显示） */}
+                  {liveProbe && (
+                    <div className="th-reconcile-bar tnum">
+                      <span>
+                        <strong>官方 CDT</strong> {summary.current_gb.toFixed(2)} GB
+                      </span>
+                      <span className="th-rec-sep">·</span>
+                      <span>
+                        <strong>未入账估算</strong>{' '}
+                        {liveProbe.unbilled_tx_gb >= 0.01
+                          ? `+${liveProbe.unbilled_tx_gb.toFixed(2)} GB`
+                          : '0.00 GB'}
+                      </span>
+                      <span className="th-rec-sep">·</span>
+                      <span>
+                        <strong>探针本月</strong> ↑{formatGb(liveProbe.month_tx_gb)} ↓
+                        {formatGb(liveProbe.month_rx_gb)}
+                      </span>
+                      <button
+                        type="button"
+                        className="th-rec-link"
+                        onClick={() => setActiveTab('probe')}
+                      >
+                        查看三网延迟 →
+                      </button>
+                    </div>
+                  )}
 
               {/* 2) 账期时间进度 vs 额度消耗进度对照条 */}
               <div className="th-pacing-card">
@@ -728,7 +860,7 @@ export default function TrafficHistoryModal({
                           cy={activePoint.y}
                           r="4"
                           fill="var(--blue)"
-                          stroke="var(--card)"
+                          stroke="var(--panel-solid)"
                           strokeWidth="2"
                         />
                       </g>
@@ -808,14 +940,18 @@ export default function TrafficHistoryModal({
                   </div>
                 </div>
               )}
+                </>
+              ) : null}
             </>
-          ) : null}
+          )}
         </div>
 
         {/* 底部摘要栏 */}
         <div className="drawer-foot">
           <span className="foot-note tnum">
-            历史采样库默认保留 {summary?.retain_days ?? 90} 天（覆盖近 3 个 CDT 自然月）· 零额外阿里云 API 消耗
+            {activeTab === 'probe'
+              ? '实时数据来自 Monitor Hub（网卡口径含内网与重传）· 自动停机默认以阿里云 CDT 官方 API 为准'
+              : `历史采样库默认保留 ${summary?.retain_days ?? 90} 天（覆盖近 3 个 CDT 自然月）· 零额外阿里云 API 消耗`}
           </span>
           <button type="button" className="btn primary sm" onClick={onClose}>
             完成

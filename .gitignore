@@ -22,4 +22,5 @@ test-smoke/
 docs/screenshots/*
 !docs/screenshots/dashboard-*.png
 !docs/screenshots/traffic-history-*.png
+!docs/screenshots/probe-latency-*.png
 !docs/screenshots/notify-showcase-*.png

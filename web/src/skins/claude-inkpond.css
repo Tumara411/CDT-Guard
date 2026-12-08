@@ -1,5 +1,5 @@
 /* ============================================================================
-   CDT-Management · Claude / Inkpond（墨池 · 锦鲤）编辑式设计系统
+   CDT Guard · Claude / Inkpond（墨池 · 锦鲤 / 幽灵）编辑式设计系统
    ----------------------------------------------------------------------------
    灵感源自 Anthropic Claude 与 Inkpond（锦鲤）极简暖纸/深咖排版美学：
    - 浅色：温润宣纸 #f5f4f1 + 象牙纸卡 #fdfcfa + 细发丝描边
@@ -116,6 +116,82 @@
   --shadow-2: 0 1px 2px rgba(0, 0, 0, 0.28), 0 6px 16px -8px rgba(0, 0, 0, 0.45);
   --shadow-3: 0 4px 12px rgba(0, 0, 0, 0.35), 0 16px 36px -18px rgba(0, 0, 0, 0.6);
   --shadow-pop: 0 16px 40px -12px rgba(0, 0, 0, 0.72), 0 2px 10px rgba(0, 0, 0, 0.4);
+}
+
+/* 幽灵场景 · 浅色阴雾调色盘（与 ascii-ghost 雾青灰天空浑然一体） */
+:root[data-scene='wraith']:not([data-theme='dark']) {
+  --bg: #b8bfbd;
+  --panel: #d2d7d5;
+  --panel-solid: #d2d7d5;
+  --panel-soft: #c2c8c6;
+  --panel-inset: rgba(21, 25, 24, 0.055);
+  --fill-subtle: #c5cbca;
+  --fill-field: #dce0de;
+  --popover: #dce0de;
+
+  --ink: #151918;
+  --ink-soft: #262e2c;
+  --muted: #323937;
+  --muted-soft: #4c5552;
+
+  --line: rgba(16, 20, 19, 0.16);
+  --line-strong: rgba(16, 20, 19, 0.26);
+  --ring: #6c7570;
+
+  --accent: #2f5a92;
+  --accent-2: #244776;
+  --accent-grad: linear-gradient(180deg, #35639e 0%, #294f82 100%);
+  --accent-soft: rgba(47, 90, 146, 0.13);
+  --accent-ring: rgba(47, 90, 146, 0.28);
+
+  --green: #2f6a4c;
+  --green-soft: rgba(47, 106, 76, 0.14);
+  --blue: #2f5a92;
+  --blue-soft: rgba(47, 90, 146, 0.14);
+  --red: #962f2f;
+  --red-soft: rgba(150, 47, 47, 0.14);
+  --amber: #5e450c;
+  --amber-soft: rgba(94, 69, 12, 0.15);
+  --violet: #55558f;
+  --violet-soft: rgba(85, 85, 143, 0.14);
+}
+
+/* 幽灵场景 · 深色暗夜调色盘（与 ascii-ghost 磷火暗夜无缝融合） */
+:root[data-scene='wraith'][data-theme='dark'] {
+  --bg: #060808;
+  --panel: #111413;
+  --panel-solid: #111413;
+  --panel-soft: #1b201e;
+  --panel-inset: rgba(230, 236, 233, 0.048);
+  --fill-subtle: #161b19;
+  --fill-field: #141817;
+  --popover: #161a19;
+
+  --ink: #e6e9e8;
+  --ink-soft: #c9d1ce;
+  --muted: #96a09c;
+  --muted-soft: #66706c;
+
+  --line: rgba(230, 236, 233, 0.11);
+  --line-strong: rgba(230, 236, 233, 0.2);
+  --ring: #66706c;
+
+  --accent: #9cb8e6;
+  --accent-2: #b8d0ff;
+  --accent-grad: linear-gradient(180deg, #a8c2ec 0%, #8aa9dc 100%);
+  --accent-soft: rgba(156, 184, 230, 0.15);
+  --accent-ring: rgba(156, 184, 230, 0.3);
+
+  --green: #7fc6a0;
+  --green-soft: rgba(127, 198, 160, 0.15);
+  --blue: #9cb8e6;
+  --blue-soft: rgba(156, 184, 230, 0.15);
+  --red: #e07a7a;
+  --red-soft: rgba(224, 122, 122, 0.15);
+  --amber: #d8b26a;
+  --amber-soft: rgba(216, 178, 106, 0.15);
+  --violet: #a9a9e6;
+  --violet-soft: rgba(169, 169, 230, 0.15);
 }
 
 /* 去除旧版环境光斑与噪声贴图，回归纯粹宣纸 / 暖咖底色 */
@@ -475,6 +551,28 @@ h4 {
   margin-bottom: 24px;
 }
 
+.ink-hero-bleed.is-wraith {
+  min-height: 410px;
+}
+
+/* 浅色幽灵模式下为左侧文字加一层轻柔雾纱，避免重暗角压字 */
+:root[data-scene='wraith']:not([data-theme='dark']) .ink-hero-bleed.is-wraith::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    to right,
+    rgba(184, 191, 189, 0.58),
+    rgba(184, 191, 189, 0.28) 42%,
+    transparent 62%,
+    rgba(184, 191, 189, 0.34)
+  );
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 88px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 88px), transparent);
+}
+
 .koi-canvas {
   position: absolute;
   inset: 0;
@@ -482,8 +580,25 @@ h4 {
   height: 100%;
   pointer-events: none;
   z-index: 0;
-  -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 88px), transparent 100%);
-  mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 88px), transparent 100%);
+  -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 110px), transparent 100%);
+  mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 110px), transparent 100%);
+}
+
+.koi-canvas.is-wraith {
+  -webkit-mask-image: linear-gradient(
+    180deg,
+    transparent 0%,
+    #000 100px,
+    #000 calc(100% - 90px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    180deg,
+    transparent 0%,
+    #000 100px,
+    #000 calc(100% - 90px),
+    transparent 100%
+  );
 }
 
 .ink-hero-inner {
@@ -758,21 +873,49 @@ h4 {
 }
 
 .ink-globe-stage {
-  width: 236px;
-  height: 236px;
+  position: relative;
+  width: 248px;
+  height: 248px;
   display: grid;
   place-items: center;
 }
 
 .ink-globe-canvas {
-  width: 236px;
-  height: 236px;
+  width: 248px;
+  height: 248px;
   cursor: grab;
-  touch-action: none;
+  touch-action: pan-y;
+  user-select: none;
 }
 
 .ink-globe-canvas:active {
   cursor: grabbing;
+}
+
+.ink-globe-tip {
+  position: absolute;
+  z-index: 12;
+  pointer-events: none;
+  transform: translate(-50%, calc(-100% - 12px));
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--popover);
+  color: var(--ink);
+  font-size: 11.5px;
+  white-space: nowrap;
+  box-shadow: var(--shadow-2);
+}
+
+.ink-globe-tip strong {
+  font-weight: 600;
+}
+
+.ink-globe-tip span {
+  color: var(--muted);
 }
 
 .ink-region-pills {
@@ -1010,6 +1153,16 @@ select.select:focus {
   box-shadow: var(--shadow-1);
 }
 
+.btn.primary:disabled {
+  --btn-bg: var(--fill-subtle);
+  --btn-border: var(--line-strong);
+  background: var(--fill-subtle);
+  border-color: var(--line-strong);
+  color: var(--muted);
+  box-shadow: none;
+  opacity: 0.78;
+}
+
 .btn.primary::after {
   display: none;
 }
@@ -1017,17 +1170,18 @@ select.select:focus {
 .btn.primary:hover:not(:disabled) {
   background: var(--accent-2);
   border-color: transparent;
+  color: #fdfcfa;
   box-shadow: var(--shadow-2);
 }
 
 :root[data-theme='dark'] .btn.primary:not(:disabled) {
   background: var(--accent);
-  color: #1a1917;
+  color: #161514;
 }
 
 :root[data-theme='dark'] .btn.primary:hover:not(:disabled) {
-  background: #e99a7e;
-  color: #1a1917;
+  background: var(--accent-2);
+  color: #161514;
 }
 
 .btn.ghost {
@@ -1244,19 +1398,25 @@ select.select:focus {
   height: 38px;
 }
 
-/* -------------------------------------------------------------- 页脚同步条（极简居中风格） */
+/* -------------------------------------------------------------- 页脚同步条与极简居中致谢 */
 
 .ink-footer {
-  margin-top: 32px;
-  padding-top: 18px;
+  margin-top: 36px;
+  padding-top: 16px;
   border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--muted-soft);
+}
+
+.ink-footer-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px 16px;
-  font-size: 12px;
-  color: var(--muted-soft);
 }
 
 .ink-footer-group {
@@ -1264,6 +1424,30 @@ select.select:focus {
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
+}
+
+.ink-footer-credit {
+  margin: 0;
+  padding: 6px 0 4px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted-soft);
+  line-height: 1.6;
+}
+
+.ink-footer-credit a {
+  color: var(--muted);
+  text-decoration: none;
+  transition: color 140ms ease;
+}
+
+.ink-footer-credit a:hover {
+  color: var(--ink);
+}
+
+.ink-footer-sep {
+  margin: 0 7px;
+  opacity: 0.45;
 }
 
 /* -------------------------------------------------------------- 响应式适配 */

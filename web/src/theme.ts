@@ -1,72 +1,18 @@
 /**
- * 外观主题：存在后端设置里（light / dark / system），默认跟随系统。
- *
- * 这里只负责「把某个模式的最终结果写到 <html> 上」：
- * 样式表那边靠 `:root[data-theme='dark']` 整套换变量，不再用 media query，
- * 所以后端说浅色就是浅色，哪怕系统是深色。
- *
- * system 是唯一会跟着客户端走的值：前端把 prefers-color-scheme 解析成
- * light / dark 再写上去，切系统主题时由 App 里的监听重新算一次。
+ * 外观与背景场景：
+ * - 深浅主题存在后端设置里（light / dark / system），默认跟随系统；
+ * - 场景氛围（锦鲤 / 幽灵 / 收起）存在本地 localStorage，切换为「幽灵」时
+ *   同步将页面切换至与 ascii-ghost 浑然一体的雾青/暗夜配色与图标。
  */
-import type { SkinMode, ThemeMode } from './types'
-import classicSkinUrl from './skins/classic.css?url'
-import glassSkinUrl from './skins/glass.css?url'
+import type { SceneMode, ThemeMode } from './types'
 
 export type ResolvedTheme = 'light' | 'dark'
 
-const SKIN_URL: Record<SkinMode, string> = {
-  classic: classicSkinUrl,
-  glass: glassSkinUrl,
-}
+const KOI_FAVICON =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%231a1917'/%3E%3Cg fill='%23f2ece5'%3E%3Crect x='7' y='13' width='4' height='4' rx='1' opacity='.65'/%3E%3Crect x='12' y='9' width='4' height='4' rx='1'/%3E%3Crect x='12' y='14' width='4' height='4' rx='1'/%3E%3Crect x='12' y='19' width='4' height='4' rx='1' opacity='.75'/%3E%3Crect x='17' y='9' width='4' height='4' rx='1' fill='%23e08b6e'/%3E%3Crect x='17' y='14' width='4' height='4' rx='1' fill='%23e08b6e'/%3E%3Crect x='17' y='19' width='4' height='4' rx='1'/%3E%3Crect x='22' y='14' width='4' height='4' rx='1' fill='%23e08b6e'/%3E%3C/g%3E%3C/svg%3E"
 
-const SKIN_FAVICON: Record<SkinMode, string> = {
-  classic:
-    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%231a1917'/%3E%3Cg fill='%23f2ece5'%3E%3Crect x='7' y='13' width='4' height='4' rx='1' opacity='.65'/%3E%3Crect x='12' y='9' width='4' height='4' rx='1'/%3E%3Crect x='12' y='14' width='4' height='4' rx='1'/%3E%3Crect x='12' y='19' width='4' height='4' rx='1' opacity='.75'/%3E%3Crect x='17' y='9' width='4' height='4' rx='1' fill='%23e08b6e'/%3E%3Crect x='17' y='14' width='4' height='4' rx='1' fill='%23e08b6e'/%3E%3Crect x='17' y='19' width='4' height='4' rx='1'/%3E%3Crect x='22' y='14' width='4' height='4' rx='1' fill='%23e08b6e'/%3E%3C/g%3E%3C/svg%3E",
-  glass:
-    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%232589c2'/%3E%3Cg transform='translate(4 4) scale(1)' fill='none' stroke='%23ffffff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m17 2 4 4-4 4'/%3E%3Cpath d='M3 11v-1a4 4 0 0 1 4-4h14'/%3E%3Cpath d='m7 22-4-4 4-4'/%3E%3Cpath d='M21 13v1a4 4 0 0 1-4 4H3'/%3E%3C/g%3E%3C/svg%3E",
-}
-
-export function resolveSkin(mode?: string | null): SkinMode {
-  if (mode === 'glass') return 'glass'
-  if (mode === 'classic') return 'classic'
-  try {
-    const saved = localStorage.getItem('cdt_skin')
-    if (saved === 'glass') return 'glass'
-  } catch {
-    /* ignore */
-  }
-  return 'classic'
-}
-
-/** 统一单包皮肤切换：动态替换样式表链接与 favicon，无需维护两套前端工程 */
-export function applySkin(mode?: SkinMode | string | null): SkinMode {
-  const skin = resolveSkin(mode)
-  document.documentElement.dataset.skin = skin
-  const href = SKIN_URL[skin]
-  let link = document.getElementById('cdt-skin-css') as HTMLLinkElement | null
-  if (!link) {
-    link = document.createElement('link')
-    link.id = 'cdt-skin-css'
-    link.rel = 'stylesheet'
-    document.head.appendChild(link)
-  }
-  if (link.getAttribute('href') !== href) {
-    link.setAttribute('href', href)
-  }
-  const icon = document.querySelector('link[rel="icon"]') as HTMLLinkElement | null
-  if (icon) icon.href = SKIN_FAVICON[skin]
-  try {
-    localStorage.setItem('cdt_skin', skin)
-  } catch {
-    /* ignore */
-  }
-  return skin
-}
-
-const THEME_COLOR: Record<ResolvedTheme, string> = {
-  light: '#f5f4f1',
-  dark: '#1a1917',
-}
+const WRAITH_FAVICON =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23101114'/%3E%3Cpath d='M7.5 14.5a8.5 8.5 0 0 1 17 0V27l-2.83-2.1-2.84 2.1-2.83-2.1-2.83 2.1-2.84-2.1L7.5 27Z' fill='%23e9ebf0'/%3E%3Cellipse cx='12.8' cy='14' rx='1.9' ry='2.7' fill='%23101114'/%3E%3Cellipse cx='19.2' cy='14' rx='1.9' ry='2.7' fill='%23101114'/%3E%3Cellipse cx='16' cy='19.6' rx='1.3' ry='2' fill='%23101114'/%3E%3C/svg%3E"
 
 const MQ = '(prefers-color-scheme: dark)'
 
@@ -77,11 +23,53 @@ function systemTheme(): ResolvedTheme {
 export function resolveTheme(mode: ThemeMode | undefined): ResolvedTheme {
   if (mode === 'dark') return 'dark'
   if (mode === 'light') return 'light'
-  // 默认跟随系统：没配过、字段缺失、老版本后端都落到这里
   return systemTheme()
 }
 
-/** 把主题落到 DOM。会同步 <meta> 的 color-scheme / theme-color，滚动条才不会打架 */
+export function readStoredScene(): SceneMode {
+  try {
+    const saved = localStorage.getItem('cdt_scene')
+    if (saved === 'wraith' || saved === 'off' || saved === 'koi') return saved
+  } catch {
+    /* ignore */
+  }
+  return 'koi'
+}
+
+function syncMetaThemeColor() {
+  const root = document.documentElement
+  const dark = root.dataset.theme === 'dark'
+  const wraith = root.dataset.scene === 'wraith'
+  const color = wraith
+    ? dark
+      ? '#060808'
+      : '#b8bfbd'
+    : dark
+      ? '#1a1917'
+      : '#f5f4f1'
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', color)
+}
+
+/** 同步背景场景到 DOM：幽灵场景启用雾青/暗夜一体化调色盘与专属图标 */
+export function applyScene(scene: SceneMode): SceneMode {
+  const root = document.documentElement
+  if (scene === 'wraith') {
+    root.dataset.scene = 'wraith'
+  } else {
+    delete root.dataset.scene
+  }
+  const icon = document.querySelector('link[rel="icon"]') as HTMLLinkElement | null
+  if (icon) icon.href = scene === 'wraith' ? WRAITH_FAVICON : KOI_FAVICON
+  syncMetaThemeColor()
+  try {
+    localStorage.setItem('cdt_scene', scene)
+  } catch {
+    /* ignore */
+  }
+  return scene
+}
+
+/** 把主题落到 DOM。同步 <meta> 的 color-scheme / theme-color */
 export function applyTheme(mode: ThemeMode | undefined): ResolvedTheme {
   const resolved = resolveTheme(mode)
   const root = document.documentElement
@@ -90,14 +78,8 @@ export function applyTheme(mode: ThemeMode | undefined): ResolvedTheme {
   } else {
     delete root.dataset.theme
   }
-  document
-    .querySelector('meta[name="color-scheme"]')
-    ?.setAttribute('content', resolved)
-  document
-    .querySelector('meta[name="theme-color"]')
-    ?.setAttribute('content', THEME_COLOR[resolved])
-  // 记下上次真正呈现的主题：index.html 里的内联脚本靠它在本轮请求返回前
-  // 就把 data-theme 写上，深色用户刷新时不会先白一屏。
+  document.querySelector('meta[name="color-scheme"]')?.setAttribute('content', resolved)
+  syncMetaThemeColor()
   try {
     localStorage.setItem('cdt_theme', resolved)
   } catch {

@@ -7,7 +7,7 @@ import logging
 import threading
 import time
 
-from . import aliyun, balance, billing, dns, messages, notify, repo, settings
+from . import aliyun, balance, billing, dns, messages, notify, probe, repo, settings
 from .shift import engine, keepalive_window, _timezone
 
 log = logging.getLogger("cdt-management.scheduler")
@@ -36,12 +36,21 @@ _shift_thread: threading.Thread | None = None
 # 整段切换都在等「接替那台什么时候 Running」，所以这条通道就是它的到位判定。
 _balance_thread: threading.Thread | None = None
 
+# Monitor 探针后台轻量轮询线程（未启用时休眠，零网络/CPU 开销）
+_probe_thread: threading.Thread | None = None
+_wake_probe = threading.Event()
+
 # 「立刻跑一轮」的唤醒信号：让 _wait 不必睡满 interval
 _wake = threading.Event()
 
 
+def wake_probe() -> None:
+    """探针配置更新后立刻唤醒轮询线程拉取最新快照。"""
+    _wake_probe.set()
+
+
 def start() -> None:
-    global _thread, _confirm_thread, _shift_thread, _balance_thread
+    global _thread, _confirm_thread, _shift_thread, _balance_thread, _probe_thread
     if _thread is not None and _thread.is_alive():
         return
     _stop.clear()
@@ -62,6 +71,11 @@ def start() -> None:
             target=_balance_loop, name="cdt-balance-await", daemon=True
         )
         _balance_thread.start()
+    if _probe_thread is None or not _probe_thread.is_alive():
+        _probe_thread = threading.Thread(
+            target=_probe_loop, name="cdt-probe-poller", daemon=True
+        )
+        _probe_thread.start()
     log.info("调度线程已启动，对账间隔 %s 秒", settings.RECONCILE_INTERVAL)
     if settings.GRACE_ORDER_BROKEN:
         # 只在有人把 CDT_SHIFT_TIMEOUT_MINUTES 调到 3 分钟及以下时出现：
@@ -76,6 +90,7 @@ def start() -> None:
 def stop() -> None:
     _stop.set()
     _wake.set()
+    _wake_probe.set()
 
 
 def _next_tick(now: float, interval: int, offset: int) -> float:
@@ -534,3 +549,95 @@ def _maybe_daily_report() -> None:
         return
     if engine.daily_report():
         _last_report_day = today
+
+
+def run_probe_guard_tick(config: dict[str, str] | None = None, *, poll: bool = True) -> dict[str, int]:
+    """执行一轮 Monitor 探针采样、突发带宽告警与可选辅助预停机护盾。"""
+    cfg = config if config is not None else repo.get_settings()
+    if cfg.get("probe_enabled") != "1" or not (cfg.get("probe_url") or "").strip():
+        return {"nodes": 0, "bursts": 0, "stops": 0}
+    nodes = probe.poll_once(cfg) if poll else probe.list_cached_nodes()
+    if not nodes:
+        return {"nodes": 0, "bursts": 0, "stops": 0}
+    servers = repo.list_servers()
+
+    # 1) 突发带宽实时预警（不触发停机）
+    bursts = probe.evaluate_bursts(servers, cfg)
+    thr_mbps = float(cfg.get("probe_burst_mbps") or 0)
+    for srv, ov, tx_mbps, sustained in bursts:
+        sid = int(srv["id"])
+        eid = repo.add_event(
+            "warning",
+            f"突发带宽告警（{srv.get('label') or sid}）",
+            f"探针出向 {tx_mbps:.2f} MB/s 持续 {sustained}s（告警线 {thr_mbps:g} MB/s，未入账估算 +{ov['unbilled_tx_gb']:.2f} GB）",
+            level="warn",
+            server_id=sid,
+            status="done",
+        )
+        if cfg.get("notify_on_warn", "1") == "1":
+            results = notify.send_all(
+                cfg,
+                messages.probe_burst(
+                    srv, tx_mbps, thr_mbps, sustained, unbilled_gb=float(ov["unbilled_tx_gb"])
+                ),
+            )
+            notify.note_notify(eid, results)
+
+    # 2) 可选高级开关：探针辅助预停机（默认关闭，强停仍以官方 CDT 为唯一默认权威）
+    stops = 0
+    for srv, ov in probe.evaluate_assist_stop(servers, cfg):
+        sid = int(srv["id"])
+        official_gb = float(srv.get("traffic_used") or 0.0)
+        unbilled_gb = float(ov["unbilled_tx_gb"])
+        est_gb = float(ov["estimated_total_gb"])
+        thr_gb = float(srv.get("threshold_gb") or 0.0)
+        stop_mode = repo.normalize_stop_mode(srv.get("stop_mode"))
+        force_stop = bool(srv.get("force_stop")) or cfg.get("force_stop_on_limit", "1") == "1"
+        try:
+            full_srv = repo.get_server(sid, decrypt_secret=True) or srv
+            aliyun.stop_instance(full_srv, mode=stop_mode, force=force_stop)
+            stops += 1
+            eid = repo.add_event(
+                "limit_stop",
+                f"探针辅助预停机 · 等待停机（{srv.get('label') or sid}）",
+                f"官方 {official_gb:.2f} GB + 探针未入账 +{unbilled_gb:.2f} GB ≈ {est_gb:.2f} / {thr_gb:g} GB",
+                level="warn",
+                server_id=sid,
+                status="running",
+                pending_status="Stopped",
+                pending_kind="limit_stop",
+            )
+            if cfg.get("notify_on_limit_stop", "1") == "1":
+                results = notify.send_all(
+                    cfg,
+                    messages.probe_assist_stop(
+                        srv, official_gb, unbilled_gb, est_gb, thr_gb, force_stop=force_stop
+                    ),
+                )
+                notify.note_notify(eid, results)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("探针辅助预停机失败（server=%s）：%s", sid, exc)
+            repo.add_event(
+                "error",
+                f"探针辅助预停机失败（{srv.get('label') or sid}）",
+                notify.safe_error(exc, cfg),
+                level="error",
+                server_id=sid,
+                status="error",
+            )
+    return {"nodes": len(nodes), "bursts": len(bursts), "stops": stops}
+
+
+def _probe_loop() -> None:
+    while not _stop.is_set():
+        interval = 15
+        try:
+            if repo.get_setting("initialized") == "1":
+                cfg = repo.get_settings()
+                if cfg.get("probe_enabled") == "1" and (cfg.get("probe_url") or "").strip():
+                    interval = max(3, min(60, int(cfg.get("probe_poll_interval") or 5)))
+                    run_probe_guard_tick(cfg, poll=True)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("探针轮询线程异常：%s", exc)
+        _wake_probe.wait(timeout=interval)
+        _wake_probe.clear()

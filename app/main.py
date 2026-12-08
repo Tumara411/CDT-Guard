@@ -122,21 +122,15 @@ def create_app() -> FastAPI:
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
         def _boot_script() -> str:
-            """把后端真实设置注入 index.html，首屏直接用它，避免刷新时主题/皮肤闪一下。"""
+            """把后端真实主题设置注入 index.html，首屏直接用它，避免刷新时主题闪一下。"""
             try:
                 config = repo.get_settings()
                 theme = config.get("theme") or "system"
-                skin = config.get("skin") or "classic"
                 if theme not in ("light", "dark", "system"):
                     theme = "system"
-                if skin not in ("classic", "glass"):
-                    skin = "classic"
             except Exception:
-                theme, skin = "system", "classic"
-            return (
-                "<script>window.__BOOT_THEME__=" + json.dumps(theme)
-                + ";window.__BOOT_SKIN__=" + json.dumps(skin) + ";</script>"
-            )
+                theme = "system"
+            return "<script>window.__BOOT_THEME__=" + json.dumps(theme) + ";</script>"
 
         @app.get("/{full_path:path}")
         def spa(full_path: str):  # noqa: ANN202
@@ -146,7 +140,7 @@ def create_app() -> FastAPI:
             # is_relative_to 才是真正的目录包含判断；字符串 startswith 会放过 static2/ 这类同前缀目录
             if full_path and candidate.is_file() and candidate.is_relative_to(static.resolve()):
                 return FileResponse(candidate)
-            # 统一单套前端构建：由 window.__BOOT_SKIN__ 在首屏直接切换 classic / glass 皮肤
+            # 统一单套「墨池 · Claude (Inkpond)」前端构建
             entry = static / "index.html"
             html = entry.read_text(encoding="utf-8")
             return HTMLResponse(html.replace("<head>", "<head>" + _boot_script(), 1))

@@ -54,6 +54,7 @@ def export_backup(passphrase: str) -> dict[str, Any]:
                 "remark": s.get("remark") or "",
                 "stop_mode": s.get("stop_mode") or "StopCharging",
                 "force_stop": bool(s.get("force_stop")),
+                "monitor_node_id": int(s.get("monitor_node_id") or 0),
             }
         )
 

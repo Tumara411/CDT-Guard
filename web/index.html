@@ -3,14 +3,9 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <!-- 默认浅色：主题由后端设置决定，由 theme.ts 在运行时改写这两个 meta -->
     <meta name="color-scheme" content="light" />
     <meta name="theme-color" content="#f5f4f1" />
-    <!-- 首屏防主题闪变：后端在返回 index.html 时把真实主题写进 __BOOT_THEME__
-         （见 app/main.py 的 spa 路由），首屏直接用它，不再靠 localStorage 猜。
-         localStorage / 系统偏好只作兜底：Vite 开发模式没有后端注入，仍走原逻辑。 -->
     <script>
-      /* 后端注入的真实主题由 spa 路由在 <head> 最前面写入；这里只兜开发模式 */
       if (typeof window.__BOOT_THEME__ === 'undefined') window.__BOOT_THEME__ = null
     </script>
     <script>
@@ -33,16 +28,29 @@
                   ? 'dark'
                   : 'light'
           if (theme === 'dark') document.documentElement.dataset.theme = 'dark'
+          var scene = localStorage.getItem('cdt_scene')
+          if (scene === 'wraith') document.documentElement.dataset.scene = 'wraith'
           var scheme = document.querySelector('meta[name="color-scheme"]')
           if (scheme) scheme.setAttribute('content', theme)
           var color = document.querySelector('meta[name="theme-color"]')
-          if (color) color.setAttribute('content', theme === 'dark' ? '#1a1917' : '#f5f4f1')
+          if (color) {
+            color.setAttribute(
+              'content',
+              scene === 'wraith'
+                ? theme === 'dark'
+                  ? '#060808'
+                  : '#b8bfbd'
+                : theme === 'dark'
+                  ? '#1a1917'
+                  : '#f5f4f1',
+            )
+          }
         } catch (e) {
-          /* localStorage 被禁用（隐私模式）：退回 index.html 的默认浅色 */
+          /* localStorage 被禁用（隐私模式）：退回默认浅色 */
         }
       })()
     </script>
-    <title>CDT-Management</title>
+    <title>CDT Guard</title>
     <link
       rel="icon"
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%231a1917'/%3E%3Cg fill='%23f2ece5'%3E%3Crect x='7' y='13' width='4' height='4' rx='1' opacity='.65'/%3E%3Crect x='12' y='9' width='4' height='4' rx='1'/%3E%3Crect x='12' y='14' width='4' height='4' rx='1'/%3E%3Crect x='12' y='19' width='4' height='4' rx='1' opacity='.75'/%3E%3Crect x='17' y='9' width='4' height='4' rx='1' fill='%23e08b6e'/%3E%3Crect x='17' y='14' width='4' height='4' rx='1' fill='%23e08b6e'/%3E%3Crect x='17' y='19' width='4' height='4' rx='1'/%3E%3Crect x='22' y='14' width='4' height='4' rx='1' fill='%23e08b6e'/%3E%3C/g%3E%3C/svg%3E"

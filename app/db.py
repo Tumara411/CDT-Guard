@@ -59,7 +59,9 @@ CREATE TABLE IF NOT EXISTS servers (
     billing_error       TEXT    NOT NULL DEFAULT '',
     created_at          INTEGER NOT NULL DEFAULT 0,
     -- 服务器在「服务器」页的手动排序权重，小的排前面；等于 id 时按添加顺序
-    sort_order          INTEGER NOT NULL DEFAULT 0
+    sort_order          INTEGER NOT NULL DEFAULT 0,
+    -- 绑定的 Monitor 探针节点 ID（0=自动匹配，-1=显式不绑定，>0=指定节点 ID）
+    monitor_node_id     INTEGER NOT NULL DEFAULT 0
 );
 
 -- 单机保活：负责「停了就拉起来」，可限定运行时段与日期
@@ -373,12 +375,25 @@ DEFAULTS: dict[str, str] = {
     "notify_bark_enabled": "0",
     "notify_bark_server": "https://api.day.app",
     "notify_bark_key": "",
-    "notify_bark_group": "CDT-Management",
+    "notify_bark_group": "CDT Guard",
     "notify_bark_sound": "",
     "notify_bark_level": "auto",
     "notify_bark_icon": "",
     # 在线升级：可选 GitHub 加速前缀（例如 https://gh-proxy.com/）
     "update_github_proxy": "",
+    # Monitor 探针集成（兼容 monitor-probe/monitor，默认关闭，零侵入）
+    "probe_enabled": "0",
+    "probe_url": "",
+    "probe_auth_mode": "none",
+    "probe_password": "",
+    "probe_cookie": "",
+    "probe_headers": "",
+    "probe_poll_interval": "5",
+    "probe_auto_match": "1",
+    "probe_burst_mbps": "0",
+    "probe_burst_seconds": "60",
+    "probe_assist_stop": "0",
+    "probe_ping_hours": "6",
 }
 
 
@@ -417,6 +432,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
             "stop_mode": "TEXT NOT NULL DEFAULT 'StopCharging'",
             "force_stop": "INTEGER NOT NULL DEFAULT 0",
             "public_ipv6": "TEXT NOT NULL DEFAULT ''",
+            "monitor_node_id": "INTEGER NOT NULL DEFAULT 0",
         },
         "shift_members": {
             "slot_name": "TEXT NOT NULL DEFAULT ''",

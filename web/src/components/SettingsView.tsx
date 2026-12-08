@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import {
+  Activity,
   ArrowUpCircle,
   BellRing,
   Check,
   Cloud,
   Copy,
+  DatabaseBackup,
   Download,
   ExternalLink,
   Github,
@@ -20,25 +22,35 @@ import {
   Send,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   TriangleAlert,
   Upload,
   UserRound,
 } from 'lucide-react'
 import { SLOW_TIMEOUT_MS, api, del, post } from '../api'
-import type { ApiTokenItem, Settings, UpdateCheck, UpdateStatus } from '../types'
-import { applySkin } from '../theme'
+import type {
+  ApiTokenItem,
+  ProbeSettings,
+  ProbeTestResult,
+  SceneMode,
+  Settings,
+  UpdateCheck,
+  UpdateStatus,
+} from '../types'
 import { Badge, Segmented, Switch } from './ui'
 import Time24Input from './Time24Input'
 
 type Props = {
   settings: Settings
+  scene: SceneMode
+  onSelectScene: (next: SceneMode) => void
   onSaved: (message: string) => void
   /** 有没有未保存的改动：父层据此在切页 / 退出登录前拦一下，别让草稿静默丢掉 */
   onDirtyChange?: (dirty: boolean) => void
 }
 
-type Tab = 'general' | 'ddns' | 'notify' | 'ops' | 'about'
+type Tab = 'general' | 'ddns' | 'notify' | 'probe' | 'security' | 'ops' | 'about'
 type NotifyTab = 'channel' | 'category' | 'preview'
 
 const TIMEZONES = [
@@ -54,9 +66,35 @@ const TABS: { key: Tab; label: string; icon: typeof SlidersHorizontal }[] = [
   { key: 'general', label: '常规设置', icon: SlidersHorizontal },
   { key: 'ddns', label: 'DDNS', icon: Cloud },
   { key: 'notify', label: '通知', icon: BellRing },
-  { key: 'ops', label: '安全与运维', icon: ShieldCheck },
+  { key: 'probe', label: '探针集成', icon: Activity },
+  { key: 'security', label: '账号与安全', icon: ShieldCheck },
+  { key: 'ops', label: '运维与备份', icon: DatabaseBackup },
   { key: 'about', label: '关于', icon: Info },
 ]
+
+const DEFAULT_PROBE: ProbeSettings = {
+  enabled: false,
+  url: '',
+  auth_mode: 'none',
+  password_configured: false,
+  cookie_configured: false,
+  headers_configured: false,
+  poll_interval: '5',
+  auto_match: true,
+  burst_mbps: '0',
+  burst_seconds: '60',
+  assist_stop: false,
+  ping_hours: '6',
+}
+
+const MATCH_MODE_TAG: Record<string, { label: string; tone: 'green' | 'blue' | 'amber' | 'gray' }> = {
+  manual: { label: '手动绑定', tone: 'blue' },
+  ip: { label: 'IP 匹配', tone: 'green' },
+  name: { label: '名称匹配', tone: 'green' },
+  disabled: { label: '已禁用', tone: 'gray' },
+  manual_missing: { label: '节点缺失', tone: 'amber' },
+  none: { label: '未匹配', tone: 'gray' },
+}
 
 /** 把接口拿到的设置整理成可编辑草稿：兼容老版本字段与空值 */
 function makeDraft(settings: Settings): Settings {
@@ -69,7 +107,6 @@ function makeDraft(settings: Settings): Settings {
   // 1.2.6 及以前没有这个字段，补 0 让输入框保持受控
   if (!draft.reconcile_offset) draft.reconcile_offset = '0'
   if (draft.theme !== 'dark' && draft.theme !== 'light') draft.theme = 'system'
-  if (draft.skin !== 'classic' && draft.skin !== 'glass') draft.skin = 'classic'
   if (draft.traffic_warn_pct === undefined) draft.traffic_warn_pct = '0'
   if (draft.force_stop_on_limit === undefined) draft.force_stop_on_limit = true
   if (draft.balance_warn_cny === undefined) draft.balance_warn_cny = '0'
@@ -85,11 +122,14 @@ function makeDraft(settings: Settings): Settings {
       enabled: false,
       server: 'https://api.day.app',
       key_configured: false,
-      group: 'CDT-Management',
+      group: 'CDT Guard',
       sound: '',
       level: 'auto',
       icon: '',
     }
+  }
+  if (!draft.probe) {
+    draft.probe = { ...DEFAULT_PROBE }
   }
   return draft
 }
@@ -112,7 +152,13 @@ function fingerprint(value: unknown): string {
   return JSON.stringify(sortKeys(value))
 }
 
-export default function SettingsView({ settings, onSaved, onDirtyChange }: Props) {
+export default function SettingsView({
+  settings,
+  scene,
+  onSelectScene,
+  onSaved,
+  onDirtyChange,
+}: Props) {
   const [tab, setTab] = useState<Tab>('general')
   const [notifyTab, setNotifyTab] = useState<NotifyTab>('channel')
   const [form, setForm] = useState(() => makeDraft(settings))
@@ -120,6 +166,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
   const [busy, setBusy] = useState(false)
   const [testing, setTesting] = useState('')
   const [testResult, setTestResult] = useState('')
+  const [probePreview, setProbePreview] = useState<ProbeTestResult | null>(null)
   const [newUsername, setNewUsername] = useState(settings.admin_username ?? '')
   const [newPassword, setNewPassword] = useState('')
 
@@ -164,14 +211,10 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
   async function save() {
     setError('')
     setBusy(true)
-    // 外观（主题 / 皮肤）变了就要整页刷新：皮肤是整份前端 bundle + favicon，
-    // 主题防闪脚本也只在页面加载时跑一次，光改 state 看不到新标签图标
     const oldTheme = settings.theme
-    const oldSkin = settings.skin
     try {
       await post('/api/v1/settings', {
         theme: form.theme,
-        skin: form.skin,
         timezone: form.timezone,
         traffic_threshold_pct: Number(form.traffic_threshold_pct),
         traffic_warn_pct: Number(form.traffic_warn_pct || 0),
@@ -244,14 +287,32 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
               icon: form.bark.icon,
             }
           : undefined,
+        probe: form.probe
+          ? {
+              enabled: form.probe.enabled,
+              url: form.probe.url.trim(),
+              auth_mode: form.probe.auth_mode,
+              password: (form.probe as unknown as { password?: string }).password || '',
+              cookie: (form.probe as unknown as { cookie?: string }).cookie || '',
+              headers: (form.probe as unknown as { headers?: string }).headers || '',
+              clear_headers: Boolean(
+                (form.probe as unknown as { clear_headers?: boolean }).clear_headers,
+              ),
+              poll_interval: Number(form.probe.poll_interval || 5),
+              auto_match: Boolean(form.probe.auto_match),
+              burst_mbps: Number(form.probe.burst_mbps || 0),
+              burst_seconds: Number(form.probe.burst_seconds || 60),
+              assist_stop: Boolean(form.probe.assist_stop),
+              ping_hours: Number(form.probe.ping_hours || 6),
+            }
+          : undefined,
         new_username: newUsername || undefined,
         new_password: newPassword || undefined,
       })
       // 密码不回显：保存成功后清空，否则密码框一直是「有输入」状态，
       // 明明已经保存完了，切页还会被判成有未保存的改动
       setNewPassword('')
-      if (form.skin !== oldSkin) applySkin(form.skin)
-      if (form.theme !== oldTheme || form.skin !== oldSkin) {
+      if (form.theme !== oldTheme) {
         onSaved('设置已保存，界面外观已更新')
       } else {
         onSaved('设置已保存')
@@ -290,6 +351,26 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
     }
   }
 
+  async function testProbe() {
+    setTesting('probe')
+    setTestResult('')
+    setProbePreview(null)
+    try {
+      const result = await post<ProbeTestResult>(
+        '/api/v1/settings/test/probe',
+        form,
+        SLOW_TIMEOUT_MS,
+      )
+      setProbePreview(result)
+      const status = result.status || (result.ok ? '✅ 连接正常' : '❌ 连接失败')
+      setTestResult(result.detail ? `${status}：${result.detail}` : status)
+    } catch (err) {
+      setTestResult(`❌ ${err instanceof Error ? err.message : '探针连接测试失败'}`)
+    } finally {
+      setTesting('')
+    }
+  }
+
   const tgToken = (form.telegram as unknown as { token?: string }).token || ''
   const cfToken = (form.ddns as unknown as { cf_token?: string }).cf_token || ''
   const cfKey = (form.ddns as unknown as { cf_key?: string }).cf_key || ''
@@ -300,11 +381,18 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
     enabled: false,
     server: 'https://api.day.app',
     key_configured: false,
-    group: 'CDT-Management',
+    group: 'CDT Guard',
     sound: '',
     level: 'auto',
     icon: '',
   }
+  const probeCfg = form.probe ?? DEFAULT_PROBE
+  const probePassword = (form.probe as unknown as { password?: string } | undefined)?.password || ''
+  const probeCookie = (form.probe as unknown as { cookie?: string } | undefined)?.cookie || ''
+  const probeHeaders = (form.probe as unknown as { headers?: string } | undefined)?.headers || ''
+  const probeClearHeaders = Boolean(
+    (form.probe as unknown as { clear_headers?: boolean } | undefined)?.clear_headers,
+  )
 
   return (
     <>
@@ -312,7 +400,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
         <div>
           <h1>系统设置</h1>
           <p>
-            管理员账号、巡检节奏、DDNS 动态解析、多渠道通知与在线升级均在此配置。改完点击底部「保存」生效。
+            巡检节奏、防超额预警、DDNS 动态解析、多渠道通知、账号安全与运维备份均在此管理。
           </p>
         </div>
       </div>
@@ -341,45 +429,6 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
           <div className="settings-body">
             {tab === 'general' && (
               <>
-                <div className="section-head">
-                  <h2>
-                    <KeyRound size={14} /> 账号
-                  </h2>
-                  <span className="section-sub">登录面板用的账号与密码</span>
-                </div>
-                <div className="account-card">
-                  <div className="grid-2">
-                    <div className="field">
-                      <label htmlFor="newuser">
-                        <UserRound size={12} /> 用户名
-                      </label>
-                      <input
-                        id="newuser"
-                        className="input"
-                        value={newUsername}
-                        onChange={(event) => setNewUsername(event.target.value)}
-                        placeholder="至少 3 个字符"
-                        autoComplete="username"
-                      />
-                    </div>
-                    <div className="field">
-                      <label htmlFor="newpw">登录密码</label>
-                      <input
-                        id="newpw"
-                        className="input"
-                        type="password"
-                        value={newPassword}
-                        onChange={(event) => setNewPassword(event.target.value)}
-                        placeholder="留空表示不修改，至少 10 个字符"
-                        autoComplete="new-password"
-                      />
-                    </div>
-                  </div>
-                  <div className="hint">
-                    改用户名或密码后，其它已登录的浏览器会立即退出，需要重新登录。
-                  </div>
-                </div>
-
                 <div className="section-head">
                   <h2>
                     <SlidersHorizontal size={14} /> 运行参数
@@ -611,40 +660,42 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
 
                 <div className="section-head">
                   <h2>
-                    <Palette size={14} /> 外观
+                    <Palette size={14} /> 外观与互动场景
                   </h2>
-                  <span className="section-sub">存在后端；仅「跟随系统」会随客户端变化</span>
+                  <span className="section-sub">深浅模式保存在后端，互动场景即时生效</span>
                 </div>
-                <div className="field">
-                  <label>
-                    <Palette size={12} /> 界面皮肤
-                  </label>
-                  <Segmented
-                    value={form.skin}
-                    options={[
-                      { value: 'classic', label: '墨池 · Claude' },
-                      { value: 'glass', label: '蓝色玻璃' },
-                    ]}
-                    onChange={(value) => patch((draft) => (draft.skin = value))}
-                  />
-                  <div className="hint">
-                    墨池 · Claude 为默认宣纸/暖咖编辑风主题（支持锦鲤背景与点阵地球）；蓝色玻璃为半透明玻璃主题。
+                <div className="grid-2">
+                  <div className="field">
+                    <label>深浅模式</label>
+                    <Segmented
+                      value={form.theme}
+                      options={[
+                        { value: 'light', label: '浅色' },
+                        { value: 'dark', label: '深色' },
+                        { value: 'system', label: '跟随系统' },
+                      ]}
+                      onChange={(value) => patch((draft) => (draft.theme = value))}
+                    />
+                    <div className="hint">
+                      选「浅色 / 深色」会固定到所有客户端；「跟随系统」随设备深浅自动切换。
+                    </div>
                   </div>
-                </div>
-                <div className="field">
-                  <label>深浅模式</label>
-                  <Segmented
-                    value={form.theme}
-                    options={[
-                      { value: 'light', label: '浅色' },
-                      { value: 'dark', label: '深色' },
-                      { value: 'system', label: '跟随系统' },
-                    ]}
-                    onChange={(value) => patch((draft) => (draft.theme = value))}
-                  />
-                  <div className="hint">
-                    默认跟随系统。选「浅色 / 深色」就固定下来，换浏览器、换电脑都不变；只有
-                    「跟随系统」才会随客户端系统的深浅色切换。改完点保存生效。
+                  <div className="field">
+                    <label>
+                      <Sparkles size={12} /> 首屏互动场景
+                    </label>
+                    <Segmented
+                      value={scene}
+                      options={[
+                        { value: 'koi', label: '锦鲤' },
+                        { value: 'wraith', label: '幽灵' },
+                        { value: 'off', label: '收起' },
+                      ]}
+                      onChange={(value) => onSelectScene(value as SceneMode)}
+                    />
+                    <div className="hint">
+                      锦鲤（ascii-pond）点击留白投食；幽灵（ascii-ghost）点击或静置鼠标吸引靠近；与顶栏菜单同步。
+                    </div>
                   </div>
                 </div>
               </>
@@ -1206,7 +1257,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
                               draft.bark.group = event.target.value
                             })
                           }
-                          placeholder="CDT-Management"
+                          placeholder="CDT Guard"
                         />
                       </div>
                       <div className="field">
@@ -1376,7 +1427,388 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
               </>
             )}
 
-            {tab === 'ops' && <OpsPanel onRestored={onSaved} />}
+            {tab === 'probe' && (
+              <div className="ops-stack">
+                <div className="ops-card">
+                  <div className="section-head">
+                    <h2>
+                      <Activity size={13} /> Monitor 探针连接
+                    </h2>
+                    <span className="section-desc">
+                      对接{' '}
+                      <a
+                        href="https://github.com/monitor-probe/monitor"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        monitor-probe/monitor
+                      </a>{' '}
+                      获取实时网速、CPU/内存/硬盘与三网延迟丢包
+                    </span>
+                  </div>
+
+                  <Switch
+                    label="启用 Monitor 探针遥测"
+                    hint="开启后，运行概览首屏展示实时上下行速率与 10 分钟双线曲线（可一键切回 CDT 额度），分析抽屉新增「实时探针与延迟」标签页。"
+                    checked={probeCfg.enabled}
+                    onChange={(value) =>
+                      patch((draft) => {
+                        if (!draft.probe) draft.probe = { ...DEFAULT_PROBE }
+                        draft.probe.enabled = value
+                      })
+                    }
+                  />
+
+                  <div className="field">
+                    <label htmlFor="probeUrl">Hub 地址</label>
+                    <input
+                      id="probeUrl"
+                      className="input mono"
+                      value={probeCfg.url}
+                      onChange={(e) =>
+                        patch((draft) => {
+                          if (!draft.probe) draft.probe = { ...DEFAULT_PROBE }
+                          draft.probe.url = e.target.value
+                        })
+                      }
+                      placeholder="https://monitor.example.com 或 http://monitor-hub:28080"
+                    />
+                    <div className="hint">
+                      支持公网 HTTPS 及内网 / Docker 服务地址；自动拦截云厂商元数据地址（如{' '}
+                      <code>169.254.169.254</code>、<code>100.100.100.200</code>）。
+                    </div>
+                  </div>
+
+                  <div className="field">
+                    <label>认证方式</label>
+                    <Segmented
+                      value={probeCfg.auth_mode}
+                      options={[
+                        { value: 'none', label: '公开免密' },
+                        { value: 'password', label: '应急密码' },
+                        { value: 'cookie', label: '会话 Cookie' },
+                      ]}
+                      onChange={(value) =>
+                        patch((draft) => {
+                          if (!draft.probe) draft.probe = { ...DEFAULT_PROBE }
+                          draft.probe.auth_mode = value as ProbeSettings['auth_mode']
+                        })
+                      }
+                    />
+                    <div className="hint">
+                      {probeCfg.auth_mode === 'none'
+                        ? '适用于已开启公开状态页的 Monitor Hub，直接读取 /api/nodes。'
+                        : probeCfg.auth_mode === 'password'
+                          ? '通过 POST /api/auth/login 自动换取 monitor_session；失败自动退避 5 分钟，避免触发 Hub 锁定。'
+                          : '手动粘贴浏览器中的 monitor_session 值（适用于 OAuth / Passkey 登录的私有 Hub）。'}
+                    </div>
+                  </div>
+
+                  {probeCfg.auth_mode === 'password' && (
+                    <div className="field">
+                      <label htmlFor="probePwd">Hub 应急密码</label>
+                      <input
+                        id="probePwd"
+                        className="input mono"
+                        type="password"
+                        autoComplete="new-password"
+                        value={probePassword}
+                        onChange={(e) =>
+                          patch((draft) => {
+                            if (!draft.probe) draft.probe = { ...DEFAULT_PROBE }
+                            ;(draft.probe as unknown as { password?: string }).password =
+                              e.target.value
+                          })
+                        }
+                        placeholder={
+                          probeCfg.password_configured ? '已加密保存，留空不修改' : '输入 Hub 管理员密码'
+                        }
+                      />
+                    </div>
+                  )}
+
+                  {probeCfg.auth_mode === 'cookie' && (
+                    <div className="field">
+                      <label htmlFor="probeCk">monitor_session Cookie</label>
+                      <input
+                        id="probeCk"
+                        className="input mono"
+                        type="password"
+                        autoComplete="off"
+                        value={probeCookie}
+                        onChange={(e) =>
+                          patch((draft) => {
+                            if (!draft.probe) draft.probe = { ...DEFAULT_PROBE }
+                            ;(draft.probe as unknown as { cookie?: string }).cookie = e.target.value
+                          })
+                        }
+                        placeholder={
+                          probeCfg.cookie_configured
+                            ? '已加密保存，留空不修改'
+                            : '填写 monitor_session=... 或纯 token 值'
+                        }
+                      />
+                    </div>
+                  )}
+
+                  <div className="field">
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <label htmlFor="probeHdrs" style={{ margin: 0 }}>
+                        自定义请求头（可选 JSON，如 Cloudflare Access）
+                      </label>
+                      {probeCfg.headers_configured && (
+                        <button
+                          type="button"
+                          className="btn ghost sm"
+                          onClick={() =>
+                            patch((draft) => {
+                              if (!draft.probe) draft.probe = { ...DEFAULT_PROBE }
+                              ;(draft.probe as unknown as { clear_headers?: boolean }).clear_headers =
+                                !probeClearHeaders
+                              ;(draft.probe as unknown as { headers?: string }).headers = ''
+                            })
+                          }
+                        >
+                          {probeClearHeaders ? '取消清空' : '清空已存请求头'}
+                        </button>
+                      )}
+                    </div>
+                    <textarea
+                      id="probeHdrs"
+                      className="textarea mono"
+                      style={{ minHeight: 62 }}
+                      disabled={probeClearHeaders}
+                      value={probeHeaders}
+                      onChange={(e) =>
+                        patch((draft) => {
+                          if (!draft.probe) draft.probe = { ...DEFAULT_PROBE }
+                          ;(draft.probe as unknown as { headers?: string }).headers = e.target.value
+                        })
+                      }
+                      placeholder={
+                        probeClearHeaders
+                          ? '保存后将清空已存请求头'
+                          : probeCfg.headers_configured
+                            ? '已加密保存，留空不修改'
+                            : '{"CF-Access-Client-Id":"...","CF-Access-Client-Secret":"..."}'
+                      }
+                    />
+                  </div>
+
+                  <div className="grid-2">
+                    <div className="field">
+                      <label htmlFor="probeInterval">轮询间隔（秒，3–60）</label>
+                      <input
+                        id="probeInterval"
+                        className="input"
+                        type="number"
+                        min={3}
+                        max={60}
+                        value={probeCfg.poll_interval}
+                        onChange={(e) =>
+                          patch((draft) => {
+                            if (!draft.probe) draft.probe = { ...DEFAULT_PROBE }
+                            draft.probe.poll_interval = e.target.value
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="probePingHours">延迟色块默认窗口</label>
+                      <select
+                        id="probePingHours"
+                        className="select"
+                        value={probeCfg.ping_hours}
+                        onChange={(e) =>
+                          patch((draft) => {
+                            if (!draft.probe) draft.probe = { ...DEFAULT_PROBE }
+                            draft.probe.ping_hours = e.target.value
+                          })
+                        }
+                      >
+                        <option value="1">最近 1 小时</option>
+                        <option value="6">最近 6 小时（推荐）</option>
+                        <option value="24">最近 24 小时</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <Switch
+                    label="按公网 IP / 别名自动匹配实例"
+                    hint="优先精确匹配公网 IPv4/IPv6，其次按归一化名称匹配；也可在「实例管理 → 编辑」中为单台实例手动指定或取消绑定。"
+                    checked={probeCfg.auto_match}
+                    onChange={(value) =>
+                      patch((draft) => {
+                        if (!draft.probe) draft.probe = { ...DEFAULT_PROBE }
+                        draft.probe.auto_match = value
+                      })
+                    }
+                  />
+
+                  <div className="test-row">
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void testProbe()}
+                      disabled={testing !== '' || !probeCfg.url.trim()}
+                    >
+                      {testing === 'probe' ? (
+                        <LoaderCircle size={14} className="spin" />
+                      ) : (
+                        <RefreshCw size={14} />
+                      )}
+                      测试连接并预览匹配
+                    </button>
+                  </div>
+
+                  {probePreview?.ok && probePreview.matches && probePreview.matches.length > 0 && (
+                    <table className="probe-match-table tnum">
+                      <thead>
+                        <tr>
+                          <th>ECS 实例</th>
+                          <th>匹配探针节点</th>
+                          <th>方式</th>
+                          <th>状态</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {probePreview.matches.map((m) => {
+                          const tag = MATCH_MODE_TAG[m.match_mode] ?? {
+                            label: m.match_mode,
+                            tone: 'gray' as const,
+                          }
+                          return (
+                            <tr key={m.server_id}>
+                              <td>{m.server_label}</td>
+                              <td>{m.node_name || '—'}</td>
+                              <td>
+                                <Badge tone={tag.tone} dot={false}>
+                                  {tag.label}
+                                </Badge>
+                              </td>
+                              <td>
+                                {m.node_id > 0 ? (
+                                  <Badge tone={m.node_online ? 'green' : 'gray'}>
+                                    {m.node_online ? '在线' : '离线'}
+                                  </Badge>
+                                ) : (
+                                  '—'
+                                )}
+                              </td>
+                            </tr>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+
+                <div className="ops-card">
+                  <div className="section-head">
+                    <h2>
+                      <ShieldCheck size={13} /> 实时带宽护盾与双轨权责
+                    </h2>
+                    <span className="section-desc">
+                      利用探针秒级反馈补齐阿里云 CDT 账单延迟窗口
+                    </span>
+                  </div>
+
+                  <div className="grid-2">
+                    <div className="field">
+                      <label htmlFor="probeBurstMbps">突发上行告警阈值（MB/s，0 = 关闭）</label>
+                      <input
+                        id="probeBurstMbps"
+                        className="input"
+                        type="number"
+                        min={0}
+                        step="any"
+                        value={probeCfg.burst_mbps}
+                        onChange={(e) =>
+                          patch((draft) => {
+                            if (!draft.probe) draft.probe = { ...DEFAULT_PROBE }
+                            draft.probe.burst_mbps = e.target.value
+                          })
+                        }
+                      />
+                      <div className="probe-presets">
+                        {[
+                          { v: '0', label: '关闭' },
+                          { v: '10', label: '10 MB/s' },
+                          { v: '20', label: '20 MB/s' },
+                          { v: '50', label: '50 MB/s' },
+                        ].map((p) => (
+                          <button
+                            key={p.v}
+                            type="button"
+                            className={`probe-preset-btn${
+                              Number(probeCfg.burst_mbps || 0) === Number(p.v) ? ' on' : ''
+                            }`}
+                            onClick={() =>
+                              patch((draft) => {
+                                if (!draft.probe) draft.probe = { ...DEFAULT_PROBE }
+                                draft.probe.burst_mbps = p.v
+                              })
+                            }
+                          >
+                            {p.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="field">
+                      <label htmlFor="probeBurstSec">持续触发时长（秒，15–600）</label>
+                      <input
+                        id="probeBurstSec"
+                        className="input"
+                        type="number"
+                        min={15}
+                        max={600}
+                        value={probeCfg.burst_seconds}
+                        onChange={(e) =>
+                          patch((draft) => {
+                            if (!draft.probe) draft.probe = { ...DEFAULT_PROBE }
+                            draft.probe.burst_seconds = e.target.value
+                          })
+                        }
+                      />
+                      <div className="hint">同台实例告警后冷却 30 分钟，防止刷屏。</div>
+                    </div>
+                  </div>
+
+                  <div className="probe-caution-box">
+                    <TriangleAlert size={15} />
+                    <div>
+                      <strong>双轨口径说明：</strong>
+                      阿里云 CDT 官方接口只计公网出向计费流量，是默认唯一的超限停机权威依据；Monitor
+                      探针读取系统网卡计数（可能包含内网、重传或重启归零）。下方「探针辅助预停机」默认关闭，仅建议在大流量突发且担心账单延迟扣费时开启。
+                    </div>
+                  </div>
+
+                  <Switch
+                    label="启用探针辅助预停机护盾（可选高级）"
+                    hint="当「官方 CDT 已用 + 探针未入账出向增量」达到停机阈值且通过 250 MB/s 物理合理性校验时提前停机（单机 15 分钟冷却）。"
+                    checked={probeCfg.assist_stop}
+                    onChange={(value) =>
+                      patch((draft) => {
+                        if (!draft.probe) draft.probe = { ...DEFAULT_PROBE }
+                        draft.probe.assist_stop = value
+                      })
+                    }
+                  />
+                </div>
+              </div>
+            )}
+
+            {tab === 'security' && (
+              <SecurityPanel
+                newUsername={newUsername}
+                newPassword={newPassword}
+                onUsernameChange={setNewUsername}
+                onPasswordChange={setNewPassword}
+              />
+            )}
+
+            {tab === 'ops' && <BackupOpsPanel onRestored={onSaved} />}
 
             {tab === 'about' && (
               <AboutPanel
@@ -1408,7 +1840,11 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
 
           {tab !== 'about' && tab !== 'ops' && (
             <div className="settings-actions">
-              <span className="foot-note">所有改动都在点「保存」后生效</span>
+              <span className="foot-note">
+                {tab === 'security'
+                  ? '用户名与密码修改在点「保存」后生效；API Token 操作立即生效'
+                  : '所有改动都在点「保存」后生效'}
+              </span>
               <span className="spacer" />
               <button className="btn primary" onClick={save} disabled={busy}>
                 {busy ? <LoaderCircle size={14} className="spin" /> : <Save size={14} />}
@@ -1513,7 +1949,7 @@ function NotificationPreview() {
       tone: 'info' as const,
       badge: '每日简报',
       mark: '◆',
-      title: 'CDT-Management 每日运行简报',
+      title: 'CDT Guard 每日运行简报',
       lead: '共纳管 3 台实例（1 台运行中） · 09:00',
       barkLevel: 'active',
       blocks: [
@@ -1561,7 +1997,7 @@ function NotificationPreview() {
         <div className={`np-card np-bark tone-${cur.tone}`}>
           <div className="np-bark-top">
             <span className="np-brand-mark">CDT</span>
-            <span className="np-bark-app">CDT-Management</span>
+            <span className="np-bark-app">CDT Guard</span>
             <span className="np-pill">{cur.barkLevel}</span>
             <span className="np-time tnum">刚刚</span>
           </div>
@@ -1585,7 +2021,7 @@ function NotificationPreview() {
           <div className="np-stripe" />
           <div className="np-head">
             <span className={`np-dot tone-${cur.tone}`} />
-            <strong>CDT-Management</strong>
+            <strong>CDT Guard</strong>
             <span className="np-ch-sub">
               {channel === 'telegram' ? 'Telegram Bot' : 'SMTP HTML 邮件卡片'}
             </span>
@@ -1610,7 +2046,7 @@ function NotificationPreview() {
             ))}
           </div>
           {channel === 'email' && (
-            <div className="np-foot">由 CDT-Management 自动巡检推送 · 可在面板「系统设置 → 通知」调整规则</div>
+            <div className="np-foot">由 CDT Guard 自动巡检推送 · 可在面板「系统设置 → 通知」调整规则</div>
           )}
         </div>
       )}
@@ -1622,20 +2058,23 @@ function NotificationPreview() {
   )
 }
 
-function OpsPanel({ onRestored }: { onRestored: (message: string) => void }) {
+function SecurityPanel({
+  newUsername,
+  newPassword,
+  onUsernameChange,
+  onPasswordChange,
+}: {
+  newUsername: string
+  newPassword: string
+  onUsernameChange: (v: string) => void
+  onPasswordChange: (v: string) => void
+}) {
   const [tokens, setTokens] = useState<ApiTokenItem[]>([])
   const [tokName, setTokName] = useState('')
   const [tokScope, setTokScope] = useState<'readonly' | 'admin'>('readonly')
   const [newToken, setNewToken] = useState('')
   const [copied, setCopied] = useState(false)
   const [tokBusy, setTokBusy] = useState(false)
-
-  const [exportPass, setExportPass] = useState('')
-  const [importPass, setImportPass] = useState('')
-  const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge')
-  const [importRaw, setImportRaw] = useState('')
-  const [importFile, setImportFile] = useState('')
-  const [bakBusy, setBakBusy] = useState(false)
   const [msg, setMsg] = useState('')
   const [err, setErr] = useState('')
 
@@ -1675,6 +2114,7 @@ function OpsPanel({ onRestored }: { onRestored: (message: string) => void }) {
 
   async function revokeToken(id: number) {
     setErr('')
+    setMsg('')
     try {
       await del(`/api/v1/tokens/${id}`)
       await loadTokens()
@@ -1695,6 +2135,172 @@ function OpsPanel({ onRestored }: { onRestored: (message: string) => void }) {
     }
   }
 
+  return (
+    <div className="ops-stack">
+      <div>
+        <div className="section-head">
+          <h2>
+            <UserRound size={14} /> 管理员登录凭证
+          </h2>
+          <span className="section-sub">修改后其它已登录的浏览器将自动退出</span>
+        </div>
+        <div className="account-card ops-card">
+          <div className="grid-2">
+            <div className="field">
+              <label htmlFor="newuser">管理员用户名</label>
+              <input
+                id="newuser"
+                className="input"
+                value={newUsername}
+                onChange={(event) => onUsernameChange(event.target.value)}
+                placeholder="至少 3 个字符"
+                autoComplete="username"
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="newpw">新登录密码</label>
+              <input
+                id="newpw"
+                className="input"
+                type="password"
+                value={newPassword}
+                onChange={(event) => onPasswordChange(event.target.value)}
+                placeholder="留空表示不修改，至少 10 个字符"
+                autoComplete="new-password"
+              />
+            </div>
+          </div>
+          <div className="hint">
+            支持 PBKDF2-SHA256 慢哈希与会话防篡改校验；改完后点击页面底部「保存」按钮生效。
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div className="section-head">
+          <h2>
+            <KeyRound size={14} /> 外部 API Token
+          </h2>
+          <span className="section-sub">供 Prometheus / Grafana / 外部脚本调用，即时生效</span>
+        </div>
+
+        <div className="account-card ops-card">
+          <div className="grid-2">
+            <div className="field">
+              <label htmlFor="tokName">Token 名称</label>
+              <input
+                id="tokName"
+                className="input"
+                value={tokName}
+                onChange={(e) => setTokName(e.target.value)}
+                placeholder="例如 prometheus-scrape"
+              />
+            </div>
+            <div className="field">
+              <label>权限范围</label>
+              <Segmented
+                value={tokScope}
+                options={[
+                  { value: 'readonly', label: '只读（推荐）' },
+                  { value: 'admin', label: '完全管理' },
+                ]}
+                onChange={(v) => setTokScope(v as 'readonly' | 'admin')}
+              />
+            </div>
+          </div>
+
+          <div className="ops-action-row">
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => void createToken()}
+              disabled={tokBusy || !tokName.trim()}
+            >
+              {tokBusy ? <LoaderCircle size={14} className="spin" /> : <Plus size={14} />}
+              生成 Token
+            </button>
+            <span className="hint" style={{ margin: 0 }}>
+              输入名称后点击生成；Token 仅在创建瞬间展示明文。
+            </span>
+          </div>
+
+          {newToken && (
+            <div className="ops-token-reveal">
+              <code className="mono">{newToken}</code>
+              <button type="button" className="btn sm" onClick={() => void copyToken()}>
+                {copied ? <Check size={13} /> : <Copy size={13} />}
+                {copied ? '已复制' : '复制'}
+              </button>
+            </div>
+          )}
+
+          {tokens.length > 0 ? (
+            <div className="ops-token-list">
+              {tokens.map((t) => (
+                <div key={t.id} className="ops-token-row">
+                  <div className="ops-token-main">
+                    <strong>{t.name}</strong>
+                    <code className="mono">{t.prefix}</code>
+                    <Badge tone={t.scope === 'admin' ? 'amber' : 'blue'}>
+                      {t.scope === 'admin' ? '管理' : '只读'}
+                    </Badge>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn ghost icon sm"
+                    title="吊销该 Token"
+                    onClick={() => void revokeToken(t.id)}
+                  >
+                    <Trash2 size={13} style={{ color: 'var(--red)' }} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="hint" style={{ margin: 0 }}>
+              暂未签发外部 API Token。建议为 Prometheus 抓取创建「只读」权限的独立凭证。
+            </div>
+          )}
+        </div>
+      </div>
+
+      {msg && (
+        <div
+          className="auth-error"
+          style={{ background: 'var(--green-soft)', color: 'var(--green)' }}
+        >
+          {msg}
+        </div>
+      )}
+      {err && (
+        <div className="auth-error">
+          <TriangleAlert size={14} />
+          {err}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function BackupOpsPanel({ onRestored }: { onRestored: (message: string) => void }) {
+  const [exportPass, setExportPass] = useState('')
+  const [importPass, setImportPass] = useState('')
+  const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge')
+  const [importRaw, setImportRaw] = useState('')
+  const [importFile, setImportFile] = useState('')
+  const [bakBusy, setBakBusy] = useState(false)
+  const [copiedKey, setCopiedKey] = useState('')
+  const [msg, setMsg] = useState('')
+  const [err, setErr] = useState('')
+
+  const promSnippet = `curl -H "Authorization: Bearer cdt_你的Token" ${window.location.origin}/metrics`
+
+  function copyText(key: string, value: string) {
+    void navigator.clipboard?.writeText(value)
+    setCopiedKey(key)
+    window.setTimeout(() => setCopiedKey((cur) => (cur === key ? '' : cur)), 1800)
+  }
+
   async function doExport() {
     if (exportPass.length < 8) {
       setErr('备份口令至少需要 8 个字符')
@@ -1712,7 +2318,7 @@ function OpsPanel({ onRestored }: { onRestored: (message: string) => void }) {
       const a = document.createElement('a')
       const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '')
       a.href = url
-      a.download = `cdt-management-backup-${stamp}.json`
+      a.download = `cdt-guard-backup-${stamp}.json`
       a.click()
       URL.revokeObjectURL(url)
       setExportPass('')
@@ -1758,197 +2364,139 @@ function OpsPanel({ onRestored }: { onRestored: (message: string) => void }) {
   }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-      <div className="section-head">
-        <h2>
-          <KeyRound size={14} /> 外部 API Token 与 Prometheus 指标
-        </h2>
-        <span className="section-sub">可用于 Grafana / Prometheus / 自动化脚本</span>
-      </div>
-
-      <div className="account-card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div className="grid-2">
-          <div className="field">
-            <label htmlFor="tokName">Token 名称</label>
-            <input
-              id="tokName"
-              className="input"
-              value={tokName}
-              onChange={(e) => setTokName(e.target.value)}
-              placeholder="例如 prometheus-scrape"
-            />
-          </div>
-          <div className="field">
-            <label>权限范围</label>
-            <Segmented
-              value={tokScope}
-              options={[
-                { value: 'readonly', label: '只读（推荐）' },
-                { value: 'admin', label: '完全管理' },
-              ]}
-              onChange={(v) => setTokScope(v as 'readonly' | 'admin')}
-            />
-          </div>
-        </div>
-        <div>
-          <button
-            type="button"
-            className="btn primary"
-            onClick={() => void createToken()}
-            disabled={tokBusy || !tokName.trim()}
-          >
-            {tokBusy ? <LoaderCircle size={14} className="spin" /> : <Plus size={14} />}
-            生成 Token
-          </button>
+    <div className="ops-stack">
+      <div>
+        <div className="section-head">
+          <h2>
+            <DatabaseBackup size={14} /> 加密配置备份与跨机恢复
+          </h2>
+          <span className="section-sub">PBKDF2-SHA256 + AES-256-GCM，独立于本机 master.key</span>
         </div>
 
-        {newToken && (
-          <div
-            className="notice"
-            style={{
-              background: 'var(--green-soft)',
-              color: 'var(--green)',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: 8,
-            }}
-          >
-            <code style={{ wordBreak: 'break-all' }}>{newToken}</code>
-            <button type="button" className="btn sm" onClick={() => void copyToken()}>
-              {copied ? <Check size={13} /> : <Copy size={13} />}
-              {copied ? '已复制' : '复制'}
-            </button>
-          </div>
-        )}
-
-        {tokens.length > 0 && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {tokens.map((t) => (
-              <div
-                key={t.id}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  padding: '8px 10px',
-                  border: '1px solid var(--line)',
-                  borderRadius: 8,
-                  fontSize: 13,
-                }}
+        <div className="account-card ops-card">
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label htmlFor="exportPass">导出加密备份（自定义备份口令，至少 8 位）</label>
+            <div className="ops-inline-input">
+              <input
+                id="exportPass"
+                className="input"
+                type="password"
+                value={exportPass}
+                onChange={(e) => setExportPass(e.target.value)}
+                placeholder="输入用于加密备份文件的口令"
+                autoComplete="new-password"
+              />
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => void doExport()}
+                disabled={bakBusy || exportPass.length < 8}
               >
-                <strong>{t.name}</strong>
-                <code>{t.prefix}</code>
-                <Badge tone={t.scope === 'admin' ? 'amber' : 'blue'}>
-                  {t.scope === 'admin' ? '管理' : '只读'}
-                </Badge>
-                <span className="spacer" />
-                <button
-                  type="button"
-                  className="btn ghost icon sm"
-                  title="吊销该 Token"
-                  onClick={() => void revokeToken(t.id)}
-                >
-                  <Trash2 size={13} style={{ color: 'var(--red)' }} />
-                </button>
-              </div>
-            ))}
+                {bakBusy ? <LoaderCircle size={14} className="spin" /> : <Download size={14} />}
+                导出备份
+              </button>
+            </div>
+            <div className="hint">
+              包含所有实例（含 AK/SK）、保活、换班组、均衡组、DNS 绑定与系统设置；新机器可直接解密导入。
+            </div>
           </div>
-        )}
 
-        <div className="hint">
-          Prometheus 抓取端点：<code>GET /metrics</code>（携带请求头{' '}
-          <code>Authorization: Bearer cdt_...</code>），暴露各实例流量、配额、运行状态、账单与余额指标。
-        </div>
-      </div>
+          <hr className="ops-divider" />
 
-      <div className="section-head">
-        <h2>
-          <ShieldCheck size={14} /> 一键加密配置备份与恢复
-        </h2>
-        <span className="section-sub">PBKDF2-SHA256 + AES-256-GCM，可跨机器无缝迁移</span>
-      </div>
+          <div className="grid-2">
+            <div className="field">
+              <label htmlFor="bakFile">选择加密备份文件（.json）</label>
+              <input
+                id="bakFile"
+                className="input"
+                type="file"
+                accept=".json,application/json"
+                onChange={(e) => {
+                  const file = e.target.files?.[0]
+                  if (!file) return
+                  setImportFile(file.name)
+                  const reader = new FileReader()
+                  reader.onload = () => setImportRaw(String(reader.result || ''))
+                  reader.readAsText(file)
+                }}
+              />
+              {importFile && <div className="hint">已选择：{importFile}</div>}
+            </div>
+            <div className="field">
+              <label htmlFor="importPass">备份解密口令</label>
+              <input
+                id="importPass"
+                className="input"
+                type="password"
+                value={importPass}
+                onChange={(e) => setImportPass(e.target.value)}
+                placeholder="输入导出时设置的口令"
+                autoComplete="off"
+              />
+            </div>
+          </div>
 
-      <div className="account-card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-        <div className="field">
-          <label htmlFor="exportPass">导出加密备份（自定义备份口令，至少 8 位）</label>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <input
-              id="exportPass"
-              className="input"
-              type="password"
-              value={exportPass}
-              onChange={(e) => setExportPass(e.target.value)}
-              placeholder="输入用于加密备份文件的口令"
-              autoComplete="new-password"
+          <div className="ops-action-row">
+            <Segmented
+              value={importMode}
+              options={[
+                { value: 'merge', label: '合并导入' },
+                { value: 'replace', label: '清空并覆盖恢复' },
+              ]}
+              onChange={(v) => setImportMode(v as 'merge' | 'replace')}
             />
             <button
               type="button"
-              className="btn"
-              onClick={() => void doExport()}
-              disabled={bakBusy || exportPass.length < 8}
+              className="btn primary"
+              onClick={() => void doImport()}
+              disabled={bakBusy || !importRaw || !importPass}
             >
-              {bakBusy ? <LoaderCircle size={14} className="spin" /> : <Download size={14} />}
-              导出备份
+              {bakBusy ? <LoaderCircle size={14} className="spin" /> : <Upload size={14} />}
+              开始恢复
             </button>
           </div>
-          <div className="hint">
-            包含所有实例（含 AK/SK）、保活、换班组、均衡组、DNS 绑定与系统设置；新机器即使 master.key 不同也能直接恢复。
-          </div>
+        </div>
+      </div>
+
+      <div>
+        <div className="section-head">
+          <h2>
+            <Activity size={14} /> 监控指标与运维端点
+          </h2>
+          <span className="section-sub">Prometheus 指标暴露、健康探活与采样留存策略</span>
         </div>
 
-        <hr style={{ border: 0, borderTop: '1px solid var(--line)', margin: '2px 0' }} />
-
-        <div className="grid-2">
-          <div className="field">
-            <label htmlFor="bakFile">选择加密备份文件 (.json)</label>
-            <input
-              id="bakFile"
-              className="input"
-              type="file"
-              accept=".json,application/json"
-              onChange={(e) => {
-                const file = e.target.files?.[0]
-                if (!file) return
-                setImportFile(file.name)
-                const reader = new FileReader()
-                reader.onload = () => setImportRaw(String(reader.result || ''))
-                reader.readAsText(file)
-              }}
-            />
-            {importFile && <div className="hint">已选择：{importFile}</div>}
+        <div className="account-card ops-card">
+          <div className="ops-endpoint-grid">
+            <div className="ops-endpoint-item">
+              <span className="ops-endpoint-label">Prometheus 指标端点</span>
+              <code className="mono">GET /metrics</code>
+              <span className="hint" style={{ margin: 0 }}>
+                暴露各实例当月用量、配额、阈值、运行状态、账单与余额；请在「账号与安全」签发只读 API Token。
+              </span>
+            </div>
+            <div className="ops-endpoint-item">
+              <span className="ops-endpoint-label">服务健康探活</span>
+              <code className="mono">GET /api/health</code>
+              <span className="hint" style={{ margin: 0 }}>
+                免鉴权轻量探活，返回当前版本与服务状态；采样历史默认保留 90 天（可通过{' '}
+                <code>CDT_SAMPLE_RETAIN_DAYS</code> 调整）。
+              </span>
+            </div>
           </div>
-          <div className="field">
-            <label htmlFor="importPass">备份解密口令</label>
-            <input
-              id="importPass"
-              className="input"
-              type="password"
-              value={importPass}
-              onChange={(e) => setImportPass(e.target.value)}
-              placeholder="输入导出时设置的口令"
-              autoComplete="off"
-            />
-          </div>
-        </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-          <Segmented
-            value={importMode}
-            options={[
-              { value: 'merge', label: '合并导入' },
-              { value: 'replace', label: '清空并覆盖恢复' },
-            ]}
-            onChange={(v) => setImportMode(v as 'merge' | 'replace')}
-          />
-          <button
-            type="button"
-            className="btn primary"
-            onClick={() => void doImport()}
-            disabled={bakBusy || !importRaw || !importPass}
-          >
-            {bakBusy ? <LoaderCircle size={14} className="spin" /> : <Upload size={14} />}
-            开始恢复
-          </button>
+          <div className="update-cmd-row">
+            <span className="update-cmd-label">抓取示例</span>
+            <code className="mono">{promSnippet}</code>
+            <button
+              type="button"
+              className="btn ghost icon sm"
+              title="复制示例命令"
+              onClick={() => copyText('prom', promSnippet)}
+            >
+              {copiedKey === 'prom' ? <Check size={12} /> : <Copy size={12} />}
+            </button>
+          </div>
         </div>
       </div>
 
@@ -2412,23 +2960,38 @@ function AboutPanel({
             </a>
           </span>
           <span>
-            · 界面设计致敬：
+            · 界面风格源自：
+            <a href="https://github.com/monitor-probe/monitor" target="_blank" rel="noopener noreferrer">
+              monitor-probe/monitor
+            </a>
+            、
             <a
               href="https://github.com/monitor-probe/monitor-theme-default"
               target="_blank"
               rel="noopener noreferrer"
             >
-              monitor-probe/monitor-theme-default
+              monitor-theme-default
             </a>
-            （MIT）与{' '}
+            与{' '}
             <a
-              href="https://github.com/ayingQAQ/monitor-ascii-pond"
+              href="https://github.com/Ethan2258/monitor-theme-Glyphscape"
               target="_blank"
               rel="noopener noreferrer"
             >
-              ayingQAQ/monitor-ascii-pond
+              Glyphscape
             </a>
-            （Inkpond 锦鲤 · MIT）
+            （MIT，含 Natural Earth 公有领域海岸线）
+          </span>
+          <span>
+            · 互动背景引擎：锦鲤来自{' '}
+            <a href="https://github.com/stqfdyr/ascii-pond" target="_blank" rel="noopener noreferrer">
+              stqfdyr/ascii-pond
+            </a>
+            （MIT），幽灵来自{' '}
+            <a href="https://github.com/Ethan2258/ascii-ghost" target="_blank" rel="noopener noreferrer">
+              Ethan2258/ascii-ghost
+            </a>
+            （MIT）
           </span>
           <span>
             · iOS 推送协议：

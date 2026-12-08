@@ -24,6 +24,9 @@ SENSITIVE_SETTINGS = {
     "notify_mail_password",
     "notify_wh_headers",
     "notify_bark_key",
+    "probe_password",
+    "probe_cookie",
+    "probe_headers",
 }
 
 
@@ -253,7 +256,7 @@ SERVER_COLUMNS = (
     "id, label, access_key_id, access_key_secret, region_id, site, instance_id, "
     "quota_gb, threshold_gb, remark, traffic_used, instance_status, stop_mode, force_stop, stopped_mode, "
     "public_ip, public_ipv6, traffic_checked_at, status_checked_at, monthly_cost, balance_amount, "
-    "billing_currency, billing_cycle, billing_updated_at, billing_error, created_at, sort_order"
+    "billing_currency, billing_cycle, billing_updated_at, billing_error, created_at, sort_order, monitor_node_id"
 )
 
 # 站点取值只有两个；其余一律归一到中国站，避免脏数据流到 endpoint 解析里
@@ -281,6 +284,7 @@ def _server_row(row: Any, decrypt_secret: bool = False) -> dict[str, Any]:
     item["stop_mode"] = normalize_stop_mode(item.get("stop_mode"))
     item["force_stop"] = bool(item.get("force_stop"))
     item["public_ipv6"] = str(item.get("public_ipv6") or "")
+    item["monitor_node_id"] = int(item.get("monitor_node_id") or 0)
     secret = item.pop("access_key_secret", "") or ""
     item["secret_configured"] = bool(secret)
     if decrypt_secret:
@@ -369,7 +373,7 @@ def upsert_server(payload: dict[str, Any]) -> int:
     existing = (
         db.query_one(
             "SELECT access_key_id, access_key_secret, site, instance_id, stop_mode, "
-            "force_stop, region_id, quota_gb, threshold_gb FROM servers WHERE id=?",
+            "force_stop, region_id, quota_gb, threshold_gb, monitor_node_id FROM servers WHERE id=?",
             (server_id,),
         )
         if server_id
@@ -412,6 +416,14 @@ def upsert_server(payload: dict[str, Any]) -> int:
         if force_stop_raw is not None
         else (int(existing["force_stop"] or 0) if existing is not None else 0)
     )
+    mon_raw = payload.get("monitor_node_id")
+    if mon_raw is not None and str(mon_raw).strip() != "":
+        try:
+            monitor_node_id = max(-1, int(mon_raw))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Monitor 节点 ID 必须是整数") from exc
+    else:
+        monitor_node_id = int(existing["monitor_node_id"] or 0) if existing is not None else 0
 
     if not region:
         raise ValueError("地域不能为空")
@@ -442,7 +454,8 @@ def upsert_server(payload: dict[str, Any]) -> int:
         )
         db.execute(
             "UPDATE servers SET label=?, access_key_id=?, access_key_secret=?, region_id=?, "
-            "site=?, instance_id=?, quota_gb=?, threshold_gb=?, remark=?, stop_mode=?, force_stop=?"
+            "site=?, instance_id=?, quota_gb=?, threshold_gb=?, remark=?, stop_mode=?, "
+            "force_stop=?, monitor_node_id=?"
             + reset_billing
             + " WHERE id=?",
             (
@@ -457,6 +470,7 @@ def upsert_server(payload: dict[str, Any]) -> int:
                 remark,
                 stop_mode,
                 force_stop,
+                monitor_node_id,
                 server_id,
             ),
         )
@@ -468,7 +482,8 @@ def upsert_server(payload: dict[str, Any]) -> int:
         raise ValueError("新建服务器必须填写 AccessKey Secret")
     return db.insert(
         "INSERT INTO servers(label, access_key_id, access_key_secret, region_id, site, instance_id, "
-        "quota_gb, threshold_gb, remark, stop_mode, force_stop, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        "quota_gb, threshold_gb, remark, stop_mode, force_stop, monitor_node_id, created_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             label or ak[-6:],
             ak,
@@ -481,6 +496,7 @@ def upsert_server(payload: dict[str, Any]) -> int:
             remark,
             stop_mode or DEFAULT_STOP_MODE,
             force_stop,
+            monitor_node_id,
             int(time.time()),
         ),
     )

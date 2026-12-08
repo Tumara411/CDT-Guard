@@ -16,7 +16,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from . import aliyun, balance, billing, ddns, dns, messages, notify, ops, owners, repo, security, settings, updater
+from . import aliyun, balance, billing, ddns, dns, messages, notify, ops, owners, probe, repo, security, settings, updater
 from .shift import (
     PHASE_BREAKER,
     PHASE_ERROR,
@@ -192,6 +192,18 @@ SETTING_LABELS = {
     "notify_bark_level": "Bark 通知级别",
     "notify_bark_icon": "Bark 图标",
     "update_github_proxy": "在线升级代理",
+    "probe_enabled": "Monitor 探针开关",
+    "probe_url": "Monitor Hub 地址",
+    "probe_auth_mode": "探针认证方式",
+    "probe_password": "探针应急密码",
+    "probe_cookie": "探针会话 Cookie",
+    "probe_headers": "探针自定义请求头",
+    "probe_poll_interval": "探针轮询间隔",
+    "probe_auto_match": "探针自动匹配",
+    "probe_burst_mbps": "突发带宽告警阈值",
+    "probe_burst_seconds": "突发带宽持续秒数",
+    "probe_assist_stop": "探针辅助预停机",
+    "probe_ping_hours": "延迟色块窗口",
     "admin_username": "用户名",
     "admin_password": "登录密码",
 }
@@ -301,6 +313,24 @@ def _config_from_draft(payload: dict[str, Any]) -> dict[str, str]:
         put("notify_bark_icon", bark.get("icon"))
         if bark.get("key"):
             cfg["notify_bark_key"] = str(bark["key"])
+
+    pr = payload.get("probe") or {}
+    if pr:
+        put_bool("probe_enabled", pr.get("enabled"))
+        put("probe_url", pr.get("url"))
+        put("probe_auth_mode", pr.get("auth_mode"))
+        put("probe_poll_interval", pr.get("poll_interval"))
+        put_bool("probe_auto_match", pr.get("auto_match"))
+        put("probe_burst_mbps", pr.get("burst_mbps"))
+        put("probe_burst_seconds", pr.get("burst_seconds"))
+        put_bool("probe_assist_stop", pr.get("assist_stop"))
+        put("probe_ping_hours", pr.get("ping_hours"))
+        if pr.get("password"):
+            cfg["probe_password"] = str(pr["password"])
+        if pr.get("cookie"):
+            cfg["probe_cookie"] = str(pr["cookie"])
+        if pr.get("headers"):
+            cfg["probe_headers"] = str(pr["headers"])
 
     return cfg
 
@@ -641,11 +671,13 @@ def server_summary(
     server: dict[str, Any],
     managed: dict[int, dict[str, Any]] | None = None,
     dns_map: dict[int, list[str]] | None = None,
+    probe_map: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     used = server.get("traffic_used")
     quota_raw = server.get("quota_gb")
     quota = _finite_gb(quota_raw) or 1
-    owner = (managed or {}).get(int(server.get("id") or 0))
+    sid = int(server.get("id") or 0)
+    owner = (managed or {}).get(sid)
     return {
         "id": server.get("id"),
         "label": server.get("label") or "",
@@ -667,12 +699,14 @@ def server_summary(
         "traffic_checked_at": server.get("traffic_checked_at") or 0,
         "status_checked_at": server.get("status_checked_at") or 0,
         "secret_configured": server.get("secret_configured", False),
+        "monitor_node_id": int(server.get("monitor_node_id") or 0),
+        "probe": (probe_map or {}).get(sid),
         # None 表示闲散机器：没编进任何自动化流程，可以随时手动开关机
         "managed": owner,
         # 本月账单 + 账户余额快照（慢数据，后台定时刷新，读库不出网）
         "billing": billing.summary_of(server),
         # 绑定的 DNS 域名（可能有多条，用顿号连起来）；空串表示这台机器没占任何记录
-        "dns_record": "、".join((dns_map or {}).get(int(server.get("id") or 0), [])),
+        "dns_record": "、".join((dns_map or {}).get(sid, [])),
     }
 
 
@@ -854,6 +888,7 @@ def register(app: FastAPI) -> None:
         books = dns.record_books()
         # 卡片上的域名框：本机自己绑的 + 它所在换班组「当班时」的域名
         cards = dns.books_for_cards(now.timestamp(), books)
+        probe_summary, probe_overlays = probe.overview_snapshot(all_servers, config)
 
         return {
             "now": now.isoformat(),
@@ -866,8 +901,9 @@ def register(app: FastAPI) -> None:
             "brand": settings.BRAND,
             "repo": settings.REPO,
             "servers": [
-                server_summary(s, managed, cards) for s in all_servers
+                server_summary(s, managed, cards, probe_overlays) for s in all_servers
             ],
+            "probe": probe_summary,
             "keepalives": [
                 {
                     **item,
@@ -1007,7 +1043,64 @@ def register(app: FastAPI) -> None:
             range_key=rkey,
             retain_days=settings.SAMPLE_RETAIN_DAYS,
         )
-        return {"items": items, "summary": summary}
+        _, overlays = probe.overview_snapshot([srv], config)
+        return {"items": items, "summary": summary, "probe": overlays.get(int(srv["id"]))}
+
+    @app.get("/api/v1/probe/nodes")
+    def probe_nodes(refresh: int = 0, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        config = repo.get_settings()
+        enabled = config.get("probe_enabled") == "1" and bool((config.get("probe_url") or "").strip())
+        if not enabled:
+            return {"enabled": False, "nodes": []}
+        nodes = probe.list_cached_nodes()
+        if refresh or not nodes:
+            nodes = probe.poll_once(config) or nodes
+        return {
+            "enabled": True,
+            "nodes": [
+                {
+                    "id": n["id"],
+                    "name": n["name"],
+                    "online": n["online"],
+                    "country": n["country"],
+                    "group": n["group"],
+                    "ip": n["ip"],
+                    "os": n["os"],
+                    "cpu_cores": n["cpu_cores"],
+                }
+                for n in nodes
+            ],
+        }
+
+    @app.get("/api/v1/servers/{server_id}/probe-history")
+    def server_probe_history(
+        server_id: int,
+        hours: int = 1,
+        user: str = Depends(require_admin),  # noqa: ANN202, ARG001
+    ):
+        config = repo.get_settings()
+        if config.get("probe_enabled") != "1" or not (config.get("probe_url") or "").strip():
+            return {"enabled": False, "bound": False, "hours": hours, "metrics": [], "pings": []}
+        srv = repo.get_server(server_id)
+        if srv is None:
+            raise HTTPException(status_code=404, detail="实例不存在")
+        nodes = probe.list_cached_nodes()
+        auto_match = config.get("probe_auto_match", "1") == "1"
+        node, mode = probe.match_server_node(srv, nodes, auto_match=auto_match)
+        if node is None:
+            return {"enabled": True, "bound": False, "match_mode": mode, "hours": hours, "metrics": [], "pings": []}
+        try:
+            hist = probe.fetch_node_history(config, int(node["id"]), hours=hours)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=notify.safe_error(exc, config)) from None
+        overlay = probe.build_server_probe_overlay(srv, nodes, auto_match=auto_match)
+        return {
+            "enabled": True,
+            "bound": True,
+            "match_mode": mode,
+            "probe": overlay,
+            **hist,
+        }
 
     # -- 单机保活 -------------------------------------------------------
     @app.get("/api/v1/keepalives")
@@ -1282,9 +1375,8 @@ def register(app: FastAPI) -> None:
             # 外观：light / dark / system，实测值存在 settings 表里。
             # 未配置（老版本升级上来的库）默认「跟随系统」，不再写死浅色
             "theme": config.get("theme") or "system",
-            # 皮肤：classic（绿色沉浸）/ glass（蓝色玻璃）。未配置默认 classic，
-            # 老版本升级上来的库不会突然变成另一套 UI
-            "skin": config.get("skin") or "classic",
+            # 统一墨池 · Claude 单套主题（保留 classic 兼容旧版备份与接口契约）
+            "skin": "classic",
             "timezone": config.get("timezone"),
             "traffic_threshold_pct": config.get("traffic_threshold_pct"),
             "traffic_warn_pct": config.get("traffic_warn_pct") or "0",
@@ -1359,6 +1451,20 @@ def register(app: FastAPI) -> None:
                 "level": config.get("notify_bark_level") or "auto",
                 "icon": config.get("notify_bark_icon") or "",
             },
+            "probe": {
+                "enabled": config.get("probe_enabled") == "1",
+                "url": config.get("probe_url") or "",
+                "auth_mode": config.get("probe_auth_mode") or "none",
+                "password_configured": bool(config.get("probe_password")),
+                "cookie_configured": bool(config.get("probe_cookie")),
+                "headers_configured": bool(config.get("probe_headers")),
+                "poll_interval": config.get("probe_poll_interval") or "5",
+                "auto_match": config.get("probe_auto_match", "1") == "1",
+                "burst_mbps": config.get("probe_burst_mbps") or "0",
+                "burst_seconds": config.get("probe_burst_seconds") or "60",
+                "assist_stop": config.get("probe_assist_stop") == "1",
+                "ping_hours": config.get("probe_ping_hours") or "6",
+            },
             "channels": notify.enabled_channels(config),
             "update_github_proxy": config.get("update_github_proxy") or "",
             "sdk_ready": aliyun.sdk_ready(),
@@ -1389,12 +1495,9 @@ def register(app: FastAPI) -> None:
             if text not in ("light", "dark", "system"):
                 raise ValueError("外观只能是 light / dark / system")
             updates["theme"] = text
-        skin = payload.get("skin")
-        if skin is not None:
-            text = str(skin).strip()
-            if text not in ("classic", "glass"):
-                raise ValueError("皮肤只能是 classic / glass")
-            updates["skin"] = text
+        # 兼容旧版客户端传入的 skin 字段，统一落回默认墨池主题
+        if payload.get("skin") is not None:
+            updates["skin"] = "classic"
         if payload.get("traffic_threshold_pct") is not None:
             percent = _as_int(payload["traffic_threshold_pct"], "流量阈值百分比")
             if not 50 <= percent <= 100:
@@ -1572,6 +1675,61 @@ def register(app: FastAPI) -> None:
         if payload.get("update_github_proxy") is not None:
             updates["update_github_proxy"] = updater.normalize_proxy(str(payload.get("update_github_proxy") or ""))
 
+        probe_changed = False
+        pr = payload.get("probe") or {}
+        if pr:
+            pr_enabled = bool(pr.get("enabled"))
+            put_bool("probe_enabled", pr_enabled)
+            if pr.get("url") is not None:
+                raw_url = str(pr.get("url") or "").strip()
+                if raw_url:
+                    updates["probe_url"] = probe.validate_hub_url(raw_url)
+                elif pr_enabled:
+                    raise ValueError("启用 Monitor 探针时必须填写 Hub 地址")
+                else:
+                    updates["probe_url"] = ""
+            if pr.get("auth_mode") is not None:
+                am = str(pr.get("auth_mode") or "none").strip().lower()
+                if am not in ("none", "password", "cookie"):
+                    raise ValueError("探针认证方式只能是 none / password / cookie")
+                updates["probe_auth_mode"] = am
+            if pr.get("password"):
+                updates["probe_password"] = str(pr["password"]).strip()
+            if pr.get("cookie"):
+                updates["probe_cookie"] = str(pr["cookie"]).strip()
+            if pr.get("headers") is not None and str(pr.get("headers") or "").strip():
+                hdr_raw = str(pr["headers"]).strip()
+                probe.parse_custom_headers(hdr_raw)
+                updates["probe_headers"] = hdr_raw
+            if pr.get("clear_headers"):
+                updates["probe_headers"] = ""
+            if pr.get("poll_interval") is not None:
+                pi = _as_int(pr["poll_interval"], "探针轮询间隔")
+                if not 3 <= pi <= 60:
+                    raise ValueError("探针轮询间隔应在 3–60 秒之间")
+                updates["probe_poll_interval"] = str(pi)
+            put_bool("probe_auto_match", pr.get("auto_match"))
+            if pr.get("burst_mbps") is not None:
+                try:
+                    bm = float(pr["burst_mbps"] or 0)
+                except (TypeError, ValueError):
+                    raise ValueError("突发带宽告警阈值必须是数字") from None
+                if not math.isfinite(bm) or bm < 0:
+                    raise ValueError("突发带宽告警阈值不能为负数")
+                updates["probe_burst_mbps"] = "0" if bm == 0 else f"{bm:g}"
+            if pr.get("burst_seconds") is not None:
+                bs = _as_int(pr["burst_seconds"], "突发持续秒数")
+                if not 15 <= bs <= 600:
+                    raise ValueError("突发持续秒数应在 15–600 秒之间")
+                updates["probe_burst_seconds"] = str(bs)
+            put_bool("probe_assist_stop", pr.get("assist_stop"))
+            if pr.get("ping_hours") is not None:
+                ph = _as_int(pr["ping_hours"], "延迟色块窗口")
+                if ph not in (1, 6, 24):
+                    ph = max(1, min(24, ph))
+                updates["probe_ping_hours"] = str(ph)
+            probe_changed = True
+
         bumped_epoch: int | None = None
         new_session_user: str | None = None
         new_username = str(payload.get("new_username") or "").strip()
@@ -1608,6 +1766,11 @@ def register(app: FastAPI) -> None:
             if "ddns_records" in updates:
                 # 记录名列表变了，把表里的行同步一遍（增的补上、删的连绑定一起清掉）
                 dns.sync_registry(repo.get_settings())
+            if probe_changed:
+                if any(k in changed for k in ("probe_url", "probe_auth_mode", "probe_password", "probe_cookie", "probe_enabled")):
+                    probe.reset_runtime_state()
+                from . import scheduler as _sched
+                _sched.wake_probe()
             if changed:
                 repo.add_event("system", messages.ev("配置已更新"), f"已保存 / {_setting_labels(changed)}")
 
@@ -1637,6 +1800,16 @@ def register(app: FastAPI) -> None:
                 "status": result.status,
                 "detail": notify.safe_error(result.detail, config),
             }
+
+        if channel == "probe":
+            try:
+                return probe.test_connection(config, servers=repo.list_servers())
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "ok": False,
+                    "status": "❌ 连接失败",
+                    "detail": notify.safe_error(exc, config),
+                }
 
         if channel not in ("telegram", "email", "webhook", "bark"):
             raise ValueError("未知渠道")

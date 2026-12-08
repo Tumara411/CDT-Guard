@@ -169,6 +169,7 @@ export function Meter({
   threshold,
   region,
   compact = false,
+  unbilledGb = 0,
 }: {
   used: number | null
   quota: number
@@ -177,6 +178,8 @@ export function Meter({
   region?: string | null
   /** 紧凑模式：只报「已用 + 百分比」，阈值只留刻度线，给列表行那种窄列用 */
   compact?: boolean
+  /** 探针估算的未入账公网出向增量（GB），仅作延迟窗口半透明虚影叠加，不改动官方 CDT 数字 */
+  unbilledGb?: number
 }) {
   // 分母只认配额（后端按地域给默认额度，用户可改），和通知、概览流量圈一个口径；
   // 阈值只用来定颜色和那条刻度线，不参与百分比。
@@ -185,21 +188,13 @@ export function Meter({
   const rawPercent = used === null ? 0 : (used / base) * 100
   // 进度条画到 100% 就顶格，但标签照报真实值（超配额时能读到 103.4%，别糊成 100.0%）
   const percent = Math.min(100, rawPercent)
+  const safeUnbilled = used !== null && unbilledGb >= 0.02 ? unbilledGb : 0
+  const unbilledPct = safeUnbilled > 0 ? Math.min(100 - percent, (safeUnbilled / base) * 100) : 0
   const thresholdPercent = Math.min(100, (threshold / base) * 100)
   const tone = rawPercent >= thresholdPercent ? 'danger' : rawPercent >= thresholdPercent * 0.9 ? 'warn' : ''
   const trackRef = useRef<HTMLDivElement>(null)
   const markRef = useRef<HTMLElement>(null)
 
-  // 阈值刻度线必须落在整像素上：百分比定位落在亚像素位置时，浏览器按设备像素
-  // 对齐后有的卡片只压住 1 列像素、有的压住 2 列，看起来就是「一边细一边粗」。
-  // 轨道宽度差零点几像素就会触发（415px 与 416px 的 90% 落在不同相位），所以
-  // 这里量出轨道的绝对位置，把刻度线的**页面坐标**取整，再减去轨道自身的小数偏移
-  // ——只按轨道内部取整还不够，轨道本身起点在小数像素上时照样会糊。
-  //
-  // 用 useLayoutEffect 而不是 useEffect：内联的百分比只是首帧兜底，整像素修正在
-  // 这里同步完成，浏览器还没绘制就已经落位。换成 useEffect 会先画一帧百分比位置
-  // （实测 315.828px）再改成 317px，配上线体残留的 left 过渡，切页面时能看到
-  // 竖条明显滑一下。
   useLayoutEffect(() => {
     const track = trackRef.current
     const mark = markRef.current
@@ -209,7 +204,6 @@ export function Meter({
       if (!rect.width) return
       const target = rect.left + (thresholdPercent / 100) * rect.width
       const snapped = Math.round(target)
-      // CSS 里 margin-left: -1px 让 2px 宽的线以 left 为中心，这里补回那 1px
       mark.style.left = `${snapped - rect.left + 1}px`
     }
     snap()
@@ -218,30 +212,32 @@ export function Meter({
     return () => observer.disconnect()
   }, [thresholdPercent])
 
-  // 两处提示分工，五个界面用同一套说法：
-  //   条上 —— 阈值线画在哪、后面还剩多少余量（百分比 + 绝对 GB）；
-  //   文字那行 —— 这台机器算哪个流量包、总配额多少。
-  // 以前两套混在一个 title 里（紧凑模式把「已用 / 配额 / 阈值」和阈值线拼成两行），
-  // 同一组数字在不同界面说法不一样，读起来才觉得乱。
-  // 提示仍挂在整条 meter 而不是 7px 的轨道上：轨道太细，鼠标偏一点就落空。
   const fmtGb = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1))
-  const meterTitle = `阈值线 ${thresholdPercent.toFixed(0)}% · ${fmtGb(threshold)} GB`
-  // 文字那行写「总配额」而不是「配额」：这一格是实例设置里填的总量，和阈值/剩余
-  // 区分开，避免读成「本包还剩多少」。
+  const meterTitle =
+    safeUnbilled > 0
+      ? `阈值线 ${thresholdPercent.toFixed(0)}% · ${fmtGb(threshold)} GB（含探针未入账估算 +${safeUnbilled.toFixed(2)} GB）`
+      : `阈值线 ${thresholdPercent.toFixed(0)}% · ${fmtGb(threshold)} GB`
   const labelTitle = `${poolName(region)} · 总配额 ${fmtGb(base)} GB`
 
   return (
     <div className={`meter${compact ? ' is-compact' : ''}`} title={meterTitle}>
       <div className="meter-track" ref={trackRef}>
         <div className={`meter-fill ${tone}`} style={{ width: `${percent}%` }} />
-        {/* 内联百分比只是首帧兜底，挂载后由上面那段 effect 改成整像素 */}
+        {unbilledPct > 0 && (
+          <div
+            className="meter-fill-ghost"
+            style={{ left: `${percent}%`, width: `${Math.max(1.2, unbilledPct)}%` }}
+          />
+        )}
         <i className="meter-mark" ref={markRef} style={{ left: `${thresholdPercent}%` }} />
       </div>
-      {/* 自己的 title 会盖住外层，所以悬停这行数字给的是包信息，不是阈值信息 */}
       <div className="meter-labels" title={labelTitle}>
-        <span>{used === null ? '未读取' : `${used.toFixed(2)} GB`}</span>
-        {/* 只留百分比：分母是总配额这件事由悬浮提示说明（「海外包 · 总配额 200 GB」），
-            一行里再挤一串配额数字，窄卡上容易折行，信息也重复。 */}
+        <span>
+          {used === null ? '未读取' : `${used.toFixed(2)} GB`}
+          {safeUnbilled >= 0.05 && !compact && (
+            <em className="meter-est"> +{safeUnbilled.toFixed(2)}</em>
+          )}
+        </span>
         <span>{rawPercent.toFixed(1)}%</span>
       </div>
     </div>

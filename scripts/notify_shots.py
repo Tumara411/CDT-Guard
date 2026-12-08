@@ -91,7 +91,7 @@ def _render_tg_card(message: notify.Message, clock: str, channel_label: str = "T
       <header class="card-head">
         <span class="dot"></span>
         <div class="who">
-          <strong>CDT-Management</strong>
+          <strong>CDT Guard</strong>
           <span>{html_lib.escape(channel_label)}</span>
         </div>
         <span class="badge">{badge}</span>
@@ -145,7 +145,7 @@ def _render_email_card(message: notify.Message, clock: str) -> str:
         <h3 class="msg-title">{title}</h3>
         {body}
       </div>
-      <footer class="mail-foot">由 CDT-Management 自动巡检发送 · 暖宣纸邮件模板</footer>
+      <footer class="mail-foot">由 CDT Guard 自动巡检发送 · 暖宣纸邮件模板</footer>
     </article>"""
 
 
@@ -153,7 +153,7 @@ PAGE_TEMPLATE = """<!doctype html>
 <html lang="zh-CN" data-theme="{theme}">
 <head>
 <meta charset="utf-8">
-<title>CDT-Management 多渠道通知总览（{theme}）</title>
+<title>CDT Guard 多渠道通知总览（{theme}）</title>
 <style>
   :root {{
     --bg: #F5F4F1;
@@ -395,7 +395,7 @@ PAGE_TEMPLATE = """<!doctype html>
   <div class="top-bar">
     <div class="top-title">
       <span class="top-dot"></span>
-      <span>CDT-Management 多渠道推送示例</span>
+      <span>CDT Guard 多渠道推送示例</span>
     </div>
     <div class="top-sub">Telegram · Bark (iOS) · HTML Email · Webhook · Inkpond Editorial System</div>
   </div>

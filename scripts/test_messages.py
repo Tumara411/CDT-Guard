@@ -286,7 +286,7 @@ class BreakerAndOtherReports(unittest.TestCase):
         a = {**A, "site": "china", "monthly_cost": 12.34, "balance_amount": 1234.56, "billing_currency": "CNY"}
         b = {**B, "site": "international", "monthly_cost": 3.21, "balance_amount": 0.0, "billing_currency": "USD"}
         report = messages.daily_report([a, b], "2026-10-26 23:58")
-        self.assertEqual(report.title, "CDT-Management 每日运行简报")
+        self.assertEqual(report.title, "CDT Guard 每日运行简报")
         self.assertIn("共纳管 2 台实例（1 台运行中） · 2026-10-26 23:58", report.html)
         self.assertIn("  账单  ¥12.34  ·  余额 ¥1234.56", report.html)
         self.assertIn("  账单  $3.21  ·  余额 $0.00", report.html)
@@ -296,7 +296,7 @@ class BreakerAndOtherReports(unittest.TestCase):
         # Bark 锁屏正文不含分隔横线且不重复标题
         bark_body = notify.format_bark_body(report)
         self.assertNotIn(SEP, bark_body)
-        self.assertNotIn("CDT-Management 每日运行简报", bark_body)
+        self.assertNotIn("CDT Guard 每日运行简报", bark_body)
         self.assertIn("流量：12.00 / 200 GB", bark_body)
 
         # HTML 邮件使用暖宣纸编辑风卡片
@@ -304,7 +304,7 @@ class BreakerAndOtherReports(unittest.TestCase):
         self.assertIn("#F5F4F1", mail_html)
         self.assertIn("#FDFCFA", mail_html)
         self.assertIn("#4F7EA6", mail_html)
-        self.assertIn("CDT-Management 每日运行简报", mail_html)
+        self.assertIn("CDT Guard 每日运行简报", mail_html)
 
 
 if __name__ == "__main__":

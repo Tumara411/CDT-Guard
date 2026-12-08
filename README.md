@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/banner-light.svg">
-    <img alt="CDT-Management — 阿里云 CDT 流量护盾、多机联合换班与双栈 DDNS 控制台" src="docs/banner-light.svg" width="100%">
+    <img alt="CDT Guard — 阿里云 CDT 流量护盾、多机联合换班与双栈 DDNS 控制台" src="docs/banner-light.svg" width="100%">
   </picture>
 </p>
 
@@ -26,47 +26,71 @@
 
 ---
 
-**CDT-Management** 是一套轻量级自托管 Docker 面板，面向使用阿里云 CDT（云数据传输）免费流量池的 ECS 实例，一站式提供**超限强制节省停机护盾**、**单机保活**、**多机联合换班**、**多机流量均衡**、**双栈动态 DNS**、**四渠道统一告警**与**面板在线热升级**。
+**CDT Guard**（原 `CDT-Management`，底层仓库与 Docker 镜像路径保持 `cdt-management` 以确保平滑升级）是一套轻量级自托管 Docker 面板，面向使用阿里云 CDT（云数据传输）免费流量池的 ECS 实例，一站式提供**超限强制节省停机护盾**、**单机保活**、**多机联合换班**、**多机流量均衡**、**双栈动态 DNS**、**Monitor 探针实时遥测与三网延迟/丢包分析**、**四渠道统一告警**与**面板在线热升级**。
 
 > [!NOTE]
-> 本项目基于 [**BeacherZ/cdt-management**](https://github.com/BeacherZ/cdt-management)（MIT）演进强化，完整保留原项目稳定性架构并继承其上游致谢（[**BeacherZ/dailycheckin-plus**](https://github.com/BeacherZ/dailycheckin-plus)）；默认「墨池 · Claude」界面与排版美学致敬 [**monitor-probe/monitor-theme-default**](https://github.com/monitor-probe/monitor-theme-default)（MIT）与 [**ayingQAQ/monitor-ascii-pond**](https://github.com/ayingQAQ/monitor-ascii-pond)（MIT）。详细版权与依赖清单见 [NOTICE.md](NOTICE.md)。
+> 本项目基于 [**BeacherZ/cdt-management**](https://github.com/BeacherZ/cdt-management)（MIT）演进强化，继承安装脚本上游致谢（[**BeacherZ/dailycheckin-plus**](https://github.com/BeacherZ/dailycheckin-plus)）；界面风格源自 [**monitor-probe/monitor**](https://github.com/monitor-probe/monitor)、[**monitor-theme-default**](https://github.com/monitor-probe/monitor-theme-default) 与 [**Glyphscape**](https://github.com/Ethan2258/monitor-theme-Glyphscape)（MIT），互动背景直接内置原版 [**stqfdyr/ascii-pond**](https://github.com/stqfdyr/ascii-pond)（锦鲤 · MIT）与 [**Ethan2258/ascii-ghost**](https://github.com/Ethan2258/ascii-ghost)（幽灵 · MIT）。完整版权与依赖清单见 [NOTICE.md](NOTICE.md)。
 
 ---
 
 ## 界面与通知预览
 
-面板、图表与多渠道推送全面统一为 **墨池 · Claude（Inkpond）** 视觉语言——温润宣纸浅色（`#F5F4F1`）与暖咖炭黑深色（`#1A1917`）双色自适应，克制陶土橙（`#C8623F`）点缀，等宽遥测数字清晰易读；顶栏支持一键切换景效（`锦鲤` / `收起`）与深浅模式（`浅色` / `深色` / `跟随系统`），亦可在「系统设置 → 外观」切回「蓝色玻璃」皮肤。
+面板、图表与多渠道推送全面统一为 **墨池 · Claude（Inkpond）** 单一精致视觉语言（已彻底移除旧版蓝色玻璃皮肤）——温润宣纸浅色（`#F5F4F1`）与暖咖炭黑深色（`#1A1917`）双色自适应，克制陶土橙（`#C8623F`）点缀；顶栏支持一键切换互动场景（**`锦鲤`** 点击投食 / **`幽灵`** 联动雾青暗夜调色盘 / **`收起`**）与深浅模式（`浅色` / `深色` / `跟随系统`），搭配基于 Natural Earth 1:110m 真实海岸线的交互式 3D 点阵地球。
 
-### 运行概览（深浅双色自适应）
+### 运行概览（深浅双色自适应 · 锦鲤 / 幽灵双互动场景）
 
 <table>
   <tr>
     <td width="50%" align="center">
       <a href="docs/screenshots/dashboard-dark.png">
-        <img src="docs/screenshots/dashboard-dark.png" alt="运行概览 · 深色暖咖" width="100%">
+        <img src="docs/screenshots/dashboard-dark.png" alt="运行概览 · 深色暖咖（锦鲤）" width="100%">
       </a>
       <br>
-      <sub><strong>深色暖咖（Inkpond Dark）</strong> · 24h 实测走势、像素锦鲤与点阵地域地球</sub>
+      <sub><strong>锦鲤 · 深色暖咖（Inkpond Dark）</strong> · 实时双线速率、ASCII 锦鲤投食与 3D 点阵地球</sub>
     </td>
     <td width="50%" align="center">
       <a href="docs/screenshots/dashboard-light.png">
-        <img src="docs/screenshots/dashboard-light.png" alt="运行概览 · 浅色宣纸" width="100%">
+        <img src="docs/screenshots/dashboard-light.png" alt="运行概览 · 浅色宣纸（锦鲤）" width="100%">
       </a>
       <br>
-      <sub><strong>浅色宣纸（Inkpond Light）</strong> · 宣纸卡片、发丝描边与快捷地域筛选</sub>
+      <sub><strong>锦鲤 · 浅色宣纸（Inkpond Light）</strong> · 宣纸卡片、实时遥测列与快捷地域筛选</sub>
     </td>
   </tr>
 </table>
 
-### 实例级多周期流量分析与账期预测抽屉（90 天留存）
-
-在「运行概览」首屏趋势栏、「实例状态」表头/流量条或「实例管理」页头点击「**流量分析**」，即可从右侧滑出完整分析抽屉（支持抽屉内直接切换任意实例），提供 **`24 小时 / 7 天 / 本月账期（默认）/ 30 天 / 90 天`** 五档视角——同时展示**过月健康判定**、**时间进度 vs 额度消耗对照**、**自然日均 vs 在线实速双口径速率**、**当班在线时段背景带**、**月底趋势外推虚线**及**按时段 / 按日 / 跨月消耗对比柱状图**，零额外阿里云 API 调用：
-
 <p align="center">
-  <a href="docs/screenshots/traffic-history-dark.png">
-    <img src="docs/screenshots/traffic-history-dark.png" alt="实例级多周期流量分析与账期预测抽屉" width="94%">
+  <a href="docs/screenshots/dashboard-wraith-dark.png">
+    <img src="docs/screenshots/dashboard-wraith-dark.png" alt="运行概览 · 幽灵鬼域（长夜暗黑）" width="94%">
   </a>
+  <br>
+  <sub><strong>幽灵鬼域（<code>ascii-ghost</code>）</strong> · 顶栏一键切换，整页联动长夜墨黑 / 阴天灰绿调色盘，点击或静置鼠标吸引幽灵</sub>
 </p>
+
+### 双 Tab 实例分析抽屉（90 天 CDT 账期预测 & 实时探针三网延迟/丢包）
+
+点击首屏「**延迟与流量**」、实例行「**实时遥测 / CDT 流量**」或「实例管理」卡片迷你条，即可从右侧滑出双 Tab 分析抽屉（支持抽屉内切换任意实例）：
+
+- **CDT 账期与预测**：保留 **`90 天`** 采样，提供 `24h / 7d / 本月账期（默认）/ 30d / 90d` 五档视角，呈现过月健康结论、官方 CDT vs 探针未入账估算对照条、自然日均 vs 在线实速双口径速率、当班在线背景带、月底虚线外推与按日峰值柱状图。
+- **实时探针与延迟**（接入 [`monitor-probe/monitor`](https://github.com/monitor-probe/monitor) 后自动解锁）：提供 `1 / 6 / 24 小时` 窗口与 `削峰` 开关，展示 **4 格实时资源卡**、**双列 20 格三网延迟 & 独立丢包色块条**、**`↑ 延迟 (ms) / ↓ 丢包率 (%)` 镜像负轴联动曲线**及 **网络 / CPU & 内存历史迷你图**。
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/screenshots/probe-latency-dark.png">
+        <img src="docs/screenshots/probe-latency-dark.png" alt="实时探针与三网延迟丢包镜像双轴图" width="100%">
+      </a>
+      <br>
+      <sub><strong>实时探针与延迟</strong> · 双列 20 格延迟/丢包色块 + 镜像双轴联动曲线</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/screenshots/traffic-history-dark.png">
+        <img src="docs/screenshots/traffic-history-dark.png" alt="CDT 账期与预测抽屉" width="100%">
+      </a>
+      <br>
+      <sub><strong>CDT 账期与预测</strong> · 90 天留存、双轨口径对照与月底外推预测</sub>
+    </td>
+  </tr>
+</table>
 
 ### 多渠道统一编辑风推送（Telegram / Bark iOS / HTML 邮件 / Webhook）
 
@@ -88,7 +112,8 @@
 
 | 维度 | 核心能力说明 |
 | :--- | :--- |
-| **防烧钱流量护盾** | 停机默认使用 `StopCharging`（节省停机），超限与熔断路径支持自动附带 `ForceStop=true` 紧急强停防系统卡死；新增**多级流量提前预警**（按自然月去重）、**账户低余额预警（CNY/USD）**与**月账单预算预警**。 |
+| **防烧钱流量护盾** | 停机默认使用 `StopCharging`（节省停机），超限与熔断路径支持自动附带 `ForceStop=true` 紧急强停防系统卡死；内置**多级流量预警**、**低余额/月预算预警**、**探针突发上行带宽告警**与默认关闭的**探针辅助预停机护盾**。 |
+| **Monitor 探针双轨遥测** | 零侵入对接自建 [`monitor-probe/monitor`](https://github.com/monitor-probe/monitor)（支持免密 / 应急密码 / Cookie 与自定义请求头，自动拦截云元数据 SSRF）；首屏默认展示实时上下行速率与 10 分钟双线曲线（可一键切回 `CDT 额度`），补齐账单延迟窗口未入账估算，**默认停机仍 100% 以阿里云 CDT 官方 API 为准**。 |
 | **四套自动化调度** | 单机保活、联合换班、流量均衡与闲散手动各自独立、互不冲突；换班支持**按时长轮换**（0.5–720 小时 / 30 天，24h 整点对齐）、**每日 24h 时刻表**与**按月日期排班**三种模式。 |
 | **双栈 DDNS 与四渠道并发告警** | 原生支持 **Cloudflare** 与 **阿里云 DNS（Alidns）**，支持 IPv4（`A`）与 IPv6（`AAAA`）双栈同步、多级公共后缀（`.com.cn` / `.co.uk` / `.eu.org`）自动拆根与缺失记录自动创建；通知支持 **Telegram（含自定义反代）**、**Bark（iOS 原生 / 自建服务）**、**SMTP 暖宣纸 HTML 邮件**与 **Webhook**，多渠道并发派发且复用连接池。 |
 | **高性能与零门槛运维** | 有界线程池并发巡检、同 AK CDT 查询去重、100 台/批 ECS 预取、`AcsClient` 复用；后端开启 GZip 压缩、静态资源强缓存与 SQLite 页缓存，前端后台标签页自动暂停轮询；内置 **WebUI 在线热升级与自动崩溃回滚**、加密备份迁移、分权 API Token 与 Prometheus `/metrics`。 |
@@ -124,14 +149,15 @@
 
 ```mermaid
 flowchart LR
-    subgraph Collect["并发采集与去重"]
-        A["CDT 流量池查询<br/>同 AK 自动合并"]
+    subgraph Collect["并发采集与双轨遥测"]
+        A["CDT 流量池查询<br/>同 AK 自动合并 · 权威源"]
         B["ECS 状态预取<br/>100 台/批 DescribeInstances"]
         C["BSS 账单与余额<br/>低频快照缓存"]
+        M["Monitor Hub 探针（可选）<br/>实时速率 · 三网延迟 · 未入账估算"]
     end
 
     subgraph Guard["最高优先级 · 流量护盾"]
-        D{"超限 / 预警判定"}
+        D{"超限 / 预警 / 突发判定"}
         E["ForceStop + StopCharging<br/>紧急强制节省停机"]
     end
 
@@ -145,15 +171,16 @@ flowchart LR
     subgraph Sink["解析 · 并发告警 · 可观测"]
         J["双栈 DDNS<br/>Cloudflare / Alidns<br/>A & AAAA"]
         K["四渠道并发推送<br/>Telegram / Bark / Email / Webhook"]
-        L["运维与自升级<br/>热升级 · 7天ETA · Prometheus"]
+        L["运维与自升级<br/>热升级 · 90天ETA · Prometheus"]
     end
 
     A & B --> D
+    M -. "突发告警 / 可选预停机" .-> D
     D -- "达到停机阈值" --> E
     D -- "正常 / 达预警线" --> F & G & H & I
     F & G & H --> J
     E & F & G & H & C --> K
-    A & B & C --> L
+    A & B & C & M --> L
 ```
 
 ---
@@ -269,12 +296,13 @@ curl -fsSL https://raw.githubusercontent.com/Tumara411/cdt-management/main/insta
 | `AliyunBSSReadOnlyAccess` | 推荐 | 查询账户余额与实例本月账单（缺少时不影响启停与流量保护） |
 | `AliyunDNSFullAccess` | 按需 | 仅当 DDNS 服务商选用「阿里云 DNS（Alidns）」时需要 |
 
-### 加密备份、API Token 与 Prometheus 监控
+### 账号安全、加密备份与 Prometheus 监控
 
-进入「**系统设置 → 安全与运维**」即可一站式管理：
+设置页将安全与运维清晰拆分为两个独立标签页：
 
-- **一键加密备份与跨机迁移**：输入口令导出 `PBKDF2-SHA256 + AES-256-GCM` 加密 JSON 快照（含实例、重加密凭据、排班与 DNS 绑定），在新机器上选择 `merge` 或 `replace` 模式无损恢复，**无需手动搬运 `master.key`**。
-- **分权外部 API Token**：支持签发 `readonly`（只读）与 `admin`（管理）令牌，数据库仅保存 SHA-256 哈希。
+- **「系统设置 → 账号与安全」**：修改管理员用户名/密码，签发与吊销分权外部 API Token（`readonly` 只读 / `admin` 管理，数据库仅存 SHA-256 哈希）。
+- **「系统设置 → 运维与备份」**：一键导出 `PBKDF2-SHA256 + AES-256-GCM` 加密 JSON 快照（含实例、重加密凭据、探针节点绑定、排班与 DNS 绑定），在新机器上选择 `merge` 或 `replace` 模式无损恢复，**无需手动搬运 `master.key`**；内置 `/metrics` 与 `/api/health` 接入说明。
+- **「系统设置 → 探针集成」**：可选接入 `monitor-probe/monitor` Hub，支持一键测试连接与实例自动匹配预览表，配置突发带宽告警与默认关闭的探针辅助预停机护盾。
 - **Prometheus `/metrics`**：使用 `readonly` Token 即可接入 Grafana / Alertmanager：
 
 ```bash
@@ -305,9 +333,13 @@ curl -H "Authorization: Bearer <your_readonly_token>" http://127.0.0.1:8282/metr
 
 - **核心原项目**：[**BeacherZ/cdt-management**](https://github.com/BeacherZ/cdt-management)（MIT，Copyright © 2026 BeacherZ）—— 提供多机换班、保活、流量均衡、CDT 流量保护与加密存储核心底座。
 - **安装脚本来源（原项目引用）**：[**BeacherZ/dailycheckin-plus**](https://github.com/BeacherZ/dailycheckin-plus)（MIT）—— 一键安装与分级升级/卸载脚本架构。
-- **WebUI 设计与主题灵感**：
-  - [**monitor-probe/monitor-theme-default**](https://github.com/monitor-probe/monitor-theme-default)（MIT）及 [**monitor-probe/monitor**](https://github.com/monitor-probe/monitor)（MIT）—— 启发了本面板的极简指标排版、分桶趋势聚合与传输优化。
-  - [**ayingQAQ/monitor-ascii-pond**](https://github.com/ayingQAQ/monitor-ascii-pond)（MIT，[在线预览](https://inkpond.monitor-themes.pages.dev/)）—— 启发了「墨池 · Claude」主题的暖宣纸/暖咖色彩体系、像素 ASCII 锦鲤画布与点阵地域地球。
+- **探针协议、WebUI 设计与内置互动引擎**：
+  - [**monitor-probe/monitor**](https://github.com/monitor-probe/monitor)（MIT）及 [**monitor-probe/monitor-theme-default**](https://github.com/monitor-probe/monitor-theme-default)（MIT）—— 实时探针后端协议对接与极简状态页信息层级。
+  - [**Ethan2258/monitor-theme-Glyphscape**](https://github.com/Ethan2258/monitor-theme-Glyphscape)（MIT）—— Inkpond / Glyphscape 双场景配色体系、3D 点阵地球渲染、三网延迟色块分级算法与顶栏三态菜单参考。
+  - [**stqfdyr/ascii-pond**](https://github.com/stqfdyr/ascii-pond)（MIT）—— 原版互动 ASCII 锦鲤池塘引擎（原样内置于 `web/src/vendor/ascii-pond/`）。
+  - [**Ethan2258/ascii-ghost**](https://github.com/Ethan2258/ascii-ghost)（MIT）—— 原版互动 ASCII 幽灵鬼域引擎（原样内置于 `web/src/vendor/ascii-ghost/`）。
+  - [**ayingQAQ/monitor-ascii-pond**](https://github.com/ayingQAQ/monitor-ascii-pond)（MIT）—— 早期墨池 · 锦鲤主题灵感来源。
+  - **Natural Earth 1:110m 陆地数据**（Public Domain，经 `world-atlas` ISC）—— 3D 点阵地球 1° 海岸线位图。
 - **iOS 推送协议**：[**Finb/Bark**](https://github.com/Finb/Bark)（MIT）—— iOS 原生推送客户端与 Push API v2 协议。
 
 本项目遵循 [MIT License](LICENSE) 开源，完整保留所有上游版权声明。

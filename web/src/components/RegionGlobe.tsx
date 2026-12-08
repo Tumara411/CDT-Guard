@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { regionLabel } from '../regions'
+import { LAND_BITS, LAND_H, LAND_W } from '../lib/land'
+import { cruiseLat, type Region, regionsOf, shortestArc, springStep, wrapLon } from '../lib/globe'
 
 /** 阿里云地域经纬度映射 [lat, lon] */
 const REGION_COORDS: Record<string, [number, number]> = {
@@ -35,119 +37,116 @@ const REGION_COORDS: Record<string, [number, number]> = {
   'me-central-1': [24.71, 46.68],
 }
 
-/** 轻量级全球陆地轮廓多边形（[lon, lat] 环），用于生成点阵世界地图 */
-const LAND_POLYGONS: [number, number][][] = [
-  // 北美
-  [
-    [-168, 66], [-152, 71], [-130, 70], [-110, 68], [-94, 62], [-82, 62],
-    [-64, 58], [-55, 50], [-65, 44], [-75, 36], [-81, 25], [-84, 30],
-    [-97, 26], [-96, 19], [-88, 21], [-83, 10], [-78, 8], [-86, 12],
-    [-105, 20], [-112, 29], [-118, 34], [-124, 42], [-125, 50], [-138, 59],
-    [-154, 58], [-164, 56], [-168, 66],
-  ],
-  // 格陵兰
-  [
-    [-52, 60], [-42, 61], [-32, 68], [-20, 76], [-28, 82], [-50, 82],
-    [-68, 76], [-56, 68], [-52, 60],
-  ],
-  // 南美
-  [
-    [-78, 9], [-70, 11], [-60, 8], [-50, 1], [-35, -6], [-38, -14],
-    [-42, -23], [-52, -33], [-64, -42], [-68, -54], [-74, -50], [-72, -36],
-    [-71, -18], [-81, -5], [-78, 9],
-  ],
-  // 欧亚大陆主体
-  [
-    [-9, 37], [-9, 43], [-2, 44], [-4, 48], [4, 52], [9, 55], [5, 61],
-    [16, 69], [30, 71], [44, 68], [60, 70], [76, 73], [105, 77], [134, 72],
-    [162, 70], [178, 66], [164, 59], [156, 51], [142, 54], [136, 44],
-    [129, 36], [126, 39], [122, 40], [120, 35], [122, 30], [119, 24],
-    [114, 22], [108, 20], [109, 12], [103, 10], [100, 13], [104, 1],
-    [100, 5], [97, 16], [90, 22], [84, 18], [78, 8], [72, 20], [67, 25],
-    [56, 26], [59, 22], [52, 16], [44, 13], [39, 22], [35, 30], [36, 36],
-    [27, 37], [24, 41], [15, 40], [12, 45], [5, 43], [-1, 38], [-9, 37],
-  ],
-  // 英国/爱尔兰
-  [
-    [-6, 50], [2, 51], [1, 55], [-3, 58], [-7, 57], [-6, 50],
-  ],
-  // 日本
-  [
-    [130, 31], [136, 34], [141, 36], [142, 41], [145, 44], [140, 44],
-    [139, 39], [133, 35], [130, 31],
-  ],
-  // 台湾/菲律宾/印尼群岛块
-  [
-    [120, 22], [122, 25], [122, 22], [120, 22],
-  ],
-  [
-    [120, 14], [123, 18], [126, 12], [124, 7], [120, 10], [120, 14],
-  ],
-  [
-    [96, 5], [105, -2], [116, -8], [128, -7], [120, -4], [115, 4], [109, 2], [96, 5],
-  ],
-  // 非洲
-  [
-    [-17, 15], [-13, 28], [-6, 36], [10, 37], [24, 32], [33, 31],
-    [40, 20], [43, 12], [51, 11], [41, -2], [40, -16], [34, -26],
-    [26, -34], [18, -34], [14, -22], [12, -6], [8, 4], [-5, 5],
-    [-16, 11], [-17, 15],
-  ],
-  // 马达加斯加
-  [
-    [44, -25], [47, -25], [50, -13], [47, -14], [44, -25],
-  ],
-  // 澳大利亚
-  [
-    [114, -22], [122, -17], [131, -12], [136, -15], [142, -11], [146, -19],
-    [153, -27], [150, -37], [140, -38], [132, -32], [122, -34], [115, -34],
-    [113, -26], [114, -22],
-  ],
-  // 新西兰
-  [
-    [167, -46], [174, -41], [178, -36], [173, -35], [167, -46],
-  ],
-]
+const RAD = Math.PI / 180
+const DEG = 180 / Math.PI
+const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v)
 
-function pointInPoly(lon: number, lat: number, poly: [number, number][]): boolean {
-  let inside = false
-  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-    const xi = poly[i][0]
-    const yi = poly[i][1]
-    const xj = poly[j][0]
-    const yj = poly[j][1]
-    const intersect = yi > lat !== yj > lat && lon < ((xj - xi) * (lat - yi)) / (yj - yi + 1e-9) + xi
-    if (intersect) inside = !inside
-  }
-  return inside
+/** 懒解码 Natural Earth 1:110m 1° 海岸线位图（公有领域数据） */
+let landMask: Uint8Array | null = null
+function isLand(lat: number, lon: number): number {
+  landMask ??= Uint8Array.from(atob(LAND_BITS), (c) => c.charCodeAt(0))
+  const i = Math.floor(((((lon + 180) % 360) + 360) % 360) * (LAND_W / 360))
+  const j = clamp(Math.floor((90 - lat) * (LAND_H / 180)), 0, LAND_H - 1)
+  const k = j * LAND_W + i
+  return (landMask[k >> 3] >> (7 - (k & 7))) & 1
 }
 
-function isLand(lon: number, lat: number): boolean {
-  for (const poly of LAND_POLYGONS) {
-    if (pointInPoly(lon, lat, poly)) return true
-  }
-  return false
-}
-
-/** 预生成球面陆地点阵（~1100 个点，渲染极轻） */
-const LAND_DOTS: { x: number; y: number; z: number }[] = (() => {
-  const dots: { x: number; y: number; z: number }[] = []
-  for (let lat = -72; lat <= 80; lat += 4.5) {
-    const radLat = (lat * Math.PI) / 180
-    const cosLat = Math.cos(radLat)
-    const stepLon = Math.max(4.5, 4.8 / Math.max(0.24, cosLat))
-    for (let lon = -180; lon < 180; lon += stepLon) {
-      if (!isLand(lon, lat)) continue
-      const radLon = (lon * Math.PI) / 180
-      dots.push({
-        x: cosLat * Math.sin(radLon),
-        y: Math.sin(radLat),
-        z: cosLat * Math.cos(radLon),
-      })
+/** 六角交错点阵间距（度）：高密度清晰海岸线，不拥挤不稀疏 */
+const SPACING = 2.3
+let cachedDots: Float32Array | null = null
+function landDots(): Float32Array {
+  if (cachedDots) return cachedDots
+  const out: number[] = []
+  let row = 0
+  for (let lat = -82; lat <= 82; lat += SPACING, row++) {
+    const count = Math.max(1, Math.round((360 * Math.cos(lat * RAD)) / SPACING))
+    for (let i = 0; i < count; i++) {
+      const lon = -180 + ((i + (row % 2) * 0.5) * 360) / count
+      if (!isLand(lat, lon)) continue
+      out.push(
+        Math.cos(lat * RAD) * Math.sin(lon * RAD),
+        Math.sin(lat * RAD),
+        Math.cos(lat * RAD) * Math.cos(lon * RAD),
+      )
     }
   }
-  return dots
+  return (cachedDots = new Float32Array(out))
+}
+
+/** 左上方主光源方向（符合纸面阅读受光习惯） */
+const LIGHT = (() => {
+  const v = [-0.45, 0.5, 0.74]
+  const n = Math.hypot(...v)
+  return v.map((c) => c / n)
 })()
+
+const PAD = 14
+const CRUISE_SPEED = 11
+const REST_MS = 1500
+const AIM_OMEGA = 7.5
+const COAST_DRAG = 2.4
+
+function phaseOf(code: string): number {
+  let h = 0
+  for (const c of code) h = (h * 31 + c.charCodeAt(0)) % 997
+  return h / 997
+}
+
+type GlobeColors = {
+  fg: string
+  globe: string
+  land: string
+  marker: string
+  offline: string
+  dark: boolean
+  wraith: boolean
+}
+
+function readColors(): GlobeColors {
+  const root = document.documentElement
+  const dark = root.dataset.theme === 'dark'
+  const wraith = root.dataset.scene === 'wraith'
+  if (wraith) {
+    return dark
+      ? {
+          fg: '#e6e9e8',
+          globe: '#101312',
+          land: '#d8dfdc',
+          marker: '#b8d0ff',
+          offline: '#66706c',
+          dark: true,
+          wraith: true,
+        }
+      : {
+          fg: '#151918',
+          globe: '#cdd3d1',
+          land: '#1d2321',
+          marker: '#2f5a92',
+          offline: '#5f6763',
+          dark: false,
+          wraith: true,
+        }
+  }
+  return dark
+    ? {
+        fg: '#f2ece5',
+        globe: '#24221f',
+        land: '#e6ded4',
+        marker: '#e8906f',
+        offline: '#7d776f',
+        dark: true,
+        wraith: false,
+      }
+    : {
+        fg: '#262523',
+        globe: '#ece8e1',
+        land: '#3b3936',
+        marker: '#c8623f',
+        offline: '#8f8a83',
+        dark: false,
+        wraith: false,
+      }
+}
 
 export interface RegionCluster {
   regionId: string
@@ -162,7 +161,6 @@ function normalizeRegion(regionId: string): string {
   const raw = (regionId || '').trim()
   if (!raw) return 'cn-hongkong'
   if (REGION_COORDS[raw]) return raw
-  // 兼容带可用区后缀的地域代码（例如 cn-hongkong-b -> cn-hongkong）
   for (const key of Object.keys(REGION_COORDS)) {
     if (raw.startsWith(key)) return key
   }
@@ -170,9 +168,9 @@ function normalizeRegion(regionId: string): string {
 }
 
 /**
- * 墨池点阵地球（Inkpond Dot-Matrix Globe）：
- * 展示所有阿里云 ECS 实例的全球地域分布，高亮陶土橙节点标记与台数，
- * 下方地域胶囊点击即可直接联动筛选实例状态表。
+ * 墨池 3D 点阵地球（基于 Natural Earth 1:110m 海岸线位图与 Glyphscape 球面渲染）：
+ * - 六角点阵 + 左上定向受光 + 边缘渐隐 + 实时脉动光环；
+ * - 拖拽惯性滑行、悬停气泡显示地域与在线数、点击节点或下方胶囊自动弹簧转向并联动筛选列表。
  */
 export default function RegionGlobe({
   regions,
@@ -184,7 +182,7 @@ export default function RegionGlobe({
   onSelectRegion: (regionId: string) => void
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  const rotRef = useRef({ lon: 110, lat: 20, dragging: false, lastX: 0, lastY: 0, velocity: 0 })
+  const [tip, setTip] = useState<{ code: string; x: number; y: number; width: number } | null>(null)
 
   const clusters = useMemo<RegionCluster[]>(() => {
     const map = new Map<string, RegionCluster>()
@@ -209,223 +207,537 @@ export default function RegionGlobe({
     return Array.from(map.values()).sort((a, b) => b.count - a.count)
   }, [regions])
 
-  // 选中某个地域时，地球平滑转向该地域
-  const targetLonRef = useRef<number | null>(null)
+  const liveRef = useRef({ clusters, selectedRegion, onSelectRegion })
   useEffect(() => {
-    if (!selectedRegion) {
-      targetLonRef.current = null
-      return
-    }
-    const found = clusters.find((c) => c.regionId === selectedRegion)
-    if (found) targetLonRef.current = found.lon
-  }, [selectedRegion, clusters])
+    liveRef.current = { clusters, selectedRegion, onSelectRegion }
+  })
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
     const ctx = canvas.getContext('2d')
     if (!ctx) return
 
-    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
-    const SIZE = 236
-    const dpr = Math.min(window.devicePixelRatio || 1, 2)
-    canvas.width = SIZE * dpr
-    canvas.height = SIZE * dpr
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')
+    const points = landDots()
 
-    const cx = SIZE / 2
-    const cy = SIZE / 2
-    const R = SIZE * 0.445
-
-    const draw = () => {
-      const dark = document.documentElement.dataset.theme === 'dark'
-      const globeBg = dark ? '#24221f' : '#ece8e1'
-      const globeRim = dark ? 'rgba(255, 247, 240, 0.12)' : 'rgba(38, 37, 35, 0.14)'
-      const landRgb = dark ? '230, 222, 212' : '59, 57, 54'
-      const markerColor = dark ? '#e8906f' : '#c8623f'
-      const markerMuted = dark ? '#8d8780' : '#8f8a83'
-      const badgeText = dark ? '#f2ece5' : '#262523'
-      const haloStroke = dark ? 'rgba(232, 144, 111, 0.34)' : 'rgba(200, 98, 63, 0.32)'
-
-      ctx.clearRect(0, 0, SIZE, SIZE)
-
-      // 球体底色 + 细腻经纬氛围
-      const grad = ctx.createRadialGradient(cx - R * 0.25, cy - R * 0.28, R * 0.1, cx, cy, R)
-      if (dark) {
-        grad.addColorStop(0, '#2c2926')
-        grad.addColorStop(1, '#1f1d1b')
-      } else {
-        grad.addColorStop(0, '#f3efe9')
-        grad.addColorStop(1, globeBg)
+    const initClusters = liveRef.current.clusters
+    const initSelected = liveRef.current.selectedRegion
+    let fleetRegions: Region[] = initClusters.length ? regionsOf(initClusters) : []
+    const view = { lon: 112, lat: 20, size: 0, fleet: '' }
+    if (initClusters.length) {
+      const pick = initSelected ? initClusters.find((m) => m.regionId === initSelected) : undefined
+      const center = pick ? { lon: wrapLon(pick.lon), lat: clamp(pick.lat, -50, 50) } : fleetRegions[0]
+      if (center) {
+        view.lon = center.lon
+        view.lat = center.lat
       }
+      view.fleet = initClusters.map((m) => `${m.regionId}${m.count}`).join()
+    }
+
+    let goal: { lon: number; lat: number; omega: number } | null = null
+    let aimed = initSelected
+    let spin = { lon: 0, lat: 0 }
+    let coasting = false
+    let drag: { x: number; y: number; moved: number; lastAt: number } | null = null
+    let hover: string | null = null
+    let lastTip = { code: null as string | null, x: 0, y: 0 }
+    let pointerInside = false
+    let cursor: { x: number; y: number } | null = null
+    let restUntil = 0
+    let colors = readColors()
+    let hits: { code: string; x: number; y: number; reach: number }[] = []
+    let raf = 0
+    let last = performance.now()
+    let inView = true
+
+    const BUCKETS = 16
+    const maxDots = points.length / 3
+    const bucketBuf = Array.from({ length: BUCKETS }, () => new Float32Array(maxDots * 3))
+    const bucketLen = new Int32Array(BUCKETS)
+    let cachedGrad: { key: string; halo: CanvasGradient; shade: CanvasGradient } | null = null
+
+    const resize = () => {
+      const size = Math.floor(canvas.clientWidth) || 244
+      const dpr = Math.min(window.devicePixelRatio || 1, 2)
+      const w = Math.round(size * dpr)
+      if (view.size === size && canvas.width === w && canvas.height === w) return
+      view.size = size
+      canvas.width = w
+      canvas.height = w
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      cachedGrad = null
+      draw(performance.now())
+    }
+
+    const project = (lat: number, lon: number) => {
+      const p = lat * RAD
+      const l = (lon - view.lon) * RAD
+      const x = Math.cos(p) * Math.sin(l)
+      const y0 = Math.sin(p)
+      const z0 = Math.cos(p) * Math.cos(l)
+      const s = Math.sin(view.lat * RAD)
+      const c = Math.cos(view.lat * RAD)
+      return { x, y: y0 * c - z0 * s, z: y0 * s + z0 * c }
+    }
+
+    const hitTest = (x: number, y: number) => {
+      let best: (typeof hits)[number] | null = null
+      for (const h of hits) {
+        const d = Math.hypot(h.x - x, h.y - y)
+        if (d <= h.reach && (!best || d < Math.hypot(best.x - x, best.y - y))) best = h
+      }
+      return best
+    }
+
+    const setPointed = (code: string | null, x = 0, y = 0) => {
+      const moved = code !== null && (Math.abs(x - lastTip.x) > 0.5 || Math.abs(y - lastTip.y) > 0.5)
+      if (code === hover && !moved) return
+      hover = code
+      lastTip = { code, x, y }
+      canvas.style.cursor = drag ? 'grabbing' : code ? 'pointer' : 'grab'
+      setTip(code ? { code, x, y, width: view.size } : null)
+    }
+
+    const drawCounts = (
+      list: { count: number; x: number; y: number; bead: number; near: number }[],
+      cx: number,
+      cy: number,
+    ) => {
+      if (!list.length) return
+      const px = Math.round(10 + Math.min(2, view.size / 200))
+      ctx.font = `600 ${px}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`
+      ctx.textBaseline = 'middle'
+      ctx.textAlign = 'left'
+      ctx.lineWidth = 3
+      type Box = { l: number; t: number; r: number; b: number }
+      const taken: Box[] = list.map((m) => ({
+        l: m.x - m.bead - 1,
+        t: m.y - m.bead - 1,
+        r: m.x + m.bead + 1,
+        b: m.y + m.bead + 1,
+      }))
+      const clear = (a: Box) => taken.every((b) => a.r <= b.l || a.l >= b.r || a.b <= b.t || a.t >= b.b)
+      for (const m of [...list].sort((a, b) => b.count - a.count)) {
+        const text = String(m.count)
+        const w = ctx.measureText(text).width
+        const h = px
+        const gap = m.bead + 3
+        const sides = m.x >= cx ? ['right', 'left'] : ['left', 'right']
+        const vertical = m.y >= cy ? ['below', 'above'] : ['above', 'below']
+        let placed: { box: Box; x: number; y: number } | null = null
+        for (const side of [...sides, ...vertical]) {
+          const x = side === 'right' ? m.x + gap : side === 'left' ? m.x - gap - w : m.x - w / 2
+          const y = side === 'above' ? m.y - gap - h / 2 : side === 'below' ? m.y + gap + h / 2 : m.y
+          const box = { l: x - 1, t: y - h / 2, r: x + w + 1, b: y + h / 2 }
+          const mx = (box.l + box.r) / 2
+          const my = (box.t + box.b) / 2
+          const own = Math.hypot(mx - m.x, my - m.y)
+          const mine = list.every((o) => o === m || Math.hypot(mx - o.x, my - o.y) > own)
+          if (mine && clear(box)) {
+            placed = { box, x, y }
+            break
+          }
+        }
+        if (!placed) continue
+        taken.push(placed.box)
+        ctx.globalAlpha = m.near
+        ctx.strokeStyle = colors.globe
+        ctx.strokeText(text, placed.x, placed.y)
+        ctx.fillStyle = colors.fg
+        ctx.fillText(text, placed.x, placed.y)
+      }
+    }
+
+    const draw = (now: number) => {
+      const size = view.size
+      if (size < 40) return
+      const r = size / 2 - PAD
+      const cx = size / 2
+      const cy = size / 2
+      ctx.clearRect(0, 0, size, size)
+
+      const gradKey = `${size}:${colors.dark ? 1 : 0}:${colors.wraith ? 1 : 0}`
+      if (!cachedGrad || cachedGrad.key !== gradKey) {
+        const haloColor = colors.dark
+          ? colors.wraith
+            ? 'rgba(216,223,220,0.08)'
+            : 'rgba(255,247,240,0.07)'
+          : colors.wraith
+            ? 'rgba(29,35,33,0.07)'
+            : 'rgba(38,37,35,0.06)'
+        const halo = ctx.createRadialGradient(cx, cy, r * 0.96, cx, cy, r + PAD)
+        halo.addColorStop(0, haloColor)
+        halo.addColorStop(1, 'rgba(0,0,0,0)')
+
+        const shadeColor = colors.dark
+          ? 'rgba(0,0,0,0.24)'
+          : colors.wraith
+            ? 'rgba(29,35,33,0.09)'
+            : 'rgba(38,37,35,0.08)'
+        const shade = ctx.createRadialGradient(cx, cy, r * 0.8, cx, cy, r)
+        shade.addColorStop(0, 'rgba(0,0,0,0)')
+        shade.addColorStop(1, shadeColor)
+        cachedGrad = { key: gradKey, halo, shade }
+      }
+      ctx.fillStyle = cachedGrad.halo
+      ctx.fillRect(0, 0, size, size)
+
       ctx.beginPath()
-      ctx.arc(cx, cy, R, 0, Math.PI * 2)
-      ctx.fillStyle = grad
+      ctx.arc(cx, cy, r, 0, Math.PI * 2)
+      ctx.fillStyle = colors.globe
       ctx.fill()
-      ctx.strokeStyle = globeRim
+      ctx.fillStyle = cachedGrad.shade
+      ctx.fill()
+
+      // 分桶批量绘制六角陆地点阵（~2500 个点仅 16 次 fill）
+      const cl = Math.cos(view.lon * RAD)
+      const sl = Math.sin(view.lon * RAD)
+      const st = Math.sin(view.lat * RAD)
+      const ct = Math.cos(view.lat * RAD)
+      const dot = Math.max(0.9, r * SPACING * RAD * 0.34)
+      bucketLen.fill(0)
+      const baseAlpha = colors.dark ? 0.22 : 0.2
+      const litScale = colors.dark ? 0.6 : 0.55
+
+      for (let i = 0; i < points.length; i += 3) {
+        const px = points[i]
+        const py = points[i + 1]
+        const pz = points[i + 2]
+        const x = px * cl - pz * sl
+        const z1 = px * sl + pz * cl
+        const z = py * st + z1 * ct
+        if (z <= 0.02) continue
+        const y = py * ct - z1 * st
+        const lit = Math.max(0, x * LIGHT[0] + y * LIGHT[1] + z * LIGHT[2])
+        const rim = z < 0.35 ? (z / 0.35) ** 1.3 : 1
+        const alpha = clamp((baseAlpha + litScale * lit) * rim, 0, 0.999)
+        const b = (alpha * BUCKETS) | 0
+        const idx = bucketLen[b]
+        const buf = bucketBuf[b]
+        buf[idx] = cx + x * r
+        buf[idx + 1] = cy - y * r
+        buf[idx + 2] = dot * (0.45 + 0.55 * z)
+        bucketLen[b] = idx + 3
+      }
+
+      ctx.fillStyle = colors.land
+      for (let b = 0; b < BUCKETS; b++) {
+        const len = bucketLen[b]
+        if (!len) continue
+        const buf = bucketBuf[b]
+        ctx.globalAlpha = (b + 0.5) / BUCKETS
+        ctx.beginPath()
+        for (let k = 0; k < len; k += 3) {
+          const px = buf[k]
+          const py = buf[k + 1]
+          const pr = buf[k + 2]
+          ctx.moveTo(px + pr, py)
+          ctx.arc(px, py, pr, 0, Math.PI * 2)
+        }
+        ctx.fill()
+      }
+      ctx.globalAlpha = 1
+
+      // 球体发丝外圈
+      ctx.beginPath()
+      ctx.arc(cx, cy, r, 0, Math.PI * 2)
+      ctx.strokeStyle = colors.fg
+      ctx.globalAlpha = colors.dark ? 0.16 : 0.12
       ctx.lineWidth = 1
       ctx.stroke()
 
-      const radLon = (rotRef.current.lon * Math.PI) / 180
-      const radLat = (rotRef.current.lat * Math.PI) / 180
-      const cosLon = Math.cos(radLon)
-      const sinLon = Math.sin(radLon)
-      const cosLat = Math.cos(radLat)
-      const sinLat = Math.sin(radLat)
+      // 节点标点 + 脉动环 + 防重叠计数
+      const { clusters: list, selectedRegion: sel } = liveRef.current
+      const rank = (m: RegionCluster) => Number(m.regionId === sel) * 2 + Number(m.regionId === hover)
+      hits = []
+      const counts: { count: number; x: number; y: number; bead: number; near: number }[] = []
 
-      // 投影陆地点阵
-      for (const dot of LAND_DOTS) {
-        const x1 = dot.x * cosLon - dot.z * sinLon
-        const z1 = dot.x * sinLon + dot.z * cosLon
-        const y2 = dot.y * cosLat - z1 * sinLat
-        const z2 = dot.y * sinLat + z1 * cosLat
-        if (z2 < -0.04) continue
+      for (const m of [...list].sort((a, b) => rank(a) - rank(b))) {
+        const p = project(m.lat, m.lon)
+        if (p.z < 0.08) continue
+        const x = cx + p.x * r
+        const y = cy - p.y * r
+        const active = m.regionId === sel || m.regionId === hover
+        const bead = 3.2 + Math.min(2.2, (m.count - 1) * 0.55) + (active ? 1 : 0)
+        const near = Math.min(1, p.z * 3.5)
+        const color = m.running > 0 ? colors.marker : colors.offline
 
-        const px = cx + x1 * R
-        const py = cy - y2 * R
-        const alpha = Math.max(0.08, Math.min(0.85, (z2 + 0.06) * 0.86))
-        const radius = z2 > 0.45 ? 1.18 : 0.92
-        ctx.fillStyle = `rgba(${landRgb}, ${alpha.toFixed(3)})`
+        if (m.running > 0 && !reduced?.matches) {
+          const t = (now / 2800 + phaseOf(m.regionId)) % 1
+          ctx.globalAlpha = (1 - t) * (1 - t) * 0.65 * near
+          ctx.strokeStyle = color
+          ctx.lineWidth = 1.25
+          ctx.beginPath()
+          ctx.arc(x, y, bead + 1 + t * 14, 0, Math.PI * 2)
+          ctx.stroke()
+        }
+        ctx.globalAlpha = near
+        ctx.fillStyle = colors.globe
         ctx.beginPath()
-        ctx.arc(px, py, radius, 0, Math.PI * 2)
+        ctx.arc(x, y, bead + 1.6, 0, Math.PI * 2)
         ctx.fill()
-      }
-
-      // 投影阿里云实例地域标记
-      const projectedMarkers: {
-        px: number
-        py: number
-        z: number
-        cluster: RegionCluster
-      }[] = []
-
-      for (const cluster of clusters) {
-        const latR = (cluster.lat * Math.PI) / 180
-        const lonR = (cluster.lon * Math.PI) / 180
-        const dx = Math.cos(latR) * Math.sin(lonR)
-        const dy = Math.sin(latR)
-        const dz = Math.cos(latR) * Math.cos(lonR)
-
-        const x1 = dx * cosLon - dz * sinLon
-        const z1 = dx * sinLon + dz * cosLon
-        const y2 = dy * cosLat - z1 * sinLat
-        const z2 = dy * sinLat + z1 * cosLat
-        if (z2 < 0.02) continue
-
-        projectedMarkers.push({
-          px: cx + x1 * R,
-          py: cy - y2 * R,
-          z: z2,
-          cluster,
-        })
-      }
-
-      projectedMarkers.sort((a, b) => a.z - b.z)
-
-      ctx.font = `600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`
-      ctx.textAlign = 'left'
-      ctx.textBaseline = 'middle'
-
-      for (const m of projectedMarkers) {
-        const active = !selectedRegion || selectedRegion === m.cluster.regionId
-        const isLive = m.cluster.running > 0
-        const dotColor = isLive ? markerColor : markerMuted
-        const r = selectedRegion === m.cluster.regionId ? 4.4 : 3.5
-
-        // 外圈光环
+        ctx.fillStyle = color
         ctx.beginPath()
-        ctx.arc(m.px, m.py, r + 4.2, 0, Math.PI * 2)
-        ctx.strokeStyle = active ? haloStroke : 'transparent'
-        ctx.lineWidth = 1
-        ctx.stroke()
-
-        // 中心圆点
-        ctx.beginPath()
-        ctx.arc(m.px, m.py, r, 0, Math.PI * 2)
-        ctx.fillStyle = dotColor
-        ctx.globalAlpha = active ? 1 : 0.45
+        ctx.arc(x, y, bead, 0, Math.PI * 2)
         ctx.fill()
-        ctx.globalAlpha = 1
 
-        // 数量数字（紧靠圆点右侧，带微弱底色描边防压点阵）
-        const text = String(m.cluster.count)
-        ctx.lineWidth = 3
-        ctx.strokeStyle = dark ? 'rgba(26, 25, 23, 0.85)' : 'rgba(245, 244, 241, 0.9)'
-        ctx.strokeText(text, m.px + r + 3.5, m.py)
-        ctx.fillStyle = badgeText
-        ctx.fillText(text, m.px + r + 3.5, m.py)
+        if (m.count > 1) counts.push({ count: m.count, x, y, bead, near })
+        if (active) {
+          ctx.strokeStyle = colors.fg
+          ctx.lineWidth = 1.25
+          ctx.beginPath()
+          ctx.arc(x, y, bead + 4.5, 0, Math.PI * 2)
+          ctx.stroke()
+        }
+        hits.push({ code: m.regionId, x, y, reach: Math.max(13, bead + 6) })
+      }
+      drawCounts(counts, cx, cy)
+      ctx.globalAlpha = 1
+
+      if (cursor && !drag && pointerInside) {
+        const h = hitTest(cursor.x, cursor.y)
+        setPointed(h?.code ?? null, h?.x, h?.y)
       }
     }
-
-    let raf = 0
-    let last = performance.now()
-    const FRAME_MS = 1000 / 30
-
-    draw()
 
     const tick = (now: number) => {
-      raf = window.requestAnimationFrame(tick)
-      if (document.hidden) {
-        last = now
-        return
-      }
-      const delta = now - last
-      if (delta < FRAME_MS) return
+      raf = inView ? requestAnimationFrame(tick) : 0
+      const dt = Math.min(0.05, Math.max(0, (now - last) / 1000))
       last = now
-      const dt = Math.min(delta / 1000, 0.06)
+      if (!inView || !view.size || document.hidden) return
 
-      if (!rotRef.current.dragging) {
-        if (targetLonRef.current !== null) {
-          let diff = targetLonRef.current - rotRef.current.lon
-          while (diff > 180) diff -= 360
-          while (diff < -180) diff += 360
-          rotRef.current.lon += diff * Math.min(1, dt * 4.5)
-        } else if (!reduced) {
-          rotRef.current.lon = (rotRef.current.lon + dt * 5.2 + rotRef.current.velocity) % 360
-          rotRef.current.velocity *= 0.92
+      const { clusters: list, selectedRegion: sel } = liveRef.current
+      const fleet = list.map((m) => `${m.regionId}${m.count}`).join()
+      if (fleet !== view.fleet && list.length) {
+        fleetRegions = regionsOf(list)
+        const pick = sel ? list.find((m) => m.regionId === sel) : undefined
+        const center = pick ? { lon: wrapLon(pick.lon), lat: clamp(pick.lat, -50, 50) } : fleetRegions[0]
+        if (!view.fleet) {
+          view.lon = center.lon
+          view.lat = center.lat
+          aimed = sel
+          goal = null
+          coasting = false
+        } else if (!sel && fleetRegions[0]) {
+          goal = { lon: fleetRegions[0].lon, lat: fleetRegions[0].lat, omega: AIM_OMEGA }
+          coasting = false
+        }
+        view.fleet = fleet
+      }
+
+      if (sel !== aimed) {
+        aimed = sel
+        const target = sel ? list.find((m) => m.regionId === sel) : undefined
+        if (target) {
+          goal = { lon: wrapLon(target.lon), lat: clamp(target.lat, -50, 50), omega: AIM_OMEGA }
+          coasting = false
         }
       }
-      draw()
+
+      if (drag) {
+        goal = null
+        coasting = false
+      } else if (goal) {
+        const nextLon = springStep(view.lon, spin.lon, goal.lon, goal.omega, dt, true)
+        const nextLat = springStep(view.lat, spin.lat, goal.lat, goal.omega, dt, false)
+        view.lon = nextLon.value
+        view.lat = clamp(nextLat.value, -70, 70)
+        spin = { lon: nextLon.velocity, lat: nextLat.velocity }
+        if (
+          Math.abs(shortestArc(view.lon, goal.lon)) < 0.15 &&
+          Math.abs(goal.lat - view.lat) < 0.15 &&
+          Math.hypot(spin.lon, spin.lat) < 0.35
+        ) {
+          view.lon = goal.lon
+          view.lat = goal.lat
+          spin = { lon: 0, lat: 0 }
+          goal = null
+        }
+      } else if (coasting) {
+        const decay = Math.exp(-dt * COAST_DRAG)
+        const avg = (1 - decay) / (COAST_DRAG * Math.max(dt, 1e-6))
+        view.lon = wrapLon(view.lon + spin.lon * dt * avg)
+        view.lat = clamp(view.lat + spin.lat * dt * avg, -70, 70)
+        spin = { lon: spin.lon * decay, lat: spin.lat * decay }
+        if (
+          (!sel && !pointerInside && !reduced?.matches && now >= restUntil && spin.lon > 0 && spin.lon <= CRUISE_SPEED && Math.abs(spin.lat) < 4) ||
+          Math.hypot(spin.lon, spin.lat) <= 1.5
+        ) {
+          coasting = false
+        }
+      } else if (pointerInside || now < restUntil || reduced?.matches || sel !== '') {
+        const brake = Math.exp(-dt * 9)
+        view.lon = wrapLon(view.lon + spin.lon * dt)
+        view.lat = clamp(view.lat + spin.lat * dt, -70, 70)
+        spin = {
+          lon: Math.abs(spin.lon * brake) < 0.05 ? 0 : spin.lon * brake,
+          lat: Math.abs(spin.lat * brake) < 0.05 ? 0 : spin.lat * brake,
+        }
+      } else {
+        spin.lon += (CRUISE_SPEED - spin.lon) * (1 - Math.exp(-dt * 2.4))
+        view.lon = wrapLon(view.lon + spin.lon * dt)
+        const targetLat = cruiseLat(fleetRegions, view.lon)
+        const nextLat = springStep(view.lat, spin.lat, targetLat, 1.5, dt, false)
+        view.lat = clamp(nextLat.value, -70, 70)
+        spin.lat = nextLat.velocity
+      }
+
+      const root = document.documentElement
+      if (
+        colors.dark !== (root.dataset.theme === 'dark') ||
+        colors.wraith !== (root.dataset.scene === 'wraith')
+      ) {
+        colors = readColors()
+        cachedGrad = null
+      }
+      draw(now)
     }
 
-    raf = window.requestAnimationFrame(tick)
+    const at = (e: PointerEvent) => {
+      const box = canvas.getBoundingClientRect()
+      return { x: e.clientX - box.left, y: e.clientY - box.top }
+    }
+
+    const onDown = (e: PointerEvent) => {
+      const p = at(e)
+      drag = { ...p, moved: 0, lastAt: performance.now() }
+      spin = { lon: 0, lat: 0 }
+      goal = null
+      coasting = false
+      restUntil = Infinity
+      if (e.pointerType !== 'touch') cursor = p
+      canvas.setPointerCapture(e.pointerId)
+      canvas.style.cursor = 'grabbing'
+    }
+
+    const onMove = (e: PointerEvent) => {
+      const p = at(e)
+      if (e.pointerType !== 'touch') cursor = p
+      if (!drag) {
+        if (e.pointerType !== 'touch') pointerInside = true
+        const h = hitTest(p.x, p.y)
+        setPointed(h?.code ?? null, h?.x, h?.y)
+        return
+      }
+      const now = performance.now()
+      const radius = Math.max(20, view.size / 2 - PAD)
+      const dx = p.x - drag.x
+      const dy = p.y - drag.y
+      const dtMove = Math.max(0.002, (now - drag.lastAt) / 1000)
+      const lonScale = 1 / Math.max(0.45, Math.cos(view.lat * RAD))
+      const dLon = (-dx / radius) * DEG * lonScale
+      const dLat = (dy / radius) * DEG
+      view.lon = wrapLon(view.lon + dLon)
+      view.lat = clamp(view.lat + dLat, -70, 70)
+      if (dtMove < 0.08) {
+        const alpha = 1 - Math.exp(-dtMove / 0.03)
+        const instLon = clamp(dLon / dtMove, -360, 360)
+        const instLat = clamp(dLat / dtMove, -240, 240)
+        spin = {
+          lon: spin.lon + (instLon - spin.lon) * alpha,
+          lat: spin.lat + (instLat - spin.lat) * alpha,
+        }
+      } else {
+        spin = { lon: 0, lat: 0 }
+      }
+      drag = { ...p, moved: drag.moved + Math.hypot(dx, dy), lastAt: now }
+      if (drag.moved > 4) setPointed(null)
+    }
+
+    const onUp = (e: PointerEvent) => {
+      if (!drag) return
+      const p = at(e)
+      const age = (performance.now() - drag.lastAt) / 1000
+      if (e.type !== 'pointercancel' && drag.moved <= 4) {
+        const h = hitTest(p.x, p.y)
+        const { selectedRegion: sel, onSelectRegion: pick } = liveRef.current
+        if (h) pick(h.code === sel ? '' : h.code)
+        else if (sel) pick('')
+        spin = { lon: 0, lat: 0 }
+        coasting = false
+      } else {
+        const holdDecay = age > 0.09 ? 0 : Math.exp(-Math.max(0, age - 0.016) / 0.03)
+        spin = { lon: spin.lon * holdDecay, lat: spin.lat * holdDecay }
+        coasting = Math.hypot(spin.lon, spin.lat) > 1.5
+      }
+      drag = null
+      restUntil = performance.now() + REST_MS
+      canvas.style.cursor = hover ? 'pointer' : 'grab'
+    }
+
+    const onEnter = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch') pointerInside = true
+    }
+    const onLeave = () => {
+      pointerInside = false
+      cursor = null
+      if (!drag) setPointed(null)
+    }
+
+    const sized = new ResizeObserver(resize)
+    sized.observe(canvas)
+    const seen = new IntersectionObserver(([entry]) => {
+      const was = inView
+      inView = entry.isIntersecting
+      if (inView && !was) {
+        last = performance.now()
+        if (!raf) raf = requestAnimationFrame(tick)
+      } else if (!inView && raf) {
+        cancelAnimationFrame(raf)
+        raf = 0
+      }
+    })
+    seen.observe(canvas)
+
+    canvas.addEventListener('pointerdown', onDown)
+    canvas.addEventListener('pointermove', onMove)
+    canvas.addEventListener('pointerup', onUp)
+    canvas.addEventListener('pointercancel', onUp)
+    canvas.addEventListener('pointerenter', onEnter)
+    canvas.addEventListener('pointerleave', onLeave)
+    resize()
+    raf = requestAnimationFrame(tick)
 
     return () => {
-      if (raf) window.cancelAnimationFrame(raf)
+      cancelAnimationFrame(raf)
+      sized.disconnect()
+      seen.disconnect()
+      canvas.removeEventListener('pointerdown', onDown)
+      canvas.removeEventListener('pointermove', onMove)
+      canvas.removeEventListener('pointerup', onUp)
+      canvas.removeEventListener('pointercancel', onUp)
+      canvas.removeEventListener('pointerenter', onEnter)
+      canvas.removeEventListener('pointerleave', onLeave)
     }
-  }, [clusters, selectedRegion])
+  }, [])
+
+  const pointed = tip && clusters.find((m) => m.regionId === tip.code)
 
   return (
-    <div className="ink-globe-wrap">
+    <div className="ink-globe-wrap" data-pond-ignore="" data-sky-ignore="">
       <div className="ink-globe-stage">
         <canvas
           ref={canvasRef}
           className="ink-globe-canvas"
-          title="拖拽旋转地球查看节点分布"
-          onPointerDown={(e) => {
-            e.currentTarget.setPointerCapture(e.pointerId)
-            rotRef.current.dragging = true
-            rotRef.current.lastX = e.clientX
-            rotRef.current.lastY = e.clientY
-            targetLonRef.current = null
-          }}
-          onPointerMove={(e) => {
-            if (!rotRef.current.dragging) return
-            const dx = e.clientX - rotRef.current.lastX
-            const dy = e.clientY - rotRef.current.lastY
-            rotRef.current.lastX = e.clientX
-            rotRef.current.lastY = e.clientY
-            rotRef.current.lon -= dx * 0.45
-            rotRef.current.lat = Math.max(-45, Math.min(55, rotRef.current.lat + dy * 0.35))
-          }}
-          onPointerUp={(e) => {
-            e.currentTarget.releasePointerCapture(e.pointerId)
-            rotRef.current.dragging = false
-          }}
-          onPointerCancel={() => {
-            rotRef.current.dragging = false
-          }}
+          role="img"
+          aria-label={`节点分布：${clusters.map((m) => `${m.label} ${m.count} 台`).join('，') || '暂无节点'}`}
+          title="拖拽旋转地球，点击节点筛选地域"
         />
+        {pointed && tip && (
+          <div
+            className="ink-globe-tip"
+            style={{
+              left: clamp(tip.x, 56, Math.max(56, tip.width - 56)),
+              top: tip.y,
+            }}
+          >
+            <strong>{pointed.label}</strong>
+            <span className="tnum">
+              {pointed.count} 台{pointed.running < pointed.count ? ` · ${pointed.running} 运行` : ''}
+            </span>
+          </div>
+        )}
       </div>
 
       {clusters.length > 0 && (

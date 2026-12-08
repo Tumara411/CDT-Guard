@@ -143,6 +143,9 @@ _SECRET_KEYS = (
     "ddns_cf_token",
     "ddns_cf_key",
     "ddns_ali_sk",
+    "probe_password",
+    "probe_cookie",
+    "probe_headers",
 )
 _BOT_PATH_RE = re.compile(r"(/bot)[^/\s]+", re.IGNORECASE)
 
@@ -314,7 +317,16 @@ def _send_telegram(config: dict[str, str], message: Message) -> None:
 
 BARK_LIMIT = 3500
 _BARK_LEVELS = {"active", "timeSensitive", "passive", "critical"}
-_URGENT_KINDS = {"breaker", "limit_stop", "error", "balance_breaker", "balance_limit", "balance_error"}
+_URGENT_KINDS = {
+    "breaker",
+    "limit_stop",
+    "error",
+    "balance_breaker",
+    "balance_limit",
+    "balance_error",
+    "probe_burst",
+    "probe_assist_stop",
+}
 _RULE_RE = re.compile(r"^[─━\-]{6,}$")
 
 

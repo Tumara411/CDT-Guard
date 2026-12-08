@@ -33,6 +33,7 @@ import {
   ownerManualFree,
   ownerTone,
 } from '../owners'
+import { formatRate } from '../lib/format'
 import { clockText } from '../time'
 import type { Billing, Managed, Server } from '../types'
 import {
@@ -46,7 +47,7 @@ import {
   statusTone,
   stoppedModeLabel,
 } from './ui'
-import TrafficHistoryModal from './TrafficHistoryModal'
+import TrafficHistoryModal, { type DrawerTab } from './TrafficHistoryModal'
 
 /**
  * 归属胶囊：卡片和列表共用这一份。
@@ -160,7 +161,9 @@ export default function ServersView({
     errors: { row: number; label: string; error: string }[]
   } | null>(null)
   const [batchErr, setBatchErr] = useState('')
-  const [historyServer, setHistoryServer] = useState<Server | null>(null)
+  const [historyState, setHistoryState] = useState<{ server: Server; tab: DrawerTab } | null>(null)
+  const openHistory = (srv: Server, tab: DrawerTab = 'cdt') =>
+    setHistoryState({ server: srv, tab: tab === 'probe' && srv.probe ? 'probe' : 'cdt' })
 
   async function runBatchImport() {
     const raw = batchText.trim()
@@ -268,7 +271,7 @@ export default function ServersView({
             <button
               type="button"
               className="btn"
-              onClick={() => setHistoryServer(visible[0] ?? servers[0])}
+              onClick={() => openHistory(visible[0] ?? servers[0], 'cdt')}
             >
               <BarChart3 size={14} /> 流量分析
             </button>
@@ -342,7 +345,7 @@ export default function ServersView({
           onAction={onAction}
           onAddToKeepalive={onAddToKeepalive}
           onBilling={onBilling}
-          onHistory={setHistoryServer}
+          onHistory={(srv) => openHistory(srv, 'cdt')}
         />
       ) : (
         <div className="server-grid">
@@ -392,8 +395,8 @@ export default function ServersView({
                   <div className="actions">
                     <button
                       className="btn ghost icon sm"
-                      title="历史流量与阈值预测"
-                      onClick={() => setHistoryServer(server)}
+                      title="历史流量、阈值预测与实时探针"
+                      onClick={() => openHistory(server, 'cdt')}
                     >
                       <TrendingUp size={13} />
                     </button>
@@ -448,16 +451,79 @@ export default function ServersView({
                 <button
                   type="button"
                   className="meter-click-wrap"
-                  title="点击查看 24h / 7 天历史流量曲线与预计触达阈值时间（ETA）"
-                  onClick={() => setHistoryServer(server)}
+                  title="点击查看本月 CDT 账期走势、90 天历史与预计触达阈值时间（ETA）"
+                  onClick={() => openHistory(server, 'cdt')}
                 >
                   <Meter
                     used={server.traffic_used}
                     quota={server.quota_gb}
                     threshold={server.threshold_gb}
                     region={server.region_id}
+                    unbilledGb={server.probe?.unbilled_tx_gb ?? 0}
                   />
                 </button>
+
+                {server.probe && (
+                  <button
+                    type="button"
+                    className="card-probe-strip tnum"
+                    title="点击查看实时资源曲线与三网延迟/丢包"
+                    onClick={() => openHistory(server, 'probe')}
+                  >
+                    <div className="card-probe-bars">
+                      <span className="card-probe-metric">
+                        <em>CPU</em>
+                        <i>
+                          <b
+                            style={{
+                              width: `${server.probe.online ? Math.min(100, server.probe.cpu) : 0}%`,
+                            }}
+                          />
+                        </i>
+                        <strong>{server.probe.online ? `${server.probe.cpu.toFixed(0)}%` : '—'}</strong>
+                      </span>
+                      <span className="card-probe-metric">
+                        <em>内存</em>
+                        <i>
+                          <b
+                            className="is-blue"
+                            style={{
+                              width: `${server.probe.online ? Math.min(100, server.probe.mem_pct) : 0}%`,
+                            }}
+                          />
+                        </i>
+                        <strong>
+                          {server.probe.online ? `${Math.round(server.probe.mem_pct)}%` : '—'}
+                        </strong>
+                      </span>
+                      <span className="card-probe-metric">
+                        <em>硬盘</em>
+                        <i>
+                          <b
+                            className="is-sage"
+                            style={{
+                              width: `${server.probe.online ? Math.min(100, server.probe.disk_pct) : 0}%`,
+                            }}
+                          />
+                        </i>
+                        <strong>
+                          {server.probe.online ? `${Math.round(server.probe.disk_pct)}%` : '—'}
+                        </strong>
+                      </span>
+                    </div>
+                    <div className="card-probe-rates">
+                      {server.probe.online ? (
+                        <>
+                          <span className="is-rx">↓ {formatRate(server.probe.net_rx_bps)}</span>
+                          <span className="is-tx">↑ {formatRate(server.probe.net_tx_bps)}</span>
+                          <span className="card-probe-more">延迟 →</span>
+                        </>
+                      ) : (
+                        <span className="card-probe-more">探针离线 · 点击查看历史延迟 →</span>
+                      )}
+                    </div>
+                  </button>
+                )}
 
                 <CostRow
                   billing={server.billing}
@@ -587,12 +653,18 @@ export default function ServersView({
         </Modal>
       )}
 
-      {historyServer && (
+      {historyState && (
         <TrafficHistoryModal
-          server={historyServer}
+          server={servers.find((s) => s.id === historyState.server.id) ?? historyState.server}
           servers={servers}
-          onSelectServer={setHistoryServer}
-          onClose={() => setHistoryServer(null)}
+          initialTab={historyState.tab}
+          onSelectServer={(next) =>
+            setHistoryState((prev) => ({
+              server: next,
+              tab: prev?.tab === 'probe' && next.probe ? 'probe' : 'cdt',
+            }))
+          }
+          onClose={() => setHistoryState(null)}
         />
       )}
     </>

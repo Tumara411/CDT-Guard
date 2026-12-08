@@ -793,7 +793,7 @@ def daily_report(servers: list[dict[str, Any]], timestamp: str) -> notify.Messag
     blocks = _join_blocks([report_block(s) for s in servers])
     body = f"{lead}\n{SEP}\n{blocks}"
     return _build_message(
-        "daily_report", "info", "CDT-Management 每日运行简报", body, summary=lead, badge="每日简报"
+        "daily_report", "info", "CDT Guard 每日运行简报", body, summary=lead, badge="每日简报"
     )
 
 
@@ -816,6 +816,79 @@ def traffic_warn(server: dict[str, Any], warn_pct: float) -> notify.Message:
     body = f"{lead}\n{SEP}\n{block}"
     return _build_message(
         "traffic_warn", "warn", f"CDT 流量预警 · {_label(server)}", body, summary=lead, badge="流量预警"
+    )
+
+
+def probe_burst(
+    server: dict[str, Any],
+    tx_mbps: float,
+    threshold_mbps: float,
+    sustained_sec: int,
+    unbilled_gb: float = 0.0,
+) -> notify.Message:
+    """▲ Monitor 探针突发带宽告警（秒级发现异常跑量）。"""
+    used = _used(server)
+    threshold = float(server.get("threshold_gb") or 0)
+    lead = (
+        f"出向速率已连续 {sustained_sec}s 维持在 {tx_mbps:.2f} MB/s"
+        f"（告警线 {threshold_mbps:g} MB/s），请核查是否存在异常跑量。"
+    )
+    est_line = f"{used:.2f} GB（探针未入账约 +{unbilled_gb:.2f} GB / 阈值 {threshold:g} GB）"
+    block = "\n".join(
+        [
+            f"{_state_icon(server)} <b>{_label(server)}</b>",
+            f"  实例  <code>{_instance(server)}</code>",
+            f"  地址  <code>{_ip(server)}</code>",
+            f"  出向  {tx_mbps:.2f} MB/s（持续 {sustained_sec}s）",
+            f"  用量  {est_line}",
+            f"  口径  Monitor 实时探针（仅作预警，计费以阿里云 CDT 为准）",
+        ]
+    )
+    body = f"{lead}\n{SEP}\n{block}"
+    return _build_message(
+        "probe_burst",
+        "warn",
+        f"突发带宽告警 · {_label(server)}",
+        body,
+        summary=lead,
+        badge="突发带宽",
+    )
+
+
+def probe_assist_stop(
+    server: dict[str, Any],
+    official_gb: float,
+    unbilled_gb: float,
+    estimated_gb: float,
+    threshold_gb: float,
+    *,
+    force_stop: bool = False,
+) -> notify.Message:
+    """■ 探针辅助预停机护盾触发通知。"""
+    lead = (
+        f"官方 CDT（{official_gb:.2f} GB）+ 探针未入账估算（+{unbilled_gb:.2f} GB）"
+        f"≈ {estimated_gb:.2f} GB，已触及停机阈值 {threshold_gb:g} GB，已提前下发停机指令。"
+    )
+    mode_text = "强制停机（ForceStop）" if force_stop else "常规停机"
+    block = "\n".join(
+        [
+            f"{_state_icon(server)} <b>{_label(server)}</b>",
+            f"  实例  <code>{_instance(server)}</code>",
+            f"  地址  <code>{_ip(server)}</code>",
+            f"  地域  {_region(server)}",
+            f"  官方  {official_gb:.2f} GB（阿里云 CDT 最近同步）",
+            f"  估算  {estimated_gb:.2f} GB（含探针 +{unbilled_gb:.2f} GB）",
+            f"  动作  {mode_text} · 防止 CDT 延迟窗口超额扣费",
+        ]
+    )
+    body = f"{lead}\n{SEP}\n{block}"
+    return _build_message(
+        "probe_assist_stop",
+        "danger",
+        f"探针辅助预停机 · {_label(server)}",
+        body,
+        summary=lead,
+        badge="探针预停机",
     )
 
 

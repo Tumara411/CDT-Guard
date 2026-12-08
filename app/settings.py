@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "cdt-management"
-VERSION = "2.5.0"
+VERSION = "3.0.0"
 
 DATA_DIR = Path(os.environ.get("CDT_DATA_DIR", "./data")).resolve()
 DB_PATH = DATA_DIR / "cdt-management.db"
@@ -20,7 +20,7 @@ LISTEN_PORT = int(os.environ.get("CDT_LISTEN_PORT", "8080"))
 BOOTSTRAP_USERNAME = os.environ.get("CDT_ADMIN_USERNAME", "").strip()
 BOOTSTRAP_PASSWORD = os.environ.get("CDT_ADMIN_PASSWORD", "").strip()
 
-BRAND = os.environ.get("CDT_BRAND", "CDT-Management")
+BRAND = os.environ.get("CDT_BRAND", "CDT Guard")
 
 # 「关于」里检查更新用的仓库
 REPO = os.environ.get("CDT_REPO", "Tumara411/cdt-management")

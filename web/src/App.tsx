@@ -5,6 +5,7 @@ import {
   EyeOff,
   Fish,
   Gauge,
+  Ghost,
   Globe2,
   HeartPulse,
   LoaderCircle,
@@ -26,12 +27,12 @@ import type {
   Keepalive,
   Managed,
   Overview,
+  SceneMode,
   Server,
   Settings,
   ShiftGroup,
   ThemeMode,
 } from './types'
-import type { SceneMode } from './components/KoiPondCanvas'
 import Auth from './components/Auth'
 import DashboardView from './components/DashboardView'
 import KeepaliveView from './components/KeepaliveView'
@@ -48,7 +49,7 @@ import DNSView from './components/DNSView'
 import { Badge, Modal, OwnerIcon } from './components/ui'
 import { ownerIcon, ownerLabel, ownerTone } from './owners'
 import { syncClock } from './time'
-import { applySkin, applyTheme, watchSystemTheme } from './theme'
+import { applyScene, applyTheme, readStoredScene, watchSystemTheme } from './theme'
 
 type Phase = 'loading' | 'setup' | 'login' | 'ready' | 'fatal'
 type View =
@@ -72,6 +73,7 @@ type ConfirmRequest = {
 }
 
 const REFRESH_MS = 10_000
+const PROBE_REFRESH_MS = 5_000
 
 type NavEntry = {
   key: View
@@ -168,7 +170,7 @@ export default function App() {
   const [settingsDirty, setSettingsDirty] = useState(false)
   const [meta, setMeta] = useState<InitStatus>({
     initialized: false,
-    brand: 'CDT-Management',
+    brand: 'CDT Guard',
     version: '',
     repo: '',
   })
@@ -206,13 +208,7 @@ export default function App() {
   const [busyKeepalive, setBusyKeepalive] = useState<number | null>(null)
   // 轮询连续失败两轮以上才置 true：偶发一次抖动静默跳过，别每分钟弹一次提示
   const [stale, setStale] = useState(false)
-  const [scene, setScene] = useState<SceneMode>(() => {
-    try {
-      return localStorage.getItem('cdt_scene') === 'off' ? 'off' : 'koi'
-    } catch {
-      return 'koi'
-    }
-  })
+  const [scene, setScene] = useState<SceneMode>(() => readStoredScene())
   const [openMenu, setOpenMenu] = useState<'scene' | 'theme' | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
   const polling = useRef<number | null>(null)
@@ -272,7 +268,16 @@ export default function App() {
     if (overview) syncClock(overview)
   }, [overview])
 
-  // 外观：主题存后端；登录/引导页沿用后端首屏注入的 __BOOT_THEME__，消除闪屏。
+  // 外观：主题存后端；场景氛围（锦鲤 / 幽灵 / 收起）存在本地并同步配色盘与图标。
+  useEffect(() => {
+    applyScene(scene)
+  }, [scene])
+
+  useEffect(() => {
+    const title = overview?.brand || meta.brand || 'CDT Guard'
+    if (document.title !== title) document.title = title
+  }, [overview?.brand, meta.brand])
+
   useEffect(() => {
     if (phase === 'loading') return
     const bootTheme = (window as unknown as { __BOOT_THEME__?: string | null }).__BOOT_THEME__
@@ -282,10 +287,9 @@ export default function App() {
         : 'system'
     const mode: ThemeMode = phase === 'ready' ? (settings?.theme ?? 'system') : fallbackTheme
     applyTheme(mode)
-    if (phase === 'ready' && settings?.skin) applySkin(settings.skin)
     if (mode !== 'system') return
     return watchSystemTheme((resolved) => applyTheme(resolved))
-  }, [phase, settings?.theme, settings?.skin])
+  }, [phase, settings?.theme])
 
   // 顶部锦鲤/主题弹层：点击外部或按 Esc 自动收起
   useEffect(() => {
@@ -309,11 +313,7 @@ export default function App() {
   function selectScene(next: SceneMode) {
     setScene(next)
     setOpenMenu(null)
-    try {
-      localStorage.setItem('cdt_scene', next)
-    } catch {
-      /* ignore */
-    }
+    applyScene(next)
   }
 
   async function selectTheme(next: ThemeMode) {
@@ -363,6 +363,8 @@ export default function App() {
     })()
   }, [loadAll])
 
+  const probeActive = Boolean(overview?.probe?.enabled)
+
   useEffect(() => {
     if (phase !== 'ready') {
       if (polling.current) window.clearInterval(polling.current)
@@ -395,7 +397,7 @@ export default function App() {
       // 页面切到后台标签页时暂停轮询，节省客户端电量与后端数据库读取
       if (document.hidden) return
       pollOnce()
-    }, REFRESH_MS)
+    }, probeActive ? PROBE_REFRESH_MS : REFRESH_MS)
 
     const onVisibility = () => {
       if (!document.hidden) pollOnce()
@@ -406,7 +408,7 @@ export default function App() {
       if (polling.current) window.clearInterval(polling.current)
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [phase])
+  }, [phase, probeActive])
 
   async function reconcile() {
     if (reconciling) return
@@ -833,7 +835,7 @@ export default function App() {
     return (
       <Auth
         mode={phase}
-        brand={meta.brand || 'CDT-Management'}
+        brand={meta.brand || 'CDT Guard'}
         onDone={() => {
           setPhase('loading')
           void loadAll().catch(() => setPhase('login'))
@@ -927,11 +929,17 @@ export default function App() {
             <button
               type="button"
               className={`header-icon-btn icon-only${openMenu === 'scene' ? ' is-active' : ''}`}
-              title="背景氛围：锦鲤 / 收起"
-              aria-label="背景氛围"
+              title={`场景：${scene === 'koi' ? '锦鲤' : scene === 'wraith' ? '幽灵' : '收起'}`}
+              aria-label="背景场景"
               onClick={() => setOpenMenu((cur) => (cur === 'scene' ? null : 'scene'))}
             >
-              {scene === 'koi' ? <Fish size={15} /> : <EyeOff size={15} />}
+              {scene === 'koi' ? (
+                <Fish size={15} />
+              ) : scene === 'wraith' ? (
+                <Ghost size={15} />
+              ) : (
+                <EyeOff size={15} />
+              )}
             </button>
             {openMenu === 'scene' && (
               <div className="ink-popover" role="menu">
@@ -944,6 +952,16 @@ export default function App() {
                   <Fish size={14} />
                   <span>锦鲤</span>
                   {scene === 'koi' && <Check size={14} className="check" />}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`ink-popover-item${scene === 'wraith' ? ' is-selected' : ''}`}
+                  onClick={() => selectScene('wraith')}
+                >
+                  <Ghost size={14} />
+                  <span>幽灵</span>
+                  {scene === 'wraith' && <Check size={14} className="check" />}
                 </button>
                 <button
                   type="button"
@@ -1129,36 +1147,80 @@ export default function App() {
         {view === 'settings' && settings && (
           <SettingsView
             settings={settings}
+            scene={scene}
+            onSelectScene={selectScene}
             onSaved={refreshAfterSave}
             onDirtyChange={setSettingsDirty}
           />
         )}
 
         <footer className="ink-footer">
-          <div className="ink-footer-group">
-            <button className="btn ghost sm" onClick={reconcile} disabled={reconciling}>
-              {reconciling ? <LoaderCircle size={12} className="spin" /> : <RefreshCw size={12} />} 立即同步
-            </button>
-            {stale && (
-              <Badge tone="amber" dot>
-                连不上后端，数据可能已过期
-              </Badge>
-            )}
-            <span className="tnum">
-              {`同步间隔 ${settings.reconcile_interval}s${
-                Number(settings.reconcile_offset) > 0
-                  ? `（第 ${settings.reconcile_offset}s）`
-                  : ''
-              } · ${overview.timezone}`}
+          <div className="ink-footer-bar">
+            <div className="ink-footer-group">
+              <button className="btn ghost sm" onClick={reconcile} disabled={reconciling}>
+                {reconciling ? <LoaderCircle size={12} className="spin" /> : <RefreshCw size={12} />} 立即同步
+              </button>
+              {stale && (
+                <Badge tone="amber" dot>
+                  连不上后端，数据可能已过期
+                </Badge>
+              )}
+              <span className="tnum">
+                {`同步间隔 ${settings.reconcile_interval}s${
+                  Number(settings.reconcile_offset) > 0
+                    ? `（第 ${settings.reconcile_offset}s）`
+                    : ''
+                } · ${overview.timezone}`}
+              </span>
+            </div>
+            <div className="ink-footer-group tnum">
+              {!settings.sdk_ready && <Badge tone="amber">阿里云 SDK 未就绪</Badge>}
+              {settings.dry_run && <Badge tone="amber">DRY RUN</Badge>}
+              <span>v{overview.version}</span>
+            </div>
+          </div>
+          <p className="ink-footer-credit">
+            <a
+              href={`https://github.com/${settings.repo || 'Tumara411/cdt-management'}`}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {overview.brand || 'CDT Guard'}
+            </a>
+            <span className="ink-footer-sep">·</span>
+            <span>
+              探针与风格源自{' '}
+              <a
+                href="https://github.com/monitor-probe/monitor"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Monitor
+              </a>
             </span>
-          </div>
-          <div className="ink-footer-group tnum">
-            {!settings.sdk_ready && <Badge tone="amber">阿里云 SDK 未就绪</Badge>}
-            {settings.dry_run && <Badge tone="amber">DRY RUN</Badge>}
-            <span>{overview.brand}</span>
-            <span>·</span>
-            <span>v{overview.version}</span>
-          </div>
+            <span className="ink-footer-sep">·</span>
+            <span>
+              锦鲤来自{' '}
+              <a
+                href="https://github.com/stqfdyr/ascii-pond"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                ascii-pond
+              </a>
+            </span>
+            <span className="ink-footer-sep">·</span>
+            <span>
+              幽灵来自{' '}
+              <a
+                href="https://github.com/Ethan2258/ascii-ghost"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                ascii-ghost
+              </a>
+            </span>
+          </p>
         </footer>
       </main>
 
@@ -1166,6 +1228,7 @@ export default function App() {
         <ServerDialog
           server={serverDialog.server}
           defaultThresholdPercent={Number(settings.traffic_threshold_pct) || 90}
+          probeEnabled={Boolean(settings.probe?.enabled)}
           onClose={() => setServerDialog({ open: false, server: null })}
           onSaved={(message) => {
             setServerDialog({ open: false, server: null })

@@ -1,8 +1,8 @@
-import { useState } from 'react'
-import { Globe2, KeyRound, MapPin, Server, TriangleAlert } from 'lucide-react'
-import { post } from '../api'
+import { useEffect, useState } from 'react'
+import { Activity, Globe2, KeyRound, MapPin, Server, TriangleAlert } from 'lucide-react'
+import { api, post } from '../api'
 import { DEFAULT_REGION, GROUP_ORDER, poolOf, regionsFor } from '../regions'
-import type { Server as ServerType, SiteType, StopMode } from '../types'
+import type { ProbeNodeOption, Server as ServerType, SiteType, StopMode } from '../types'
 import { Modal, Segmented, Switch } from './ui'
 import ConfirmDialog from './ConfirmDialog'
 
@@ -27,6 +27,7 @@ function groupedRegions(site: SiteType) {
 type Props = {
   server: ServerType | null
   defaultThresholdPercent?: number
+  probeEnabled?: boolean
   onClose: () => void
   onSaved: (message: string) => void
 }
@@ -34,6 +35,7 @@ type Props = {
 export default function ServerDialog({
   server,
   defaultThresholdPercent = 90,
+  probeEnabled = false,
   onClose,
   onSaved,
 }: Props) {
@@ -59,8 +61,25 @@ export default function ServerDialog({
     ),
     stop_mode: (server?.stop_mode ?? 'StopCharging') as StopMode,
     force_stop: Boolean(server?.force_stop),
+    monitor_node_id: Number(server?.monitor_node_id ?? 0),
     remark: server?.remark ?? '',
   }))
+  const [probeNodes, setProbeNodes] = useState<ProbeNodeOption[]>([])
+
+  useEffect(() => {
+    if (!probeEnabled) return
+    let alive = true
+    void api<{ enabled: boolean; nodes: ProbeNodeOption[] }>('/api/v1/probe/nodes')
+      .then((res) => {
+        if (alive && Array.isArray(res.nodes)) setProbeNodes(res.nodes)
+      })
+      .catch(() => {
+        /* 探针不可达时静默保留当前选项 */
+      })
+    return () => {
+      alive = false
+    }
+  }, [probeEnabled])
   const [error, setError] = useState('')
   // 出错的那一格（input 的 id），用来描红 + 聚焦；一开始填就清掉
   const [badField, setBadField] = useState('')
@@ -356,6 +375,39 @@ export default function ServerDialog({
         checked={form.force_stop}
         onChange={(value) => update('force_stop', value)}
       />
+
+      {(probeEnabled || form.monitor_node_id !== 0) && (
+        <div className="field">
+          <label htmlFor="monitorNode">
+            <Activity size={12} /> Monitor 探针节点绑定
+          </label>
+          <select
+            id="monitorNode"
+            className="select"
+            value={form.monitor_node_id}
+            onChange={(event) => update('monitor_node_id', Number(event.target.value))}
+          >
+            <option value={0}>自动匹配（默认 · 优先 IP，其次别名）</option>
+            <option value={-1}>不绑定探针</option>
+            {probeNodes.map((n) => (
+              <option key={n.id} value={n.id}>
+                #{n.id} {n.name}
+                {n.ip ? ` (${n.ip})` : ''}
+                {n.online ? ' · 在线' : ' · 离线'}
+              </option>
+            ))}
+            {form.monitor_node_id > 0 &&
+              !probeNodes.some((n) => n.id === form.monitor_node_id) && (
+                <option value={form.monitor_node_id}>
+                  #{form.monitor_node_id}（当前节点未在缓存列表）
+                </option>
+              )}
+          </select>
+          <div className="hint">
+            自动匹配在 NAT / 多 IP / 别名不同时可手动指定；设为「不绑定」则该实例不展示探针遥测。
+          </div>
+        </div>
+      )}
 
       <div className="field">
         <label htmlFor="remark">备注</label>
