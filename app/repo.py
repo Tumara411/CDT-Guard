@@ -22,6 +22,7 @@ SENSITIVE_SETTINGS = {
     "notify_tg_token",
     "notify_mail_password",
     "notify_wh_headers",
+    "notify_bark_key",
 }
 
 
@@ -699,6 +700,131 @@ def latest_samples(server_id: int) -> dict[str, Any] | None:
         (server_id,),
     )
     return dict(row) if row else None
+
+
+def traffic_trend(
+    servers: list[dict[str, Any]],
+    hours: int = 24,
+    points: int = 24,
+    now_ts: int | None = None,
+) -> dict[str, Any]:
+    """按时间桶聚合过去 N 小时的真实 CDT 流量走势（同账号同流量池自动去重）。
+
+    借鉴 monitor-probe 的服务端分桶抽样思想：把明细压缩成固定 points 个桶下发，
+    前端 Hero 曲线直接画真实消耗走势，同时给出 24h 新增流量与估算速率（GB/h）。
+    样本不足 2 个时间点时返回空 points，前端自动回退为各实例用量分布曲线。
+    """
+    if not servers:
+        return {"hours": hours, "points": [], "delta_gb": 0.0, "burn_rate_gbh": 0.0, "threshold_pct": 90.0}
+
+    now = int(now_ts if now_ts is not None else time.time())
+    span_secs = max(3600, int(hours) * 3600)
+    buckets = max(6, min(int(points), 48))
+    since = now - span_secs
+
+    def _pool_key(srv: dict[str, Any]) -> tuple[str, float, float]:
+        reg = str(srv.get("region_id") or "").strip()
+        is_cn = reg.startswith("cn-") and not reg.startswith("cn-hongkong")
+        pool = "china" if is_cn else "international"
+        ak = str(srv.get("access_key_id") or srv.get("access_key_masked") or f"srv-{srv['id']}")
+        quota = float(srv.get("quota_gb") or (20.0 if is_cn else 200.0))
+        thr = float(srv.get("threshold_gb") or quota * 0.9)
+        return f"{ak}:{pool}", quota, thr
+
+    server_pool: dict[int, str] = {}
+    pool_meta: dict[str, list[float]] = {}
+    for srv in servers:
+        sid = int(srv["id"])
+        pkey, quota, thr = _pool_key(srv)
+        server_pool[sid] = pkey
+        if pkey not in pool_meta:
+            pool_meta[pkey] = [quota, thr]
+        else:
+            pool_meta[pkey][0] = max(pool_meta[pkey][0], quota)
+            pool_meta[pkey][1] = min(pool_meta[pkey][1], thr)
+
+    total_quota = sum(v[0] for v in pool_meta.values())
+    total_thr = sum(v[1] for v in pool_meta.values())
+    threshold_pct = round((total_thr / total_quota) * 100, 1) if total_quota > 0 else 90.0
+
+    # 取窗口内所有采样 + 窗口前每个实例的最后一条基线采样（用于起始桶前向填充）
+    rows = db.query(
+        "SELECT server_id, ts, used FROM traffic_samples WHERE ts >= ? ORDER BY ts ASC",
+        (since,),
+    )
+    if len(rows) < 2:
+        return {
+            "hours": hours,
+            "points": [],
+            "delta_gb": 0.0,
+            "burn_rate_gbh": 0.0,
+            "threshold_pct": threshold_pct,
+        }
+
+    # 仅保留当前仍存在的实例采样
+    filtered = [r for r in rows if int(r["server_id"]) in server_pool]
+    distinct_ts = {int(r["ts"]) for r in filtered}
+    if len(distinct_ts) < 2:
+        return {
+            "hours": hours,
+            "points": [],
+            "delta_gb": 0.0,
+            "burn_rate_gbh": 0.0,
+            "threshold_pct": threshold_pct,
+        }
+
+    seed_rows = db.query(
+        """
+        SELECT s.server_id, s.used
+        FROM traffic_samples s
+        INNER JOIN (
+            SELECT server_id, MAX(ts) AS max_ts
+            FROM traffic_samples
+            WHERE ts < ?
+            GROUP BY server_id
+        ) latest ON s.server_id = latest.server_id AND s.ts = latest.max_ts
+        """,
+        (since,),
+    )
+    pool_state: dict[str, float] = {}
+    for r in seed_rows:
+        pkey = server_pool.get(int(r["server_id"]))
+        if pkey:
+            pool_state[pkey] = max(pool_state.get(pkey, 0.0), float(r["used"] or 0.0))
+
+    # 窗口起点若无历史前序采样，则从最早一条样本时间起步，避免前半段拉成假平线
+    first_ts = int(filtered[0]["ts"])
+    start_ts = since if pool_state else first_ts
+    effective_span = max(60, now - start_ts)
+    step = effective_span / (buckets - 1)
+
+    idx = 0
+    n_rows = len(filtered)
+    series: list[dict[str, Any]] = []
+    for b in range(buckets):
+        edge = int(start_ts + b * step) if b < buckets - 1 else now
+        while idx < n_rows and int(filtered[idx]["ts"]) <= edge:
+            r = filtered[idx]
+            pkey = server_pool[int(r["server_id"])]
+            pool_state[pkey] = float(r["used"] or 0.0)
+            idx += 1
+        used_sum = round(sum(pool_state.values()), 2)
+        pct = round(min(100.0, (used_sum / total_quota) * 100.0), 1) if total_quota > 0 else 0.0
+        series.append({"ts": edge, "used_gb": used_sum, "pct": pct})
+
+    first_used = series[0]["used_gb"]
+    last_used = series[-1]["used_gb"]
+    delta_gb = round(max(0.0, last_used - first_used), 2)
+    elapsed_hours = max(effective_span / 3600.0, 1.0 / 60.0)
+    burn_rate = round(delta_gb / elapsed_hours, 2) if delta_gb > 0 else 0.0
+
+    return {
+        "hours": hours,
+        "points": series,
+        "delta_gb": delta_gb,
+        "burn_rate_gbh": burn_rate,
+        "threshold_pct": threshold_pct,
+    }
 
 
 # --------------------------------------------------------------------------

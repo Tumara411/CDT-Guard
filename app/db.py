@@ -369,6 +369,14 @@ DEFAULTS: dict[str, str] = {
     "notify_wh_method": "POST",
     "notify_wh_headers": "",
     "notify_wh_body": "",
+    # Bark（iOS 推送，兼容自建服务端）
+    "notify_bark_enabled": "0",
+    "notify_bark_server": "https://api.day.app",
+    "notify_bark_key": "",
+    "notify_bark_group": "CDT-Management",
+    "notify_bark_sound": "",
+    "notify_bark_level": "auto",
+    "notify_bark_icon": "",
 }
 
 
@@ -382,6 +390,8 @@ def connect() -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=15000")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA cache_size=-8000")
     _local.conn = conn
     return conn
 

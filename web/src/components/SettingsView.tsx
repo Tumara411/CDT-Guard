@@ -76,6 +76,17 @@ function makeDraft(settings: Settings): Settings {
   if (draft.ddns.ali_ak === undefined) draft.ddns.ali_ak = ''
   if (draft.ddns.auto_create === undefined) draft.ddns.auto_create = false
   if (draft.telegram.api_base === undefined) draft.telegram.api_base = ''
+  if (!draft.bark) {
+    draft.bark = {
+      enabled: false,
+      server: 'https://api.day.app',
+      key_configured: false,
+      group: 'CDT-Management',
+      sound: '',
+      level: 'auto',
+      icon: '',
+    }
+  }
   return draft
 }
 
@@ -218,6 +229,17 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
           headers: (form.webhook as unknown as { headers?: string }).headers || '',
           body: form.webhook.body,
         },
+        bark: form.bark
+          ? {
+              enabled: form.bark.enabled,
+              server: form.bark.server,
+              key: (form.bark as unknown as { key?: string }).key || '',
+              group: form.bark.group,
+              sound: form.bark.sound,
+              level: form.bark.level,
+              icon: form.bark.icon,
+            }
+          : undefined,
         new_username: newUsername || undefined,
         new_password: newPassword || undefined,
       })
@@ -269,6 +291,16 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
   const cfKey = (form.ddns as unknown as { cf_key?: string }).cf_key || ''
   const aliSk = (form.ddns as unknown as { ali_sk?: string }).ali_sk || ''
   const mailPassword = (form.email as unknown as { password?: string }).password || ''
+  const barkKey = (form.bark as unknown as { key?: string } | undefined)?.key || ''
+  const bark = form.bark ?? {
+    enabled: false,
+    server: 'https://api.day.app',
+    key_configured: false,
+    group: 'CDT-Management',
+    sound: '',
+    level: 'auto',
+    icon: '',
+  }
 
   return (
     <>
@@ -1096,6 +1128,155 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
                       )}
                       发送测试
                     </button>
+
+                    <hr style={{ border: 0, borderTop: '1px solid var(--line)', margin: '6px 0' }} />
+
+                    <div className="section-head" style={{ marginBottom: 2 }}>
+                      <h2>Bark（iOS 推送）</h2>
+                      <span className="section-sub">支持官方 api.day.app 与自建 Bark Server</span>
+                    </div>
+                    <Switch
+                      label="启用 Bark 推送"
+                      checked={bark.enabled}
+                      onChange={(value) =>
+                        patch((draft) => {
+                          if (!draft.bark) draft.bark = { ...bark }
+                          draft.bark.enabled = value
+                        })
+                      }
+                    />
+                    <div className="grid-2">
+                      <div className="field">
+                        <label htmlFor="barkserver">服务端地址</label>
+                        <input
+                          id="barkserver"
+                          className="input"
+                          value={bark.server}
+                          onChange={(event) =>
+                            patch((draft) => {
+                              if (!draft.bark) draft.bark = { ...bark }
+                              draft.bark.server = event.target.value
+                            })
+                          }
+                          placeholder="https://api.day.app"
+                        />
+                      </div>
+                      <div className="field">
+                        <label htmlFor="barkkey">Device Key（或直接粘贴完整推送 URL）</label>
+                        <input
+                          id="barkkey"
+                          className="input"
+                          type="password"
+                          value={barkKey}
+                          onChange={(event) =>
+                            patch((draft) => {
+                              if (!draft.bark) draft.bark = { ...bark }
+                              ;(draft.bark as unknown as { key: string }).key = event.target.value
+                            })
+                          }
+                          placeholder={
+                            bark.key_configured
+                              ? '已配置，留空不修改'
+                              : '粘贴 Key 或 https://api.day.app/你的Key/'
+                          }
+                          autoComplete="new-password"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid-2">
+                      <div className="field">
+                        <label htmlFor="barkgroup">通知分组</label>
+                        <input
+                          id="barkgroup"
+                          className="input"
+                          value={bark.group}
+                          onChange={(event) =>
+                            patch((draft) => {
+                              if (!draft.bark) draft.bark = { ...bark }
+                              draft.bark.group = event.target.value
+                            })
+                          }
+                          placeholder="CDT-Management"
+                        />
+                      </div>
+                      <div className="field">
+                        <label htmlFor="barklevel">通知级别（iOS 专注模式）</label>
+                        <select
+                          id="barklevel"
+                          className="select"
+                          value={bark.level}
+                          onChange={(event) =>
+                            patch((draft) => {
+                              if (!draft.bark) draft.bark = { ...bark }
+                              draft.bark.level = event.target.value
+                            })
+                          }
+                        >
+                          <option value="auto">智能分级（超限 / 熔断 / 故障自动时效穿透）</option>
+                          <option value="active">默认（active · 亮屏提示）</option>
+                          <option value="timeSensitive">时效性（timeSensitive · 穿透专注模式）</option>
+                          <option value="passive">静默（passive · 仅放入通知中心）</option>
+                          <option value="critical">重要警告（critical · 忽略静音）</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div className="grid-2">
+                      <div className="field">
+                        <label htmlFor="barksound">提示铃声（可选）</label>
+                        <select
+                          id="barksound"
+                          className="select"
+                          value={bark.sound}
+                          onChange={(event) =>
+                            patch((draft) => {
+                              if (!draft.bark) draft.bark = { ...bark }
+                              draft.bark.sound = event.target.value
+                            })
+                          }
+                        >
+                          <option value="">跟随系统默认</option>
+                          <option value="minuet">minuet（轻柔）</option>
+                          <option value="bell">bell（清脆铃声）</option>
+                          <option value="alarm">alarm（警报）</option>
+                          <option value="calypso">calypso</option>
+                          <option value="telegraph">telegraph</option>
+                          <option value="glass">glass</option>
+                          <option value="silence">silence（静音）</option>
+                        </select>
+                      </div>
+                      <div className="field">
+                        <label htmlFor="barkicon">自定义图标 URL（可选）</label>
+                        <input
+                          id="barkicon"
+                          className="input"
+                          value={bark.icon}
+                          onChange={(event) =>
+                            patch((draft) => {
+                              if (!draft.bark) draft.bark = { ...bark }
+                              draft.bark.icon = event.target.value
+                            })
+                          }
+                          placeholder="留空使用 Bark 默认图标（iOS 15+）"
+                        />
+                      </div>
+                    </div>
+                    <div className="hint" style={{ marginTop: -4 }}>
+                      Device Key 将使用与 AccessKey 相同的本地密钥加密保存；直接粘贴 Bark App 复制的完整地址会自动拆分服务端与 Key。
+                    </div>
+                    <div className="test-row">
+                      <button
+                        className="btn"
+                        onClick={() => test('bark')}
+                        disabled={testing !== ''}
+                      >
+                        {testing === 'bark' ? (
+                          <LoaderCircle size={14} className="spin" />
+                        ) : (
+                          <Send size={14} />
+                        )}
+                        发送测试
+                      </button>
+                    </div>
                   </>
                 )}
 
@@ -1653,6 +1834,48 @@ function AboutPanel({ repo, version }: { repo: string; version: string }) {
           {busy ? <LoaderCircle size={14} className="spin" /> : <Download size={14} />}
           检查更新
         </button>
+      </div>
+
+      <div className="account-card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <strong style={{ fontSize: 13 }}>开源致谢与来源</strong>
+        <div className="hint" style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+          <span>
+            · 核心原项目：
+            <a href="https://github.com/BeacherZ/cdt-management" target="_blank" rel="noopener noreferrer">
+              BeacherZ/cdt-management
+            </a>
+            （MIT）及安装脚本参考{' '}
+            <a href="https://github.com/BeacherZ/dailycheckin-plus" target="_blank" rel="noopener noreferrer">
+              BeacherZ/dailycheckin-plus
+            </a>
+          </span>
+          <span>
+            · 界面设计致敬：
+            <a
+              href="https://github.com/monitor-probe/monitor-theme-default"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              monitor-probe/monitor-theme-default
+            </a>
+            （MIT）与{' '}
+            <a
+              href="https://github.com/ayingQAQ/monitor-ascii-pond"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              ayingQAQ/monitor-ascii-pond
+            </a>
+            （Inkpond 锦鲤 · MIT）
+          </span>
+          <span>
+            · iOS 推送协议：
+            <a href="https://github.com/Finb/Bark" target="_blank" rel="noopener noreferrer">
+              Finb/Bark
+            </a>
+            （MIT）
+          </span>
+        </div>
       </div>
     </div>
   )

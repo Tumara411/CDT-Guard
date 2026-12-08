@@ -368,7 +368,7 @@ export default function App() {
       if (polling.current) window.clearInterval(polling.current)
       return
     }
-    polling.current = window.setInterval(() => {
+    const pollOnce = () => {
       // 后端慢于轮询间隔时别再叠一个请求上去，等上一轮回来再说
       if (pollingBusy.current) return
       pollingBusy.current = true
@@ -389,9 +389,22 @@ export default function App() {
         .finally(() => {
           pollingBusy.current = false
         })
+    }
+
+    polling.current = window.setInterval(() => {
+      // 页面切到后台标签页时暂停轮询，节省客户端电量与后端数据库读取
+      if (document.hidden) return
+      pollOnce()
     }, REFRESH_MS)
+
+    const onVisibility = () => {
+      if (!document.hidden) pollOnce()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+
     return () => {
       if (polling.current) window.clearInterval(polling.current)
+      document.removeEventListener('visibilitychange', onVisibility)
     }
   }, [phase])
 

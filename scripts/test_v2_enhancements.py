@@ -590,6 +590,222 @@ class TestV2Enhancements(unittest.TestCase):
         start_t, end_t, _, _ = api._keepalive_window({"start_time": "08:00", "end_time": "24:00"})
         self.assertEqual((start_t, end_t), ("08:00", "00:00"))
 
+    # 10) Bark（iOS）推送渠道：URL 解析、智能分级、脱敏、设置加密保存与测试接口
+    def test_bark_notify_masking_and_api(self) -> None:
+        # 1) URL / Key 多种填法自动解析
+        self.assertEqual(
+            notify.parse_bark_target("https://api.day.app", "PlainKey999"),
+            ("https://api.day.app", "PlainKey999"),
+        )
+        self.assertEqual(
+            notify.parse_bark_target("", "https://bark.example.com/FullUrlSecretKey/"),
+            ("https://bark.example.com", "FullUrlSecretKey"),
+        )
+        self.assertEqual(
+            notify.parse_bark_target("https://bark.example.com/EmbeddedKey", ""),
+            ("https://bark.example.com", "EmbeddedKey"),
+        )
+
+        # 2) _send_bark 载荷与 auto 智能分级（紧急告警升级 timeSensitive，普通换班保持 active）
+        posted: list[tuple[str, dict]] = []
+
+        def fake_post(url: str, json: dict | None = None, **_kwargs):
+            posted.append((url, json or {}))
+            resp = mock.Mock()
+            resp.status_code = 200
+            resp.json.return_value = {"code": 200, "message": "success"}
+            resp.text = '{"code":200}'
+            return resp
+
+        cfg = {
+            "notify_bark_enabled": "1",
+            "notify_bark_server": "https://bark.example.com",
+            "notify_bark_key": "SuperSecretBarkKey",
+            "notify_bark_group": "CDT-Test",
+            "notify_bark_sound": "alarm",
+            "notify_bark_level": "auto",
+            "notify_bark_icon": "https://example.com/icon.png",
+        }
+        with mock.patch("app.notify.requests.post", side_effect=fake_post):
+            notify.send(
+                cfg,
+                "bark",
+                notify.Message(kind="breaker", title="全局熔断", html="<b>超限</b>", text="触发熔断"),
+            )
+            notify.send(
+                cfg,
+                "bark",
+                notify.Message(kind="shift", title="换班完成", html="ok", text="已切换到节点 B"),
+            )
+
+        self.assertEqual(len(posted), 2)
+        self.assertEqual(posted[0][0], "https://bark.example.com/push")
+        self.assertEqual(posted[0][1]["device_key"], "SuperSecretBarkKey")
+        self.assertEqual(posted[0][1]["group"], "CDT-Test")
+        self.assertEqual(posted[0][1]["sound"], "alarm")
+        self.assertEqual(posted[0][1]["icon"], "https://example.com/icon.png")
+        self.assertEqual(posted[0][1]["level"], "timeSensitive")
+        self.assertEqual(posted[1][1]["level"], "active")
+
+        # 3) 报错脱敏：隐藏 Device Key（含粘贴完整 URL 场景）
+        masked = notify.safe_error(
+            RuntimeError("connect https://bark.example.com/SuperSecretBarkKey/push failed"),
+            cfg,
+        )
+        self.assertNotIn("SuperSecretBarkKey", masked)
+        self.assertIn("***", masked)
+
+        # 4) Web API 保存（粘贴完整 URL 自动拆分并加密存库）+ 发送测试
+        headers = self._setup_admin()
+        r_save = self.client.post(
+            "/api/v1/settings",
+            json={
+                "bark": {
+                    "enabled": True,
+                    "server": "",
+                    "key": "https://selfhost.bark.io/ApiBarkSecret777/",
+                    "group": "Ops",
+                    "sound": "bell",
+                    "level": "auto",
+                    "icon": "",
+                }
+            },
+            headers=headers,
+        )
+        self.assertEqual(r_save.status_code, 200, r_save.text)
+        # 校验数据库中存的是密文而非明文
+        raw_row = db.query_one("SELECT value FROM settings WHERE key='notify_bark_key'")
+        self.assertIsNotNone(raw_row)
+        self.assertNotEqual(raw_row["value"], "ApiBarkSecret777")
+        self.assertNotIn("ApiBarkSecret777", raw_row["value"])
+
+        # GET /api/v1/settings 返回脱敏配置且服务端地址已自动拆分
+        r_get = self.client.get("/api/v1/settings")
+        self.assertEqual(r_get.status_code, 200)
+        bark_info = r_get.json()["bark"]
+        self.assertTrue(bark_info["enabled"])
+        self.assertTrue(bark_info["key_configured"])
+        self.assertEqual(bark_info["server"], "https://selfhost.bark.io")
+        self.assertEqual(bark_info["level"], "auto")
+
+        # POST /api/v1/settings/test/bark（不重新填 key 自动复用已存密文）
+        posted.clear()
+        with mock.patch("app.notify.requests.post", side_effect=fake_post):
+            r_test = self.client.post(
+                "/api/v1/settings/test/bark",
+                json={"bark": {"enabled": True, "server": "https://selfhost.bark.io", "group": "Ops"}},
+                headers=headers,
+            )
+        self.assertEqual(r_test.status_code, 200, r_test.text)
+        self.assertTrue(r_test.json()["ok"], r_test.text)
+        self.assertEqual(posted[0][0], "https://selfhost.bark.io/push")
+        self.assertEqual(posted[0][1]["device_key"], "ApiBarkSecret777")
+
+    # 11) 并发多渠道通知 + 24 小时真实流量走势聚合 + GZip 响应压缩
+    def test_concurrent_notify_traffic_trend_and_gzip(self) -> None:
+        # 1) 多渠道并发派发：单个失败不阻断其余渠道
+        cfg = {
+            "notify_tg_enabled": "1",
+            "notify_tg_token": "123456:TG_TOK",
+            "notify_tg_chat_id": "999",
+            "notify_bark_enabled": "1",
+            "notify_bark_server": "https://api.day.app",
+            "notify_bark_key": "BARK_KEY_CONC",
+            "notify_wh_enabled": "1",
+            "notify_wh_url": "https://hook.example.com/notify",
+            "notify_wh_method": "POST",
+        }
+        msg = notify.Message(kind="shift", title="并发测试", html="ok", text="ok")
+        with (
+            mock.patch("app.notify._send_telegram", return_value=None),
+            mock.patch("app.notify._send_bark", return_value=None),
+            mock.patch("app.notify._send_webhook", side_effect=RuntimeError("timeout")),
+        ):
+            res = notify.send_all(cfg, msg)
+        self.assertEqual(res.get("telegram"), "ok")
+        self.assertEqual(res.get("bark"), "ok")
+        self.assertIn("failed", res.get("webhook", ""))
+
+        # 2) traffic_trend：同 AK 同国际池去重，不同 AK 累加，准确算出 delta 与速率
+        headers = self._setup_admin()
+        s1 = repo.upsert_server(
+            {
+                "label": "香港-1",
+                "access_key_id": "AK_POOL_1",
+                "access_key_secret": "SK_1",
+                "region_id": "cn-hongkong",
+                "instance_id": "i-tr1",
+                "quota_gb": 200,
+                "threshold_gb": 180,
+            }
+        )
+        s2 = repo.upsert_server(
+            {
+                "label": "新加坡-同AK",
+                "access_key_id": "AK_POOL_1",
+                "access_key_secret": "SK_1",
+                "region_id": "ap-southeast-1",
+                "instance_id": "i-tr2",
+                "quota_gb": 200,
+                "threshold_gb": 180,
+            }
+        )
+        s3 = repo.upsert_server(
+            {
+                "label": "东京-独立AK",
+                "access_key_id": "AK_POOL_2",
+                "access_key_secret": "SK_2",
+                "region_id": "ap-northeast-1",
+                "instance_id": "i-tr3",
+                "quota_gb": 200,
+                "threshold_gb": 180,
+            }
+        )
+
+        now_ts = 1_765_200_000
+        # 10 小时内：AK_POOL_1 从 20 GB 涨到 40 GB（两台同池不应翻倍成 80 GB）；AK_POOL_2 从 10 GB 涨到 20 GB
+        db.execute(
+            "INSERT INTO traffic_samples (server_id, ts, used) VALUES (?, ?, ?)",
+            (s1, now_ts - 10 * 3600, 20.0),
+        )
+        db.execute(
+            "INSERT INTO traffic_samples (server_id, ts, used) VALUES (?, ?, ?)",
+            (s2, now_ts - 10 * 3600, 20.0),
+        )
+        db.execute(
+            "INSERT INTO traffic_samples (server_id, ts, used) VALUES (?, ?, ?)",
+            (s3, now_ts - 10 * 3600, 10.0),
+        )
+        db.execute(
+            "INSERT INTO traffic_samples (server_id, ts, used) VALUES (?, ?, ?)",
+            (s1, now_ts - 120, 40.0),
+        )
+        db.execute(
+            "INSERT INTO traffic_samples (server_id, ts, used) VALUES (?, ?, ?)",
+            (s2, now_ts - 120, 40.0),
+        )
+        db.execute(
+            "INSERT INTO traffic_samples (server_id, ts, used) VALUES (?, ?, ?)",
+            (s3, now_ts - 120, 20.0),
+        )
+
+        trend = repo.traffic_trend(repo.list_servers(), hours=24, points=12, now_ts=now_ts)
+        self.assertEqual(len(trend["points"]), 12)
+        # 两个独立池总额 400 GB，起始 30 GB -> 结束 60 GB，增量 30 GB（10h => 3.0 GB/h），阈值 90%
+        self.assertAlmostEqual(trend["points"][0]["used_gb"], 30.0, places=1)
+        self.assertAlmostEqual(trend["points"][-1]["used_gb"], 60.0, places=1)
+        self.assertAlmostEqual(trend["delta_gb"], 30.0, places=1)
+        self.assertAlmostEqual(trend["burn_rate_gbh"], 3.0, places=1)
+        self.assertAlmostEqual(trend["threshold_pct"], 90.0, places=1)
+
+        # 3) /api/v1/overview 包含 traffic_trend 与 bark 状态，且大响应体自动 GZip 压缩
+        r_ov = self.client.get("/api/v1/overview", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(r_ov.status_code, 200)
+        self.assertEqual(r_ov.headers.get("content-encoding"), "gzip")
+        ov_data = r_ov.json()
+        self.assertIn("traffic_trend", ov_data)
+        self.assertIn("bark", ov_data["notifications"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

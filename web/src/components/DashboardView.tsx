@@ -23,7 +23,7 @@ import {
   Zap,
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
-import type { EventItem, Overview, Server } from '../types'
+import type { EventItem, Overview, Server, TrafficTrend } from '../types'
 import { clockText, timeAgo } from '../time'
 import { poolOf, regionLabel } from '../regions'
 import { ownerBase, ownerIcon, ownerLabel } from '../owners'
@@ -91,7 +91,8 @@ function smoothPath(points: { x: number; y: number }[]): string {
   return d
 }
 
-function TrafficSparkline({ servers }: { servers: Server[] }) {
+function TrafficSparkline({ servers, trend }: { servers: Server[]; trend?: TrafficTrend }) {
+  const hasRealTrend = Boolean(trend && trend.points.length >= 2)
   const { usagePath, areaPath, thresholdPath } = useMemo(() => {
     const W = 600
     const H = 54
@@ -99,7 +100,22 @@ function TrafficSparkline({ servers }: { servers: Server[] }) {
     const padBottom = 6
     const usableH = H - padTop - padBottom
 
-    // 把各台实例的用量占比与停机阈值占比铺成平滑样本点（不足时柔和插值）
+    if (trend && trend.points.length >= 2) {
+      const pts = trend.points
+      const thrPct = Math.min(100, Math.max(10, trend.threshold_pct || 90))
+      const usagePts = pts.map((pt, idx) => {
+        const x = (idx / (pts.length - 1)) * W
+        const pct = Math.min(100, Math.max(0, pt.pct))
+        return { x, y: padTop + usableH * (1 - pct / 100) }
+      })
+      const thrY = padTop + usableH * (1 - thrPct / 100)
+      const uPath = smoothPath(usagePts)
+      const aPath = `${uPath} L ${W} ${H} L 0 ${H} Z`
+      const tPath = `M 0 ${thrY.toFixed(1)} L ${W} ${thrY.toFixed(1)}`
+      return { usagePath: uPath, areaPath: aPath, thresholdPath: tPath }
+    }
+
+    // 历史采样点不足 2 个时，回退展示各台实例当前用量占比与停机阈值分布
     const samples = servers.map((s) => {
       const base = s.quota_gb > 0 ? s.quota_gb : poolOf(s.region_id).quota
       const usedPct = s.traffic_used === null ? 0 : Math.min(100, Math.max(0, (s.traffic_used / base) * 100))
@@ -137,7 +153,15 @@ function TrafficSparkline({ servers }: { servers: Server[] }) {
     const aPath = `${uPath} L ${W} ${H} L 0 ${H} Z`
     const tPath = smoothPath(thrPts)
     return { usagePath: uPath, areaPath: aPath, thresholdPath: tPath }
-  }, [servers])
+  }, [servers, trend])
+
+  const metaLeft = hasRealTrend && trend
+    ? `近 ${trend.hours} 小时走势 · 新增 +${trend.delta_gb.toFixed(1)} GB${
+        trend.burn_rate_gbh > 0 ? `（约 ${trend.burn_rate_gbh.toFixed(2)} GB/h）` : ''
+      }`
+    : servers.length > 0
+      ? `实例流量分布（共 ${servers.length} 台，待积累采样曲线）`
+      : '等待接入实例采样'
 
   return (
     <div className="ink-spark-wrap">
@@ -166,15 +190,16 @@ function TrafficSparkline({ servers }: { servers: Server[] }) {
         />
       </svg>
       <div className="ink-spark-meta">
-        <span>{servers.length > 0 ? `实例流量分布（共 ${servers.length} 台）` : '等待接入实例采样'}</span>
+        <span className="tnum">{metaLeft}</span>
         <span className="ink-spark-legend">
           <span className="ink-legend-item">
             <i className="ink-legend-line" /> 已用占比
           </span>
           <span className="ink-legend-item">
             <i className="ink-legend-line dashed" /> 停机阈值
+            {hasRealTrend && trend ? ` ${trend.threshold_pct.toFixed(0)}%` : ''}
           </span>
-          <span>实时</span>
+          <span>{hasRealTrend ? '实测采样' : '实时'}</span>
         </span>
       </div>
     </div>
@@ -377,8 +402,8 @@ export default function DashboardView({
               </div>
             </div>
 
-            {/* 双线面积曲线（已用占比 vs 停机阈值） */}
-            <TrafficSparkline servers={servers} />
+            {/* 双线面积曲线（近 24 小时真实采样走势 vs 停机阈值） */}
+            <TrafficSparkline servers={servers} trend={overview.traffic_trend} />
 
             {/* 四栏细竖线分割汇总 <dl> */}
             <dl className="ink-summary">

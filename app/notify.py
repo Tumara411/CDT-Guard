@@ -1,27 +1,70 @@
-"""通知渠道：Telegram / 邮件 / Webhook。
+"""通知渠道：Telegram / 邮件 / Webhook / Bark（iOS）。
 
 文案由 shift 模块统一构造（HTML + 纯文本双版本），这里只负责把消息送出去。
-所有渠道失败只记日志，绝不阻塞换班主流程。
+多渠道并发派发且共用 HTTP 连接池，所有渠道失败只记日志，绝不阻塞换班主流程。
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import re
 import smtplib
 import ssl
+import threading
 from dataclasses import dataclass, field
 from email.header import Header
 from email.mime.text import MIMEText
 from email.utils import formataddr, formatdate
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from . import settings
 
 log = logging.getLogger("cdt-management.notify")
+
+_ORIG_POST = requests.post
+_ORIG_GET = requests.get
+_ORIG_REQUEST = requests.request
+_session_lock = threading.Lock()
+_shared_session: requests.Session | None = None
+
+
+def _http_session() -> requests.Session:
+    """复用 TCP/TLS 连接池的共享 Session，减少 Telegram / Bark / Webhook 推送握手延迟。"""
+    global _shared_session
+    if _shared_session is not None:
+        return _shared_session
+    with _session_lock:
+        if _shared_session is None:
+            sess = requests.Session()
+            adapter = HTTPAdapter(pool_connections=8, pool_maxsize=16)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            _shared_session = sess
+        return _shared_session
+
+
+def _http_post(url: str, **kwargs: Any) -> requests.Response:
+    if requests.post is not _ORIG_POST:
+        return requests.post(url, **kwargs)
+    return _http_session().post(url, **kwargs)
+
+
+def _http_get(url: str, **kwargs: Any) -> requests.Response:
+    if requests.get is not _ORIG_GET:
+        return requests.get(url, **kwargs)
+    return _http_session().get(url, **kwargs)
+
+
+def _http_request(method: str, url: str, **kwargs: Any) -> requests.Response:
+    if requests.request is not _ORIG_REQUEST:
+        return requests.request(method, url, **kwargs)
+    return _http_session().request(method, url, **kwargs)
 
 
 @dataclass
@@ -35,6 +78,33 @@ class Message:
 
 def _cfg(config: dict[str, str]) -> dict[str, str]:
     return config
+
+
+def parse_bark_target(server: str, raw_key: str) -> tuple[str, str]:
+    """解析 Bark 服务端地址与 Device Key，容忍用户直接粘贴完整推送 URL。
+
+    支持两种填法：
+      1) server="https://api.day.app", key="AbCdEf123"
+      2) 直接把 Bark App 复制的完整地址 "https://bark.example.com/AbCdEf123/" 贴进 key 或 server
+    """
+    srv = (server or "").strip().rstrip("/")
+    key = (raw_key or "").strip().strip("/")
+
+    if key.startswith(("http://", "https://")):
+        parsed = urlparse(key)
+        parts = [p for p in parsed.path.split("/") if p]
+        if parts:
+            extracted_key = parts[0]
+            extracted_srv = f"{parsed.scheme}://{parsed.netloc}"
+            return extracted_srv, extracted_key
+
+    if not key and srv.startswith(("http://", "https://")):
+        parsed = urlparse(srv)
+        parts = [p for p in parsed.path.split("/") if p]
+        if parts:
+            return f"{parsed.scheme}://{parsed.netloc}", parts[0]
+
+    return (srv or "https://api.day.app"), key
 
 
 def enabled_channels(config: dict[str, str]) -> list[str]:
@@ -51,12 +121,17 @@ def enabled_channels(config: dict[str, str]) -> list[str]:
         channels.append("email")
     if config.get("notify_wh_enabled") == "1" and config.get("notify_wh_url"):
         channels.append("webhook")
+    if config.get("notify_bark_enabled") == "1":
+        _, bark_key = parse_bark_target(
+            config.get("notify_bark_server", ""), config.get("notify_bark_key", "")
+        )
+        if bark_key:
+            channels.append("bark")
     return channels
 
 
 # 对外展示 / 写日志前先把凭据抹掉：requests 的连接类异常会带完整 URL，
-# Telegram token 就在 /bot<token>/sendMessage 这段 path 里，直接 str(exc)
-# 等于把 token 弹到浏览器或写进日志。
+# Telegram token 或 Bark device key 可能出现在 URL 里，直接 str(exc) 会泄露敏感信息。
 _SECRET_KEYS = (
     "notify_tg_token",
     "notify_tg_proxy",
@@ -64,6 +139,7 @@ _SECRET_KEYS = (
     "notify_mail_username",
     "notify_wh_url",
     "notify_wh_headers",
+    "notify_bark_key",
     "ddns_cf_token",
     "ddns_cf_key",
     "ddns_ali_sk",
@@ -72,46 +148,51 @@ _BOT_PATH_RE = re.compile(r"(/bot)[^/\s]+", re.IGNORECASE)
 
 
 def safe_error(exc: Exception | str, config: dict[str, str] | None = None) -> str:
-    """抹掉异常原文里的敏感值，但保留可读的失败原因。
-
-    不复用 aliyun.brief_error：那是给阿里云 SDK 异常分类用的，会把
-    「HTTP 401 / 代理连不上」这类排查测试连接需要的信息压掉。
-    """
+    """抹掉异常原文里的敏感值，但保留可读的失败原因。"""
     text = str(exc)
     cfg = config or {}
     for key in _SECRET_KEYS:
         value = str(cfg.get(key) or "").strip()
         if len(value) >= 4:
             text = text.replace(value, "***")
-    # 配置里没带 token（草稿为空、或异常来自别的渠道）时，兜底打码 /bot<token>/ 路径
+    # Bark 整串 URL 粘贴进 key 时，同时抹掉其中的 device_key 段
+    _, bark_key = parse_bark_target(cfg.get("notify_bark_server", ""), cfg.get("notify_bark_key", ""))
+    if len(bark_key) >= 4:
+        text = text.replace(bark_key, "***")
     text = _BOT_PATH_RE.sub(r"\1***", text)
     return text[:300]
 
 
 def send_all(config: dict[str, str], message: Message) -> dict[str, str]:
-    """逐个渠道发送，返回 {渠道: 结果}。换班通知里要回显这个结果。"""
-    results: dict[str, str] = {}
-    for channel in enabled_channels(config):
+    """并发向所有已启用渠道派发通知，返回 {渠道: 结果}。单一渠道超时不会阻塞其余渠道。"""
+    channels = enabled_channels(config)
+    if not channels:
+        return {}
+
+    def _deliver(channel: str) -> tuple[str, str]:
         try:
             send(config, channel, message)
-            results[channel] = "ok"
+            return channel, "ok"
         except Exception as exc:  # noqa: BLE001 - 通知失败不能影响主流程
             safe = safe_error(exc, config)
-            results[channel] = f"failed: {safe}"
             log.warning("通知发送失败 channel=%s error=%s", channel, safe)
+            return channel, f"failed: {safe}"
+
+    if len(channels) == 1:
+        ch, res = _deliver(channels[0])
+        return {ch: res}
+
+    results: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=len(channels), thread_name_prefix="cdt-notify") as pool:
+        futures = [pool.submit(_deliver, ch) for ch in channels]
+        for fut in futures:
+            ch, res = fut.result()
+            results[ch] = res
     return results
 
 
 def result_text(results: dict[str, str], what: str = "通知") -> str:
-    """把 send_all 的返回值翻成一句写进事件进度的话。
-
-    事件详情里「通知」永远是最后一步，但只写「已发送」是不诚实的：
-    渠道失败、压根没配渠道都得说清楚，否则用户以为推送成功去等消息。
-    没启用任何渠道时返回空串 —— 什么都没发，不必在事件里占一行。
-
-    what 默认「通知」：设置页里这一栏就叫「通知」，事件里再叫「报告」是同一件事
-    两个名字（通知消息的标题仍然叫「…报告」，那是发给人的消息本身）。
-    """
+    """把 send_all 的返回值翻成一句写进事件进度的话。"""
     failed = [channel for channel, state in results.items() if state != "ok"]
     if failed:
         return f"{what}发送失败：{'、'.join(failed)}"
@@ -137,6 +218,8 @@ def send(config: dict[str, str], channel: str, message: Message) -> None:
         _send_email(config, message)
     elif channel == "webhook":
         _send_webhook(config, message)
+    elif channel == "bark":
+        _send_bark(config, message)
     else:
         raise ValueError(f"未知通知渠道 {channel}")
 
@@ -145,7 +228,6 @@ def send(config: dict[str, str], channel: str, message: Message) -> None:
 # Telegram
 # --------------------------------------------------------------------------
 
-# Telegram 单条消息上限 4096 字符，留点余量给结尾提示
 TG_LIMIT = 4000
 
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -199,7 +281,7 @@ def _send_telegram(config: dict[str, str], message: Message) -> None:
     last_error: Exception | None = None
     for attempt in range(3):
         try:
-            response = requests.post(
+            response = _http_post(
                 url,
                 json=payload,
                 timeout=settings.HTTP_TIMEOUT,
@@ -208,12 +290,10 @@ def _send_telegram(config: dict[str, str], message: Message) -> None:
             if response.status_code == 200:
                 return
             last_error = RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
-            # 400 一般是 HTML 解析或格式问题：去掉 parse_mode 用纯文本来一次，还失败就不再重试
             if response.status_code == 400 and payload.get("parse_mode"):
                 payload = {
                     **payload,
                     "text": _strip_tags(payload["text"]),
-                    "parse_mode": "",
                 }
                 payload.pop("parse_mode", None)
                 continue
@@ -229,17 +309,80 @@ def _send_telegram(config: dict[str, str], message: Message) -> None:
 
 
 # --------------------------------------------------------------------------
+# Bark（iOS 推送，官方 JSON API v2：POST {server}/push）
+# --------------------------------------------------------------------------
+
+BARK_LIMIT = 3500
+_BARK_LEVELS = {"active", "timeSensitive", "passive", "critical"}
+_URGENT_KINDS = {"breaker", "limit_stop", "error", "balance_breaker", "balance_limit", "balance_error"}
+
+
+def _send_bark(config: dict[str, str], message: Message) -> None:
+    server, device_key = parse_bark_target(
+        config.get("notify_bark_server", ""), config.get("notify_bark_key", "")
+    )
+    if not device_key:
+        raise ValueError("Bark Device Key 未配置")
+    if not server.startswith(("http://", "https://")):
+        raise ValueError("Bark 服务端地址必须以 http:// 或 https:// 开头")
+
+    title = message.title.strip() or settings.BRAND
+    if not title.startswith(settings.BRAND):
+        title = f"{settings.BRAND} · {title}"
+
+    body_text = _clip((message.text or _strip_tags(message.html) or title).strip(), BARK_LIMIT)
+    level = (config.get("notify_bark_level") or "active").strip()
+    if level == "auto":
+        level = "timeSensitive" if message.kind in _URGENT_KINDS else "active"
+    elif level not in _BARK_LEVELS:
+        level = "active"
+
+    payload: dict[str, Any] = {
+        "device_key": device_key,
+        "title": title,
+        "body": body_text,
+        "group": (config.get("notify_bark_group") or settings.BRAND).strip(),
+        "level": level,
+    }
+    sound = (config.get("notify_bark_sound") or "").strip()
+    if sound:
+        payload["sound"] = sound
+    icon = (config.get("notify_bark_icon") or "").strip()
+    if icon and icon.startswith(("http://", "https://")):
+        payload["icon"] = icon
+
+    url = f"{server.rstrip('/')}/push"
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            response = _http_post(url, json=payload, timeout=settings.HTTP_TIMEOUT)
+            if response.status_code == 200:
+                try:
+                    data = response.json()
+                    if isinstance(data, dict) and data.get("code") not in (None, 200):
+                        raise RuntimeError(
+                            f"Bark 返回异常 code={data.get('code')}: {data.get('message') or ''}"
+                        )
+                except ValueError:
+                    pass
+                return
+            last_error = RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
+            if 400 <= response.status_code < 500:
+                break
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+        if attempt < 2:
+            import time as _time
+
+            _time.sleep(1.5)
+    raise RuntimeError(f"Bark 推送失败：{last_error}")
+
+
+# --------------------------------------------------------------------------
 # 邮件
 # --------------------------------------------------------------------------
 
 def _email_html(message: Message) -> str:
-    """把 Telegram 那份文案原样转成邮件正文，只补换行。
-
-    文案里用 `\\n` 分行（Telegram 认），但作为 `text/html` 发出去时 HTML 会把
-    换行折叠成空格，整封邮件挤成一行。这里逐行补 `<br>`，内容一字不改 ——
-    邮件看到的排版要和 Telegram 收到的完全一致，所以不加卡片、不加页脚。
-    容器只给字体、字号、行高：`┃` 和 `━━━` 这类制表符在默认行高下会挤在一起。
-    """
     body = message.html.replace("\r\n", "\n").replace("\n", "<br>\n")
     style = (
         "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,"
@@ -258,12 +401,10 @@ def _send_email(config: dict[str, str], message: Message) -> None:
     security = (config.get("notify_mail_security") or "ssl").lower()
 
     mime = MIMEText(_email_html(message), "html", "utf-8")
-    # 标题里已经带品牌时不再前置，否则主题会变成「CDT-Management · CDT-Management 每日报告」
     subject = message.title
     if not subject.startswith(settings.BRAND):
         subject = f"{settings.BRAND} · {subject}"
     mime["Subject"] = Header(subject, "utf-8")
-    # 没填用户名时用收件人兜底，否则 From 为空很多 SMTP 会直接拒信
     mime["From"] = formataddr((str(Header(settings.BRAND, "utf-8")), username or recipient))
     mime["To"] = recipient
     mime["Date"] = formatdate(localtime=True)
@@ -278,9 +419,6 @@ def _send_email(config: dict[str, str], message: Message) -> None:
     try:
         if password:
             server.login(username, password)
-        # 发信信封的 MAIL FROM 也走同一个兜底：有些 SMTP（只填主机 + 收件人、
-        # 用服务器匿名转发的场景）留空 SMTP 账号是合法的，而空 from 会被直接拒信。
-        # 上面 header 里的 From 早就用 `username or recipient` 兜过一次了，两处要一致。
         server.sendmail(username or recipient, [recipient], mime.as_string())
     finally:
         try:
@@ -294,13 +432,6 @@ def _send_email(config: dict[str, str], message: Message) -> None:
 # --------------------------------------------------------------------------
 
 def _json_inner(value: str) -> str:
-    """把值转义成「能安全放进 JSON 字符串字面量」的形式（去掉首尾引号）。
-
-    以前是直接 str.replace 塞进用户模板：换班组名 / 服务器备注都是自由输入，
-    含一个双引号（如 `香港"主力"`）就会产出 `{"content":"香港"主力"..."}`
-    这种非法 JSON，对方回 400，通知静默失败。json.dumps 顺带把换行转成 \\n，
-    正好也是嵌进 JSON 字符串该有的样子。
-    """
     return json.dumps(str(value), ensure_ascii=False)[1:-1]
 
 
@@ -329,9 +460,9 @@ def _send_webhook(config: dict[str, str], message: Message) -> None:
         )
 
     if method == "GET":
-        response = requests.get(url, headers=headers, timeout=settings.HTTP_TIMEOUT)
+        response = _http_get(url, headers=headers, timeout=settings.HTTP_TIMEOUT)
     else:
-        response = requests.request(
+        response = _http_request(
             method, url, headers=headers, data=body.encode(), timeout=settings.HTTP_TIMEOUT
         )
     if response.status_code >= 300:

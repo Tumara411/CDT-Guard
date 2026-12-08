@@ -224,6 +224,20 @@ export type EventItem = {
   finished_at: number
 }
 
+export type TrafficTrendPoint = {
+  ts: number
+  used_gb: number
+  pct: number
+}
+
+export type TrafficTrend = {
+  hours: number
+  points: TrafficTrendPoint[]
+  delta_gb: number
+  burn_rate_gbh: number
+  threshold_pct: number
+}
+
 export type Overview = {
   now: string
   now_ts: number
@@ -242,11 +256,13 @@ export type Overview = {
   groups: ShiftGroup[]
   balances: BalanceGroup[]
   dns: DnsState
+  traffic_trend?: TrafficTrend
   notifications: {
     channels: string[]
     telegram: boolean
     email: boolean
     webhook: boolean
+    bark?: boolean
   }
   events: EventItem[]
 }
@@ -325,6 +341,15 @@ export type Settings = {
     method: string
     headers_configured: boolean
     body: string
+  }
+  bark?: {
+    enabled: boolean
+    server: string
+    key_configured: boolean
+    group: string
+    sound: string
+    level: string
+    icon: string
   }
   channels: string[]
   sdk_ready: boolean

@@ -29,7 +29,7 @@
 **CDT-Management** 是一套轻量级自托管 Docker 面板，面向使用阿里云 CDT（云数据传输）免费流量池的 ECS 实例，统一提供**超限强制停机护盾**、**单机保活**、**多机联合换班**、**多机流量均衡**与**双栈动态 DNS**。
 
 > [!NOTE]
-> 本项目基于 [BeacherZ/cdt-management](https://github.com/BeacherZ/cdt-management)（MIT）深度强化演进，保留其全部稳定性设计，并重构为并发巡检架构、多级防烧钱保护、阿里云 DNS / IPv6 双栈支持、加密运维接口与 **墨池 · Claude（Inkpond）** 极简编辑风界面。
+> 本项目基于原作者 **BeacherZ** 的 [**BeacherZ/cdt-management**](https://github.com/BeacherZ/cdt-management)（MIT）深度演进强化，保留全部原项目稳定性设计并完整继承其上游致谢（[**BeacherZ/dailycheckin-plus**](https://github.com/BeacherZ/dailycheckin-plus)）；新版 **墨池 · Claude** 界面视觉与交互结构致敬 [**monitor-probe/monitor-theme-default**](https://github.com/monitor-probe/monitor-theme-default)（MIT）与 [**ayingQAQ/monitor-ascii-pond**](https://github.com/ayingQAQ/monitor-ascii-pond)（MIT）。详情见 [NOTICE.md](NOTICE.md)。
 
 ---
 
@@ -57,7 +57,7 @@
 </table>
 
 <details>
-<summary>查看通知推送示例（Telegram / 邮件 / Webhook）</summary>
+<summary>查看通知推送示例（Telegram / Bark / 邮件 / Webhook）</summary>
 <br>
 <p align="center">
   <a href="docs/screenshots/25-notify-overview.png">
@@ -94,7 +94,7 @@ flowchart LR
 
     subgraph Sink["解析 · 告警 · 可观测"]
         J["双栈 DDNS<br/>Cloudflare / Alidns<br/>A & AAAA"]
-        K["多渠道告警<br/>Telegram / SMTP / Webhook"]
+        K["多渠道并发告警<br/>Telegram / Bark / SMTP / Webhook"]
         L["运维接口<br/>Prometheus /metrics & API Token"]
     end
 
@@ -112,9 +112,9 @@ flowchart LR
 
 | 维度 | 核心能力 |
 | :--- | :--- |
-| **并发与性能** | 保活、换班、均衡、闲散与账单全面升级为有界线程池并发巡检（`CDT_REFRESH_WORKERS`）；同周期内自动合并同 AK 的 CDT 查询与同地域 100 台批量 `DescribeInstances` 预取；内置 `AcsClient` 连接池复用。 |
+| **并发与性能** | 保活、换班、均衡、闲散与账单全面升级为有界线程池并发巡检（`CDT_REFRESH_WORKERS`）；同周期内自动合并同 AK 的 CDT 查询与同地域 100 台批量 `DescribeInstances` 预取；内置 `AcsClient` 连接池复用；后端启用 **GZip 压缩**、静态资源强缓存、SQLite 页缓存与 `/overview` N+1 查询消除；前端支持后台标签页暂停轮询与基于历史采样的 **24 小时流量真实走势与速率估算**。 |
 | **防烧钱护盾** | 停机默认使用 `StoppedMode=StopCharging`（节省停机）；超限与熔断支持自动携带 `ForceStop=true` 强制停机防止死机拖延；新增**多级流量提前预警**（按月去重）、**低余额预警（CNY/USD）**与**月账单预算预警**。 |
-| **DDNS 与通知** | 原生支持 **Cloudflare** 与 **阿里云 DNS（Alidns）**；支持 **IPv4（`A`）与 IPv6（`AAAA`）双栈同步**；支持 `.com.cn` / `.co.uk` / `.eu.org` 等多级后缀自动拆根；Cloudflare 支持 Zone/Record 缓存与缺失记录自动创建；Telegram 支持自定义反代 API Base。 |
+| **DDNS 与通知** | 原生支持 **Cloudflare** 与 **阿里云 DNS（Alidns）**；支持 **IPv4（`A`）与 IPv6（`AAAA`）双栈同步**；支持 `.com.cn` / `.co.uk` / `.eu.org` 等多级后缀自动拆根；Cloudflare 支持 Zone/Record 缓存与缺失记录自动创建；通知支持 **Telegram（含自定义反代）**、**Bark（iOS 原生推送，支持自建服务、粘贴完整 URL 自动拆分与专注模式智能分级穿透）**、**SMTP 邮件**与 **Webhook**，多渠道并发派发且共用连接池。 |
 | **安全与运维** | 自动识别 HTTPS / 反代下发 `Secure` Cookie 并注入安全响应头；提供 `readonly` / `admin` 分权 **外部 API Token**；内置标准 **Prometheus `/metrics`** 指标端点；支持 **PBKDF2 + AES-256-GCM 加密配置备份与跨机恢复**、CSV/JSON 批量导入实例。 |
 | **界面与工程** | 默认切换为 **墨池 · Claude（Inkpond）** 双色编辑风 WebUI；合并双套前端为单工程单次构建；迁移至 FastAPI `lifespan`；GitHub Actions 集成 30 套全量自动化测试与 `amd64` / `arm64` 多架构自动发版。 |
 
@@ -280,6 +280,12 @@ curl -H "Authorization: Bearer <your_readonly_token>" http://127.0.0.1:8282/metr
 
 ## 致谢与许可
 
-- 核心业务底座源自 [BeacherZ/cdt-management](https://github.com/BeacherZ/cdt-management)，详见 [NOTICE.md](NOTICE.md)。
-- 界面排版与「墨池 · 锦鲤」视觉语言致敬 [Inkpond](https://inkpond.monitor-themes.pages.dev/) 与 Anthropic Claude 编辑美学。
-- 本项目基于 [MIT License](LICENSE) 开源。
+衷心感谢以下开源项目与作者的贡献与灵感启发（完整清单与依赖许可详见 [NOTICE.md](NOTICE.md)）：
+
+- **核心原项目**：[**BeacherZ/cdt-management**](https://github.com/BeacherZ/cdt-management)（MIT，Copyright © 2026 BeacherZ）—— 提供多机换班、保活、流量均衡、CDT 流量保护与加密存储核心底座。
+- **安装脚本来源（原项目引用）**：[**BeacherZ/dailycheckin-plus**](https://github.com/BeacherZ/dailycheckin-plus)（MIT）—— 一键安装与分级升级/卸载脚本架构。
+- **WebUI 设计与主题灵感**：
+  - [**monitor-probe/monitor-theme-default**](https://github.com/monitor-probe/monitor-theme-default)（MIT）及 [**monitor-probe/monitor**](https://github.com/monitor-probe/monitor) 生态 —— 启发了本面板的极简指标布局、分桶趋势聚合与传输优化。
+  - [**ayingQAQ/monitor-ascii-pond**](https://github.com/ayingQAQ/monitor-ascii-pond)（MIT，[在线预览](https://inkpond.monitor-themes.pages.dev/)）—— 启发了「墨池 · Claude」主题的暖纸/暖咖色彩体系、像素 ASCII 游鱼画布与点阵地域地球。
+- **Bark 推送生态**：[**Finb/Bark**](https://github.com/Finb/Bark)（MIT）—— iOS 原生推送协议与自建服务端生态。
+- 本项目继续遵循 [MIT License](LICENSE) 开源，完整保留上游版权声明。

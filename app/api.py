@@ -183,6 +183,13 @@ SETTING_LABELS = {
     "notify_wh_method": "Webhook 方法",
     "notify_wh_body": "Webhook 请求体",
     "notify_wh_headers": "Webhook 请求头",
+    "notify_bark_enabled": "Bark 开关",
+    "notify_bark_server": "Bark 服务端",
+    "notify_bark_key": "Bark Device Key",
+    "notify_bark_group": "Bark 分组",
+    "notify_bark_sound": "Bark 铃声",
+    "notify_bark_level": "Bark 通知级别",
+    "notify_bark_icon": "Bark 图标",
     "admin_username": "用户名",
     "admin_password": "登录密码",
 }
@@ -281,6 +288,17 @@ def _config_from_draft(payload: dict[str, Any]) -> dict[str, str]:
         put("notify_wh_body", wh.get("body"))
         if wh.get("headers"):
             cfg["notify_wh_headers"] = str(wh["headers"])
+
+    bark = payload.get("bark") or {}
+    if bark:
+        put_bool("notify_bark_enabled", bark.get("enabled"))
+        put("notify_bark_server", bark.get("server"))
+        put("notify_bark_group", bark.get("group"))
+        put("notify_bark_sound", bark.get("sound"))
+        put("notify_bark_level", bark.get("level"))
+        put("notify_bark_icon", bark.get("icon"))
+        if bark.get("key"):
+            cfg["notify_bark_key"] = str(bark["key"])
 
     return cfg
 
@@ -662,17 +680,16 @@ def _group_payload(
     now_ts: float,
     managed: dict[int, dict[str, Any]] | None = None,
     books: dict[str, dict[int, list[str]]] | None = None,
+    servers_map: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     members = active_members(group)
-    # 「此刻谁是当班」只有一处判定：故障转移和人工换班都会覆盖时钟算出来的那台。
-    # 这里以前只认 failover，手动换完班界面还高亮着上一台（而且是已停机的那台）。
     picked = actual_duty(group, now_ts)
     duty_id = int(picked[0]["server_id"]) if picked else 0
     shift_start = picked[1] if picked else 0
     slot_key = str(shift_start)
     run = repo.get_run(int(group["id"]), slot_key) or {} if picked else {}
     nxt = next_switch_at(group, now_ts)
-    servers = {int(s["id"]): s for s in repo.list_servers()}
+    servers = servers_map if servers_map is not None else {int(s["id"]): s for s in repo.list_servers()}
 
     member_payload = []
     for member in group.get("members") or []:
@@ -828,6 +845,8 @@ def register(app: FastAPI) -> None:
         tz = _timezone(config.get("timezone") or "Asia/Shanghai")
         now = dt.datetime.now(tz)
         channels = notify.enabled_channels(config)
+        all_servers = repo.list_servers()
+        servers_map = {int(s["id"]): s for s in all_servers}
         keepalives = repo.list_keepalives()
         managed = _managed_map()
         books = dns.record_books()
@@ -837,9 +856,6 @@ def register(app: FastAPI) -> None:
         return {
             "now": now.isoformat(),
             "now_ts": int(now.timestamp()),
-            # 界面上的日期 / 时刻一律以这里为准，前端不再用 new Date() 自己算：
-            # 用户可能在国外用浏览器打开，浏览器时区和排班时区差几个小时甚至一天，
-            # 自己算就会出现「排班表说今天换班、页面说还没到」这种自相矛盾。
             "now_label": now.strftime("%Y-%m-%d %H:%M"),
             "today": now.date().isoformat(),
             "month_days": calendar.monthrange(now.year, now.month)[1],
@@ -848,33 +864,31 @@ def register(app: FastAPI) -> None:
             "brand": settings.BRAND,
             "repo": settings.REPO,
             "servers": [
-                server_summary(s, managed, cards) for s in repo.list_servers()
+                server_summary(s, managed, cards) for s in all_servers
             ],
             "keepalives": [
                 {
                     **item,
-                    # 与 /api/v1/keepalives 同一套判定。卡片要据此把窗口外的机器
-                    # 显示成「休止时段」，少了这个字段，窗口外已停机的卡片还会
-                    # 写着「保活运行中」，看着像机器挂了。
                     "in_window": keepalive_window(item, now)[0],
                     "dns_record": "、".join(books.get("servers", {}).get(int(item["server_id"]), [])),
                 }
                 for item in keepalives
             ],
             "groups": [
-                _group_payload(g, config, now.timestamp(), managed, books)
+                _group_payload(g, config, now.timestamp(), managed, books, servers_map)
                 for g in repo.list_groups()
             ],
-            # 流量均衡组：界面节奏与换班组一致（10 秒轮询一次概览），
-            # 单独开接口会让两张页面的「当班」在不同时刻刷新
             "balances": balance.snapshot(),
-            # DNS 页的全部数据：记录名 + 绑定目标 + 上次同步结果
             "dns": dns.snapshot(config, now.timestamp()),
+            "traffic_trend": repo.traffic_trend(
+                all_servers, hours=24, points=24, now_ts=int(now.timestamp())
+            ),
             "notifications": {
                 "channels": channels,
                 "telegram": "telegram" in channels,
                 "email": "email" in channels,
                 "webhook": "webhook" in channels,
+                "bark": "bark" in channels,
             },
             # 概览页的事件窗口，最近 20 条；要翻更早的走 /api/v1/events（可传 limit）
             "events": repo.list_events(limit=OVERVIEW_EVENT_LIMIT),
@@ -1044,8 +1058,9 @@ def register(app: FastAPI) -> None:
         config = repo.get_settings()
         now_ts = dt.datetime.now(_timezone(config.get("timezone") or "Asia/Shanghai")).timestamp()
         books = dns.record_books()
+        servers_map = {int(s["id"]): s for s in repo.list_servers()}
         return {
-            "items": [_group_payload(g, config, now_ts, None, books) for g in repo.list_groups()]
+            "items": [_group_payload(g, config, now_ts, None, books, servers_map) for g in repo.list_groups()]
         }
 
     @app.post("/api/v1/groups")
@@ -1307,6 +1322,15 @@ def register(app: FastAPI) -> None:
                 "headers_configured": bool(config.get("notify_wh_headers")),
                 "body": config.get("notify_wh_body") or "",
             },
+            "bark": {
+                "enabled": config.get("notify_bark_enabled") == "1",
+                "server": config.get("notify_bark_server") or "https://api.day.app",
+                "key_configured": bool(config.get("notify_bark_key")),
+                "group": config.get("notify_bark_group") or settings.BRAND,
+                "sound": config.get("notify_bark_sound") or "",
+                "level": config.get("notify_bark_level") or "auto",
+                "icon": config.get("notify_bark_icon") or "",
+            },
             "channels": notify.enabled_channels(config),
             "sdk_ready": aliyun.sdk_ready(),
             "dry_run": settings.DRY_RUN,
@@ -1485,6 +1509,37 @@ def register(app: FastAPI) -> None:
             if wh.get("headers"):
                 updates["notify_wh_headers"] = str(wh["headers"])
 
+        bark = payload.get("bark") or {}
+        if bark:
+            put_bool("notify_bark_enabled", bark.get("enabled"))
+            if bark.get("server") is not None:
+                srv_val = str(bark.get("server") or "").strip().rstrip("/")
+                if srv_val and not srv_val.startswith(("http://", "https://")):
+                    raise ValueError("Bark 服务端地址必须以 http:// 或 https:// 开头")
+                updates["notify_bark_server"] = srv_val or "https://api.day.app"
+            put_str("notify_bark_group", bark.get("group"))
+            put_str("notify_bark_sound", bark.get("sound"))
+            if bark.get("level") is not None:
+                lvl = str(bark.get("level") or "auto").strip()
+                if lvl not in ("active", "timeSensitive", "passive", "critical", "auto"):
+                    raise ValueError("Bark 通知级别不支持")
+                updates["notify_bark_level"] = lvl
+            if bark.get("icon") is not None:
+                icon_val = str(bark.get("icon") or "").strip()
+                if icon_val and not icon_val.startswith(("http://", "https://")):
+                    raise ValueError("Bark 图标地址必须以 http:// 或 https:// 开头")
+                updates["notify_bark_icon"] = icon_val
+            if bark.get("key"):
+                srv_parsed, key_parsed = notify.parse_bark_target(
+                    updates.get("notify_bark_server") or str(bark.get("server") or ""),
+                    str(bark["key"]),
+                )
+                if not key_parsed:
+                    raise ValueError("Bark Device Key 格式不正确")
+                updates["notify_bark_key"] = key_parsed
+                if str(bark["key"]).strip().startswith(("http://", "https://")):
+                    updates["notify_bark_server"] = srv_parsed
+
         bumped_epoch: int | None = None
         new_session_user: str | None = None
         new_username = str(payload.get("new_username") or "").strip()
@@ -1551,7 +1606,7 @@ def register(app: FastAPI) -> None:
                 "detail": notify.safe_error(result.detail, config),
             }
 
-        if channel not in ("telegram", "email", "webhook"):
+        if channel not in ("telegram", "email", "webhook", "bark"):
             raise ValueError("未知渠道")
         message = notify.Message(
             kind="test",

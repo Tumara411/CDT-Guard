@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import AsyncIterator
 
 from fastapi import FastAPI, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -65,6 +66,9 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    # 启用 GZip 压缩：静态 JS/CSS 与 /api/v1/overview 响应体积直降约 70%
+    app.add_middleware(GZipMiddleware, minimum_size=500)
+
     @app.middleware("http")
     async def _security_headers(request: Request, call_next):  # noqa: ANN001, ANN202
         response = await call_next(request)
@@ -72,6 +76,12 @@ def create_app() -> FastAPI:
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "same-origin")
         response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        path = request.url.path
+        if path.startswith("/assets/"):
+            # Vite 内容哈希产物不可变，开启强缓存实现二次打开 0ms 网络延迟
+            response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+        elif "text/html" in (response.headers.get("content-type") or ""):
+            response.headers.setdefault("Cache-Control", "no-cache")
         return response
 
     api.register(app)
