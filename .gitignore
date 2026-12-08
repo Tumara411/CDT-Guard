@@ -10,8 +10,6 @@ master.key
 app/static/
 web/node_modules/
 web/dist/
-web-glass/node_modules/
-web-glass/dist/
 .env
 *.log
 .DS_Store
@@ -20,9 +18,8 @@ web-glass/dist/
 test-data/
 test-smoke/
 
-# 截图回归跑出来的图不进货：仓库里只留 README 用的首页和通知示例
+# 仅保留 README 使用的精选「墨池 · Claude」深浅示例图
 docs/screenshots/*
-!docs/screenshots/02-dashboard.png
-!docs/screenshots/03-dashboard-dark.png
-!docs/screenshots/*-mobile-*.png
-!docs/screenshots/*-notify-*.png
+!docs/screenshots/dashboard-*.png
+!docs/screenshots/traffic-history-*.png
+!docs/screenshots/notify-showcase-*.png
