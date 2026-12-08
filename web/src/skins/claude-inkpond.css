@@ -1,0 +1,1383 @@
+/* ============================================================================
+   CDT-Management · Claude / Inkpond（墨池 · 锦鲤）编辑式设计系统
+   ----------------------------------------------------------------------------
+   灵感源自 Anthropic Claude 与 Inkpond（锦鲤）极简暖纸/深咖排版美学：
+   - 浅色：温润宣纸 #f5f4f1 + 象牙纸卡 #fdfcfa + 细发丝描边
+   - 深色：暖咖炭黑 #1a1917 + 沉稳墨卡 #232120 + 暖白发丝边
+   - 强调：克制陶土橙 #c8623f / #e08b6e + 鼠尾草绿 + 岩板蓝 + 赭石琥珀
+   - 数据：等宽对齐数字（.tnum）+ 克制排版留白，去除浮夸霓虹与厚重渐变
+   ========================================================================== */
+
+:root {
+  font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI',
+    Roboto, 'Helvetica Neue', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  font-feature-settings: 'palt';
+  --mono: 'Geist Mono', 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas,
+    'PingFang SC', 'Microsoft YaHei', monospace;
+
+  /* 浅色 · 宣纸暖调 */
+  --bg: #f5f4f1;
+  --bg-sheen-1: transparent;
+  --bg-sheen-2: transparent;
+  --panel: #fdfcfa;
+  --panel-solid: #fdfcfa;
+  --panel-soft: #ebe8e2;
+  --panel-inset: rgba(38, 37, 35, 0.042);
+  --fill-subtle: #efece6;
+  --fill-field: #f6f4ef;
+  --popover: #fdfcfa;
+
+  /* 文字 */
+  --ink: #262523;
+  --ink-soft: #43403c;
+  --muted: #68635c;
+  --muted-soft: #8a847c;
+
+  /* 发丝描边 */
+  --line: rgba(38, 37, 35, 0.11);
+  --line-strong: rgba(38, 37, 35, 0.2);
+  --ring: #a39e96;
+  --hairline: transparent;
+
+  /* 主色 · Claude / 锦鲤陶土橙 */
+  --accent: #c8623f;
+  --accent-2: #b84a32;
+  --accent-grad: linear-gradient(180deg, #cf6a47 0%, #bc5634 100%);
+  --accent-soft: rgba(200, 98, 63, 0.11);
+  --accent-ring: rgba(200, 98, 63, 0.28);
+
+  /* 克制语义色（Inkpond 调色盘） */
+  --green: #5f8a52;
+  --green-soft: rgba(95, 138, 82, 0.12);
+  --blue: #4f7ea6;
+  --blue-soft: rgba(79, 126, 166, 0.12);
+  --red: #b84a32;
+  --red-soft: rgba(184, 74, 50, 0.11);
+  --amber: #8a5f14;
+  --amber-soft: rgba(138, 95, 20, 0.12);
+  --violet: #8a74b0;
+  --violet-soft: rgba(138, 116, 176, 0.12);
+
+  /* 圆角（与 Inkpond --radius: 0.75rem 对齐） */
+  --radius-xl: 18px;
+  --radius-lg: 16px;
+  --radius-md: 10px;
+  --radius-sm: 8px;
+
+  /* 轻描淡写阴影：靠纸面色阶与细边建立层次，不靠大黑影 */
+  --shadow-1: 0 1px 2px rgba(38, 37, 35, 0.045);
+  --shadow-2: 0 1px 2px rgba(38, 37, 35, 0.05), 0 4px 12px -6px rgba(38, 37, 35, 0.08);
+  --shadow-3: 0 2px 6px rgba(38, 37, 35, 0.06), 0 12px 28px -14px rgba(38, 37, 35, 0.14);
+  --shadow-pop: 0 10px 30px -10px rgba(38, 37, 35, 0.2), 0 2px 8px rgba(38, 37, 35, 0.08);
+}
+
+/* 深色 · 暖咖炭黑（Inkpond Dark） */
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #1a1917;
+  --bg-sheen-1: transparent;
+  --bg-sheen-2: transparent;
+  --panel: #232120;
+  --panel-solid: #232120;
+  --panel-soft: #2f2d2a;
+  --panel-inset: rgba(255, 247, 240, 0.045);
+  --fill-subtle: #2b2926;
+  --fill-field: #292724;
+  --popover: #2a2826;
+
+  --ink: #f2ece5;
+  --ink-soft: #d6cfc6;
+  --muted: #a8a198;
+  --muted-soft: #7d776f;
+
+  --line: rgba(255, 247, 240, 0.1);
+  --line-strong: rgba(255, 247, 240, 0.18);
+  --ring: #7a746d;
+  --hairline: transparent;
+
+  --accent: #e08b6e;
+  --accent-2: #e58a6c;
+  --accent-grad: linear-gradient(180deg, #e59377 0%, #d87f61 100%);
+  --accent-soft: rgba(224, 139, 110, 0.14);
+  --accent-ring: rgba(224, 139, 110, 0.3);
+
+  --green: #8db57c;
+  --green-soft: rgba(141, 181, 124, 0.14);
+  --blue: #8fb6d8;
+  --blue-soft: rgba(143, 182, 216, 0.14);
+  --red: #e58a6c;
+  --red-soft: rgba(229, 138, 108, 0.15);
+  --amber: #dcb062;
+  --amber-soft: rgba(220, 176, 98, 0.15);
+  --violet: #b7a5e0;
+  --violet-soft: rgba(183, 165, 224, 0.15);
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-2: 0 1px 2px rgba(0, 0, 0, 0.28), 0 6px 16px -8px rgba(0, 0, 0, 0.45);
+  --shadow-3: 0 4px 12px rgba(0, 0, 0, 0.35), 0 16px 36px -18px rgba(0, 0, 0, 0.6);
+  --shadow-pop: 0 16px 40px -12px rgba(0, 0, 0, 0.72), 0 2px 10px rgba(0, 0, 0, 0.4);
+}
+
+/* 去除旧版环境光斑与噪声贴图，回归纯粹宣纸 / 暖咖底色 */
+body::before,
+body::after {
+  display: none;
+}
+
+body {
+  background: var(--bg);
+  color: var(--ink);
+  transition: background-color 0.28s ease, color 0.28s ease;
+}
+
+.tnum {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  word-spacing: -0.15em;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  font-weight: 560;
+  letter-spacing: -0.02em;
+}
+
+/* -------------------------------------------------------------- 顶栏外壳（Inkpond Full-Width Editorial） */
+
+.app-shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+.sidebar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  height: auto;
+  width: 100%;
+  align-self: stretch;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px max(16px, calc((100% - 1320px) / 2 + 24px));
+  border-right: 0;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg) 86%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.sidebar::after {
+  display: none;
+}
+
+.sidebar .brand {
+  margin: 0 8px 0 0;
+  padding: 4px 8px 4px 4px;
+  gap: 9px;
+  flex-shrink: 0;
+  border-radius: 10px;
+}
+
+.sidebar .brand:hover {
+  background: var(--panel-inset);
+}
+
+.brand-mark {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--ink);
+}
+
+:root[data-theme='dark'] .brand-mark {
+  background: transparent;
+  box-shadow: none;
+}
+
+.brand-text strong {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+/* 顶栏中间导航：清爽横向分组药丸 */
+.sidebar .nav-list {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.sidebar .nav-list::-webkit-scrollbar {
+  display: none;
+}
+
+.sidebar .nav-group {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 2px;
+}
+
+.sidebar .nav-group + .nav-group {
+  margin-left: 6px;
+  padding-left: 8px;
+  border-left: 1px solid var(--line);
+}
+
+.sidebar .nav-label {
+  display: none;
+}
+
+.nav-item {
+  width: auto;
+  flex-shrink: 0;
+  padding: 6px 11px;
+  gap: 6px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+  border: 1px solid transparent;
+  transition:
+    background 150ms ease,
+    color 150ms ease,
+    border-color 150ms ease;
+}
+
+.nav-list .nav-item svg,
+.nav-item svg {
+  color: currentColor;
+  opacity: 0.72;
+}
+
+.nav-item.nav-tone-keepalive svg,
+.nav-item.nav-tone-balance svg {
+  color: currentColor;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .nav-item:hover:not(.on) {
+    background: var(--panel-soft);
+    color: var(--ink);
+  }
+
+  :root[data-theme='dark'] .nav-item:hover:not(.on) {
+    background: var(--panel-soft);
+    color: var(--ink);
+  }
+
+  .nav-item:hover svg {
+    opacity: 1;
+  }
+}
+
+/* 选中项：Claude / Inkpond 暖纸浮起胶囊 + 陶土橙微点缀 */
+.nav-item.on {
+  background: var(--panel-solid);
+  color: var(--ink);
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-1);
+}
+
+:root[data-theme='dark'] .nav-item.on {
+  background: var(--panel-soft);
+  color: var(--ink);
+  border-color: var(--line-strong);
+}
+
+.nav-item.on svg {
+  color: var(--accent);
+  opacity: 1;
+}
+
+.nav-count {
+  min-width: 19px;
+  padding: 0 5px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 17px;
+  background: var(--panel-soft);
+  color: var(--muted);
+}
+
+.nav-item.on .nav-count {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+:root[data-theme='dark'] .nav-item.on .nav-count {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* 顶栏右侧工具区：与 Inkpond 一致的幽灵圆钮 + 细竖分割线 + 下拉弹层 */
+.sidebar-foot {
+  margin-top: 0;
+  margin-left: auto;
+  padding-top: 0;
+  border-top: 0;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.sidebar-foot .meta {
+  display: none;
+}
+
+.header-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--line);
+  margin: 0 4px;
+  flex-shrink: 0;
+}
+
+.header-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 32px;
+  min-width: 32px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.header-icon-btn:hover {
+  background: var(--panel-soft);
+  color: var(--ink);
+}
+
+.header-icon-btn.is-active {
+  background: var(--panel-solid);
+  border-color: var(--line-strong);
+  color: var(--ink);
+  box-shadow: var(--shadow-1);
+}
+
+.header-icon-btn.icon-only {
+  width: 32px;
+  padding: 0;
+}
+
+.header-menu-wrap {
+  position: relative;
+}
+
+/* Inkpond 同款圆角深/浅浮层下拉菜单（锦鲤/收起、浅色/深色/跟随系统） */
+.ink-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  min-width: 152px;
+  padding: 6px;
+  border-radius: 14px;
+  border: 1px solid var(--line-strong);
+  background: var(--popover);
+  box-shadow: var(--shadow-pop);
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: ink-menu-in 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes ink-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.96);
+  }
+}
+
+.ink-popover-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-soft);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.ink-popover-item:hover {
+  background: var(--panel-soft);
+  color: var(--ink);
+}
+
+.ink-popover-item.is-selected {
+  background: var(--panel-soft);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+.ink-popover-item .check {
+  margin-left: auto;
+  color: var(--accent);
+}
+
+/* -------------------------------------------------------------- 主内容区 */
+
+.main-area {
+  width: 100%;
+  max-width: 1320px;
+  margin-inline: auto;
+  padding: 20px 24px 64px;
+  min-width: 0;
+  flex: 1;
+}
+
+.main-area.is-dashboard {
+  padding-top: 0;
+}
+
+/* -------------------------------------------------------------- 墨池锦鲤 Hero 遥测带（Inkpond 核心视觉） */
+
+.ink-hero-bleed {
+  position: relative;
+  isolation: isolate;
+  width: 100vw;
+  margin-left: calc(50% - 50vw);
+  overflow: hidden;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 24px;
+}
+
+.koi-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 0;
+  -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 88px), transparent 100%);
+  mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 88px), transparent 100%);
+}
+
+.ink-hero-inner {
+  position: relative;
+  z-index: 1;
+  max-width: 1320px;
+  margin-inline: auto;
+  padding: 22px 24px 28px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 310px;
+  gap: 28px 44px;
+  align-items: center;
+}
+
+/* 前景文字微弱光晕，确保压过游动的锦鲤时依然清晰锐利 */
+.ink-hero-text {
+  text-shadow:
+    0 0 4px var(--bg),
+    0 0 12px var(--bg),
+    0 0 22px var(--bg);
+}
+
+.ink-hero-left {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.ink-status-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+
+.ink-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 29px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: color-mix(in srgb, var(--panel-solid) 84%, transparent);
+  box-shadow: var(--shadow-1);
+  font-size: 12.5px;
+  color: var(--ink);
+  cursor: pointer;
+  transition: border-color 150ms ease;
+}
+
+.ink-live-pill:hover {
+  border-color: var(--ring);
+}
+
+.ink-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--green);
+  flex-shrink: 0;
+}
+
+.ink-live-dot.has-warn {
+  background: var(--red);
+}
+
+.ink-live-muted {
+  color: var(--muted);
+}
+
+.ink-live-hot {
+  color: var(--red);
+  font-weight: 500;
+}
+
+.ink-top-highlight {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--muted);
+  background: transparent;
+  border: 0;
+  padding: 2px 0;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.ink-top-highlight strong {
+  color: var(--ink);
+  font-weight: 550;
+}
+
+.ink-top-highlight:hover strong {
+  color: var(--accent);
+}
+
+/* 双超大等宽主指标（对齐 Inkpond 实时下行/上行 48px 气质） */
+.ink-hero-kpis {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 20px 48px;
+}
+
+.ink-kpi-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ink-kpi-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.ink-kpi-label .arrow-rx {
+  color: var(--blue);
+}
+
+.ink-kpi-label .arrow-tx {
+  color: var(--accent);
+}
+
+.ink-kpi-value {
+  font-size: clamp(32px, 4.1vw, 46px);
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: -0.03em;
+  color: var(--ink);
+}
+
+.ink-kpi-value small {
+  font-size: 0.44em;
+  font-weight: 400;
+  color: var(--muted);
+  margin-left: 5px;
+  letter-spacing: 0;
+}
+
+/* 双线面积图（实线岩板蓝 + 虚线陶土橙，完全复刻 Inkpond 曲线神韵） */
+.ink-spark-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ink-spark-svg {
+  width: 100%;
+  height: 54px;
+  display: block;
+  overflow: visible;
+}
+
+.ink-spark-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 11px;
+  color: var(--muted-soft);
+}
+
+.ink-spark-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.ink-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ink-legend-line {
+  width: 12px;
+  height: 0;
+  border-top: 1.8px solid var(--blue);
+  display: inline-block;
+}
+
+.ink-legend-line.dashed {
+  border-top-style: dashed;
+  border-top-color: var(--accent);
+}
+
+/* 四列细竖线分割汇总 <dl>（对齐 Inkpond 今日流量 / 月均支出 / 剩余价值 / 最近到期） */
+.ink-summary {
+  margin: 0;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px 0;
+}
+
+.ink-summary-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-right: 16px;
+  background: transparent;
+  border: 0;
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+  border-radius: 8px;
+  transition: opacity 150ms ease;
+}
+
+.ink-summary-cell + .ink-summary-cell {
+  border-left: 1px solid var(--line);
+  padding-left: 18px;
+}
+
+.ink-summary-cell:hover dt {
+  color: var(--ink);
+}
+
+.ink-summary-cell dt {
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  transition: color 140ms ease;
+}
+
+.ink-summary-cell dd {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 550;
+  line-height: 1.25;
+  color: var(--ink);
+  letter-spacing: -0.015em;
+}
+
+.ink-summary-sub {
+  font-size: 11.5px;
+  color: var(--muted-soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ink-summary-sub.is-warn {
+  color: var(--red);
+}
+
+.ink-hero-footnote {
+  font-size: 11px;
+  color: var(--muted-soft);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* 右栏点阵地球 + 地域胶囊 */
+.ink-globe-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.ink-globe-stage {
+  width: 236px;
+  height: 236px;
+  display: grid;
+  place-items: center;
+}
+
+.ink-globe-canvas {
+  width: 236px;
+  height: 236px;
+  cursor: grab;
+  touch-action: none;
+}
+
+.ink-globe-canvas:active {
+  cursor: grabbing;
+}
+
+.ink-region-pills {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.ink-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel-solid) 88%, transparent);
+  color: var(--ink-soft);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: var(--shadow-1);
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+
+.ink-pill:hover {
+  border-color: var(--ring);
+  color: var(--ink);
+}
+
+.ink-pill.is-active {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--panel-solid);
+}
+
+.ink-pill em {
+  font-style: normal;
+  font-size: 11px;
+  opacity: 0.72;
+}
+
+.ink-pill-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--muted-soft);
+}
+
+.ink-pill-dot.is-live {
+  background: var(--green);
+}
+
+.ink-pill.is-active .ink-pill-dot.is-live {
+  background: var(--accent);
+}
+
+/* -------------------------------------------------------------- 页面标题与区块标题 */
+
+.page-head {
+  align-items: center;
+  margin-bottom: 18px;
+}
+
+.page-head > div:first-child {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.page-head .page-actions {
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+}
+
+button:focus:not(:focus-visible) {
+  outline: none;
+}
+
+/* 消除原生 <select> 箭头冲突，悬停/聚焦保留自定义下拉箭头 */
+select.select {
+  appearance: none !important;
+  -webkit-appearance: none !important;
+  -moz-appearance: none !important;
+}
+
+select.select::-ms-expand {
+  display: none;
+}
+
+select.select:hover:not(:disabled),
+select.select:focus {
+  background-color: var(--panel-solid);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2368635c' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 11px center;
+  background-size: 12px;
+}
+
+:root[data-theme='dark'] select.select:hover:not(:disabled),
+:root[data-theme='dark'] select.select:focus {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23a8a198' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+}
+
+/* DNS 卡片放宽最小列宽，防止较长域名过早截断 */
+.dns-grid {
+  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+}
+
+/* 设置页吸底保存条紧贴视口底部并遮蔽下方透字 */
+.settings-actions {
+  bottom: 0;
+  border-radius: 12px 12px 0 0;
+  box-shadow: 0 18px 0 0 var(--bg), var(--shadow-2);
+}
+
+.auth-foot {
+  text-wrap: balance;
+}
+
+.page-head h1 {
+  font-size: 22px;
+  font-weight: 580;
+  letter-spacing: -0.025em;
+  gap: 0;
+}
+
+/* 取消旧版绿色发光竖条，保持 Claude 干净排版标题 */
+.page-head h1::before {
+  display: none;
+}
+
+.section-head h2 {
+  font-size: 15px;
+  font-weight: 580;
+  color: var(--ink);
+}
+
+.section-head h2:not(:has(svg))::before {
+  width: 5px;
+  height: 5px;
+  background: var(--accent);
+  opacity: 0.85;
+}
+
+/* -------------------------------------------------------------- 卡片与表格 */
+
+.card,
+.stat {
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--line);
+  background: var(--panel-solid);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: var(--shadow-1);
+}
+
+.card::before,
+.stat::before,
+.modal::before {
+  display: none;
+}
+
+.stat:hover,
+.server-card:hover {
+  transform: none;
+  border-color: var(--ring);
+  box-shadow: var(--shadow-2);
+}
+
+.stat .value {
+  font-family: var(--mono);
+  font-weight: 550;
+}
+
+.inst-table th {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--muted);
+  background: transparent;
+}
+
+.inst-table td {
+  border-top: 1px solid var(--line);
+}
+
+.inst-table .inst-cost,
+.meter-labels,
+.ring-text,
+.event-time,
+.event-progress-time {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.addr-chip,
+.dns-chip,
+.inst-id {
+  font-family: var(--mono);
+  background: var(--fill-subtle);
+  border-color: var(--line);
+}
+
+/* -------------------------------------------------------------- 按钮（克制陶土橙主按钮 + 暖纸次按钮） */
+
+.btn {
+  border-radius: var(--radius-md);
+  border-color: var(--line-strong);
+  background: var(--panel-solid);
+  color: var(--ink);
+  font-weight: 520;
+  box-shadow: var(--shadow-1);
+}
+
+.btn:hover:not(:disabled) {
+  transform: none;
+  border-color: var(--ring);
+  background: var(--fill-subtle);
+  box-shadow: var(--shadow-1);
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.btn.primary {
+  --btn-bg: var(--accent);
+  --btn-border: transparent;
+  background: var(--accent);
+  color: #fdfcfa;
+  box-shadow: var(--shadow-1);
+}
+
+.btn.primary::after {
+  display: none;
+}
+
+.btn.primary:hover:not(:disabled) {
+  background: var(--accent-2);
+  border-color: transparent;
+  box-shadow: var(--shadow-2);
+}
+
+:root[data-theme='dark'] .btn.primary:not(:disabled) {
+  background: var(--accent);
+  color: #1a1917;
+}
+
+:root[data-theme='dark'] .btn.primary:hover:not(:disabled) {
+  background: #e99a7e;
+  color: #1a1917;
+}
+
+.btn.ghost {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.btn.ghost:hover:not(:disabled) {
+  background: var(--panel-soft);
+  border-color: transparent;
+}
+
+/* -------------------------------------------------------------- 进度条 / 徽章 / 开关 / 分段 */
+
+.meter-track {
+  height: 6px;
+  background: var(--panel-soft);
+}
+
+.meter-fill {
+  background: var(--ink);
+}
+
+:root[data-theme='dark'] .meter-fill {
+  background: #ded7d0;
+}
+
+.meter-fill.warn {
+  background: var(--amber);
+}
+
+.meter-fill.danger {
+  background: var(--red);
+}
+
+.meter-mark {
+  background: var(--accent);
+  opacity: 0.85;
+}
+
+.badge {
+  padding: 2px 9px 2px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.55;
+  background: var(--panel-soft);
+  border-color: var(--line);
+}
+
+.ring .ring-bar,
+.ring.blue .ring-bar,
+.ring.violet .ring-bar {
+  filter: none;
+}
+
+.switch {
+  background: var(--panel-soft);
+  border-color: var(--line-strong);
+}
+
+.switch.on {
+  background: var(--accent);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.segmented {
+  background: var(--panel-soft);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 3px;
+}
+
+.segmented button {
+  border-radius: 7px;
+  font-weight: 500;
+}
+
+.segmented button.on {
+  background: var(--panel-solid);
+  color: var(--ink);
+  box-shadow: var(--shadow-1);
+}
+
+/* 当班标签与排班进度条 */
+.duty-tag {
+  background: var(--accent);
+  color: #fdfcfa;
+  box-shadow: none;
+}
+
+:root[data-theme='dark'] .duty-tag {
+  background: var(--accent);
+  color: #1a1917;
+}
+
+.duty-tag.duty-tag-balance {
+  background: var(--blue);
+  color: #fdfcfa;
+}
+
+:root[data-theme='dark'] .duty-tag.duty-tag-balance {
+  background: var(--blue);
+  color: #1a1917;
+}
+
+.timeline-seg.duty {
+  background: var(--accent);
+  box-shadow: none;
+}
+
+/* -------------------------------------------------------------- 设置页与二级标签 */
+
+.settings-nav {
+  background: var(--panel-soft);
+  border-color: var(--line);
+  border-radius: 12px;
+}
+
+.settings-nav button {
+  color: var(--muted);
+  border: 1px solid transparent;
+}
+
+.settings-nav button svg {
+  color: currentColor;
+}
+
+.settings-nav button.on {
+  background: var(--panel-solid);
+  color: var(--ink);
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-1);
+}
+
+.settings-nav button.on svg {
+  color: var(--accent);
+}
+
+:root[data-theme='dark'] .settings-nav button.on {
+  background: var(--panel-solid);
+  color: var(--ink);
+}
+
+.sub-tabs {
+  background: var(--panel-soft);
+  border-color: var(--line);
+}
+
+.sub-tabs button.on {
+  background: var(--panel-solid);
+  color: var(--ink);
+  box-shadow: var(--shadow-1);
+}
+
+:root[data-theme='dark'] .sub-tabs button.on {
+  background: var(--panel-solid);
+  color: var(--ink);
+}
+
+.tabs {
+  background: var(--panel-soft);
+}
+
+.tabs button.on::after {
+  background: var(--accent);
+}
+
+/* -------------------------------------------------------------- 登录 / 初始化页（支持暖纸浅色 & 暖咖深色） */
+
+:root[data-theme='dark'] .auth {
+  color-scheme: dark;
+  --bg: #1a1917;
+  --panel: #232120;
+  --panel-solid: #232120;
+  --panel-soft: #2f2d2a;
+  --panel-inset: rgba(255, 247, 240, 0.045);
+  --ink: #f2ece5;
+  --ink-soft: #d6cfc6;
+  --muted: #a8a198;
+  --muted-soft: #7d776f;
+  --line: rgba(255, 247, 240, 0.1);
+  --line-strong: rgba(255, 247, 240, 0.18);
+  --accent: #e08b6e;
+  --accent-2: #e58a6c;
+  --accent-soft: rgba(224, 139, 110, 0.14);
+  --accent-ring: rgba(224, 139, 110, 0.3);
+  background: var(--bg);
+}
+
+:root[data-theme='dark'] .auth .btn.primary:not(:disabled) {
+  color: #1a1917;
+}
+
+.auth::before {
+  background: radial-gradient(closest-side, var(--accent-soft), transparent 70%);
+}
+
+.auth::after {
+  background-image: radial-gradient(var(--line-strong) 1px, transparent 1px);
+  background-size: 24px 24px;
+  opacity: 0.45;
+}
+
+.auth-card {
+  border: 1px solid var(--line-strong);
+  background: var(--panel-solid);
+  box-shadow: var(--shadow-pop);
+}
+
+.auth-brand .brand-mark {
+  width: 38px;
+  height: 38px;
+}
+
+/* -------------------------------------------------------------- 页脚同步条（极简居中风格） */
+
+.ink-footer {
+  margin-top: 32px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  font-size: 12px;
+  color: var(--muted-soft);
+}
+
+.ink-footer-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+/* -------------------------------------------------------------- 响应式适配 */
+
+@media (max-width: 1040px) {
+  .ink-hero-inner {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 24px;
+  }
+
+  .ink-globe-wrap {
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+}
+
+@media (max-width: 960px) {
+  .sidebar {
+    flex-wrap: wrap;
+    padding: 9px 14px;
+    gap: 4px;
+  }
+
+  .sidebar .brand {
+    margin: 0;
+    padding: 2px 4px;
+    gap: 7px;
+  }
+
+  .sidebar .brand-text {
+    display: block;
+  }
+
+  .sidebar .brand-text strong {
+    font-size: 14px;
+  }
+
+  .sidebar .nav-list {
+    order: 3;
+    width: 100%;
+    padding-top: 8px;
+    border-top: 1px solid var(--line);
+    margin-top: 5px;
+  }
+
+  .sidebar .nav-group + .nav-group {
+    margin-left: 4px;
+    padding-left: 6px;
+  }
+
+  .sidebar-foot {
+    gap: 2px;
+    padding-left: 0;
+  }
+
+  .sidebar-foot .nav-item {
+    padding: 5px 7px;
+  }
+
+  .sidebar-foot .nav-text {
+    display: none;
+  }
+
+  .header-icon-btn.icon-only {
+    width: 29px;
+    height: 29px;
+  }
+
+  .header-divider {
+    margin: 0 2px;
+  }
+}
+
+@media (max-width: 700px) {
+  .page-head .page-actions {
+    flex-wrap: wrap;
+  }
+
+  .dns-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ink-hero-inner {
+    padding: 16px 14px 22px;
+  }
+
+  .ink-hero-kpis {
+    gap: 16px 28px;
+  }
+
+  .ink-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px 0;
+  }
+
+  .ink-summary-cell:nth-child(odd) {
+    border-left: 0;
+    padding-left: 0;
+    padding-right: 12px;
+  }
+
+  .ink-summary-cell:nth-child(even) {
+    border-left: 1px solid var(--line);
+    padding-left: 14px;
+    padding-right: 0;
+  }
+
+  .main-area {
+    padding: 16px 14px 56px;
+  }
+
+  .main-area.is-dashboard {
+    padding-top: 0;
+  }
+
+  .inst-table tbody tr.is-live {
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+    background: var(--panel-solid);
+  }
+}

@@ -1,16 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
+  Check,
+  EyeOff,
+  Fish,
   Gauge,
   Globe2,
   HeartPulse,
   LoaderCircle,
   LogOut,
+  Monitor,
+  Moon,
   RefreshCw,
   Repeat,
   Scale,
   Server as ServerIcon,
   Settings as SettingsIcon,
+  Sun,
   Zap,
 } from 'lucide-react'
 import { APIError, SLOW_TIMEOUT_MS, api, del, post, put } from './api'
@@ -23,7 +29,9 @@ import type {
   Server,
   Settings,
   ShiftGroup,
+  ThemeMode,
 } from './types'
+import type { SceneMode } from './components/KoiPondCanvas'
 import Auth from './components/Auth'
 import DashboardView from './components/DashboardView'
 import KeepaliveView from './components/KeepaliveView'
@@ -198,6 +206,15 @@ export default function App() {
   const [busyKeepalive, setBusyKeepalive] = useState<number | null>(null)
   // 轮询连续失败两轮以上才置 true：偶发一次抖动静默跳过，别每分钟弹一次提示
   const [stale, setStale] = useState(false)
+  const [scene, setScene] = useState<SceneMode>(() => {
+    try {
+      return localStorage.getItem('cdt_scene') === 'off' ? 'off' : 'koi'
+    } catch {
+      return 'koi'
+    }
+  })
+  const [openMenu, setOpenMenu] = useState<'scene' | 'theme' | null>(null)
+  const menuRef = useRef<HTMLDivElement | null>(null)
   const polling = useRef<number | null>(null)
   const pollingBusy = useRef(false)
   const failedRounds = useRef(0)
@@ -255,17 +272,64 @@ export default function App() {
     if (overview) syncClock(overview)
   }, [overview])
 
-  // 外观：主题是后端存的设置，不是浏览器偏好。登录页 / 引导页固定浅色，
-  // 登录进来拿到 settings 之后才切到用户选的那一档。
+  // 外观：主题存后端；登录/引导页沿用后端首屏注入的 __BOOT_THEME__，消除闪屏。
   useEffect(() => {
     if (phase === 'loading') return
-    const mode = phase === 'ready' ? settings?.theme : 'light'
+    const bootTheme = (window as unknown as { __BOOT_THEME__?: string | null }).__BOOT_THEME__
+    const fallbackTheme: ThemeMode =
+      bootTheme === 'dark' || bootTheme === 'light' || bootTheme === 'system'
+        ? bootTheme
+        : 'system'
+    const mode: ThemeMode = phase === 'ready' ? (settings?.theme ?? 'system') : fallbackTheme
     applyTheme(mode)
     if (phase === 'ready' && settings?.skin) applySkin(settings.skin)
-    // 只有「跟随系统」才订阅系统深浅变化；选死浅色 / 深色时系统怎么变都不动
     if (mode !== 'system') return
     return watchSystemTheme((resolved) => applyTheme(resolved))
   }, [phase, settings?.theme, settings?.skin])
+
+  // 顶部锦鲤/主题弹层：点击外部或按 Esc 自动收起
+  useEffect(() => {
+    if (!openMenu) return
+    const onDown = (event: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+        setOpenMenu(null)
+      }
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpenMenu(null)
+    }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [openMenu])
+
+  function selectScene(next: SceneMode) {
+    setScene(next)
+    setOpenMenu(null)
+    try {
+      localStorage.setItem('cdt_scene', next)
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async function selectTheme(next: ThemeMode) {
+    setOpenMenu(null)
+    applyTheme(next)
+    if (settings) {
+      const updated = { ...settings, theme: next }
+      settingsRef.current = updated
+      setSettings(updated)
+      try {
+        await post('/api/v1/settings', { theme: next })
+      } catch {
+        /* 仅影响持久化，前端已即时生效 */
+      }
+    }
+  }
 
   // 离开设置页就清掉草稿标记：拦截只管「离开时」，出去之后不该残留到下次进来
   useEffect(() => {
@@ -703,6 +767,7 @@ export default function App() {
 
   /** 站内跳转统一入口：离开设置页时才有拦截，进设置页不拦 */
   function goTo(next: View) {
+    ;(document.activeElement as HTMLElement | null)?.blur?.()
     if (next === view) {
       // 已经在这一页：再点一次当「回到顶部」，长页面滑到底不用手动滚回去
       window.scrollTo({ top: 0, left: 0, behavior: 'auto' })
@@ -815,7 +880,18 @@ export default function App() {
           onClick={() => goTo('dashboard')}
         >
           <div className="brand-mark">
-            <Repeat size={18} />
+            <svg width="24" height="24" viewBox="0 0 28 28" aria-hidden="true">
+              <rect x="2" y="11" width="4" height="4" rx="1" fill="currentColor" opacity="0.45" />
+              <rect x="7" y="7" width="4" height="4" rx="1" fill="currentColor" opacity="0.72" />
+              <rect x="7" y="12" width="4" height="4" rx="1" fill="currentColor" opacity="0.88" />
+              <rect x="7" y="17" width="4" height="4" rx="1" fill="currentColor" opacity="0.58" />
+              <rect x="12" y="7" width="4" height="4" rx="1" fill="var(--accent)" />
+              <rect x="12" y="12" width="4" height="4" rx="1" fill="var(--accent)" />
+              <rect x="12" y="17" width="4" height="4" rx="1" fill="currentColor" opacity="0.85" />
+              <rect x="17" y="10" width="4" height="4" rx="1" fill="var(--accent)" opacity="0.92" />
+              <rect x="17" y="15" width="4" height="4" rx="1" fill="currentColor" opacity="0.7" />
+              <rect x="22" y="12" width="3.5" height="3.5" rx="1" fill="var(--accent)" opacity="0.75" />
+            </svg>
           </div>
           <div className="brand-text">
             <strong>{overview.brand}</strong>
@@ -833,15 +909,106 @@ export default function App() {
           </div>
         </nav>
 
-        <div className="sidebar-foot">
+        <div className="sidebar-foot" ref={menuRef}>
+          <div className="header-menu-wrap">
+            <button
+              type="button"
+              className={`header-icon-btn icon-only${openMenu === 'scene' ? ' is-active' : ''}`}
+              title="背景氛围：锦鲤 / 收起"
+              aria-label="背景氛围"
+              onClick={() => setOpenMenu((cur) => (cur === 'scene' ? null : 'scene'))}
+            >
+              {scene === 'koi' ? <Fish size={15} /> : <EyeOff size={15} />}
+            </button>
+            {openMenu === 'scene' && (
+              <div className="ink-popover" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`ink-popover-item${scene === 'koi' ? ' is-selected' : ''}`}
+                  onClick={() => selectScene('koi')}
+                >
+                  <Fish size={14} />
+                  <span>锦鲤</span>
+                  {scene === 'koi' && <Check size={14} className="check" />}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`ink-popover-item${scene === 'off' ? ' is-selected' : ''}`}
+                  onClick={() => selectScene('off')}
+                >
+                  <EyeOff size={14} />
+                  <span>收起</span>
+                  {scene === 'off' && <Check size={14} className="check" />}
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="header-menu-wrap">
+            <button
+              type="button"
+              className={`header-icon-btn icon-only${openMenu === 'theme' ? ' is-active' : ''}`}
+              title="切换浅色 / 深色 / 跟随系统"
+              aria-label="深浅模式"
+              onClick={() => setOpenMenu((cur) => (cur === 'theme' ? null : 'theme'))}
+            >
+              {settings.theme === 'dark' ? (
+                <Moon size={15} />
+              ) : settings.theme === 'light' ? (
+                <Sun size={15} />
+              ) : (
+                <Monitor size={15} />
+              )}
+            </button>
+            {openMenu === 'theme' && (
+              <div className="ink-popover" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`ink-popover-item${settings.theme === 'light' ? ' is-selected' : ''}`}
+                  onClick={() => void selectTheme('light')}
+                >
+                  <Sun size={14} />
+                  <span>浅色</span>
+                  {settings.theme === 'light' && <Check size={14} className="check" />}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`ink-popover-item${settings.theme === 'dark' ? ' is-selected' : ''}`}
+                  onClick={() => void selectTheme('dark')}
+                >
+                  <Moon size={14} />
+                  <span>深色</span>
+                  {settings.theme === 'dark' && <Check size={14} className="check" />}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`ink-popover-item${settings.theme === 'system' ? ' is-selected' : ''}`}
+                  onClick={() => void selectTheme('system')}
+                >
+                  <Monitor size={14} />
+                  <span>跟随系统</span>
+                  {settings.theme === 'system' && <Check size={14} className="check" />}
+                </button>
+              </div>
+            )}
+          </div>
+
+          <span className="header-divider" aria-hidden="true" />
+
           <button
             className={`nav-item${view === 'settings' ? ' on' : ''}`}
+            title="系统设置"
             onClick={() => goTo('settings')}
           >
             <SettingsIcon size={15} />
             <span className="nav-text">设置</span>
           </button>
-          <button className="nav-item" onClick={logout}>
+          <button className="nav-item" title="退出登录" onClick={logout}>
             <LogOut size={15} />
             <span className="nav-text">退出</span>
           </button>
@@ -851,10 +1018,11 @@ export default function App() {
         </div>
       </aside>
 
-      <main className="main-area">
+      <main className={`main-area${view === 'dashboard' ? ' is-dashboard' : ''}`}>
         {view === 'dashboard' && (
           <DashboardView
             overview={overview}
+            scene={scene}
             onNavigate={goTo}
           />
         )}
@@ -953,34 +1121,32 @@ export default function App() {
           />
         )}
 
-        <div
-          style={{
-            marginTop: 28,
-            display: 'flex',
-            alignItems: 'center',
-            gap: 10,
-            fontSize: 12,
-            color: 'var(--muted-soft)',
-          }}
-        >
-          <button className="btn ghost sm" onClick={reconcile} disabled={reconciling}>
-            {reconciling ? <LoaderCircle size={12} className="spin" /> : <RefreshCw size={12} />} 立即同步
-          </button>
-          {stale && (
-            <Badge tone="amber" dot>
-              连不上后端，数据可能已过期
-            </Badge>
-          )}
-          <span>
-            {`同步间隔 ${settings.reconcile_interval} 秒${
-              Number(settings.reconcile_offset) > 0
-                ? `（第 ${settings.reconcile_offset} 秒）`
-                : ''
-            } · ${overview.timezone}`}
-          </span>
-          {!settings.sdk_ready && <Badge tone="amber">阿里云 SDK 未就绪</Badge>}
-          {settings.dry_run && <Badge tone="amber">DRY RUN</Badge>}
-        </div>
+        <footer className="ink-footer">
+          <div className="ink-footer-group">
+            <button className="btn ghost sm" onClick={reconcile} disabled={reconciling}>
+              {reconciling ? <LoaderCircle size={12} className="spin" /> : <RefreshCw size={12} />} 立即同步
+            </button>
+            {stale && (
+              <Badge tone="amber" dot>
+                连不上后端，数据可能已过期
+              </Badge>
+            )}
+            <span className="tnum">
+              {`同步间隔 ${settings.reconcile_interval}s${
+                Number(settings.reconcile_offset) > 0
+                  ? `（第 ${settings.reconcile_offset}s）`
+                  : ''
+              } · ${overview.timezone}`}
+            </span>
+          </div>
+          <div className="ink-footer-group tnum">
+            {!settings.sdk_ready && <Badge tone="amber">阿里云 SDK 未就绪</Badge>}
+            {settings.dry_run && <Badge tone="amber">DRY RUN</Badge>}
+            <span>{overview.brand}</span>
+            <span>·</span>
+            <span>v{overview.version}</span>
+          </div>
+        </footer>
       </main>
 
       {serverDialog.open && (

@@ -1,6 +1,8 @@
 import {
   Activity,
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   CheckCircle2,
   ChevronDown,
   Cloud,
@@ -16,15 +18,18 @@ import {
   ShieldAlert,
   UserMinus,
   UserPlus,
+  X,
   XCircle,
   Zap,
 } from 'lucide-react'
-import { useState } from 'react'
-import type { EventItem, Overview } from '../types'
+import { useMemo, useState } from 'react'
+import type { EventItem, Overview, Server } from '../types'
 import { clockText, timeAgo } from '../time'
-import { regionLabel } from '../regions'
+import { poolOf, regionLabel } from '../regions'
 import { ownerBase, ownerIcon, ownerLabel } from '../owners'
-import { Badge, Empty, Meter, OwnerIcon, Ring, money, statusLabel, statusTone } from './ui'
+import { Badge, Empty, Meter, OwnerIcon, money, statusLabel, statusTone } from './ui'
+import KoiPondCanvas, { type SceneMode } from './KoiPondCanvas'
+import RegionGlobe from './RegionGlobe'
 
 const EVENT_ICON: Record<string, typeof Info> = {
   shift_done: Zap,
@@ -40,7 +45,6 @@ const EVENT_ICON: Record<string, typeof Info> = {
   daily_report: Gauge,
   stop: CloudOff,
   start: Cloud,
-  // 流量均衡的四类结论：正常轮换用天平，转移/异常/熔断沿用换班同族的告警形状
   balance_switch: Scale,
   balance_done: Scale,
   balance_manual: Scale,
@@ -51,181 +55,459 @@ const EVENT_ICON: Record<string, typeof Info> = {
   balance_error: AlertTriangle,
   balance_breaker: ShieldAlert,
   balance_dissolve: UserMinus,
-  // 单机保活的窗口相关事件：暂停 / 恢复 / 计划内拉起，图标要与「抢占恢复」区分开
   keepalive_pause: CloudOff,
   keepalive_resume: Cloud,
   keepalive_quiet: Cloud,
   keepalive_rest_error: AlertTriangle,
-  // 巡检 / 费用这类「读不到数据但系统还在跑」的事件拿 warning 当形状，颜色看 level。
-  // 以前没有这条映射，会落到 Info 的圆圈图标，和 kind=error 的旧事件长得不一样。
   warning: AlertTriangle,
 }
 
 /** 事件列表默认露这么多条，点一次「显示更多事件」再加这么多（后端最多给 20 条） */
 const RECENT_EVENT_PAGE = 8
 
+function normalizeRegionPrefix(regionId: string): string {
+  const raw = (regionId || '').trim()
+  if (!raw) return 'cn-hongkong'
+  if (raw.startsWith('cn-hongkong')) return 'cn-hongkong'
+  return raw
+}
+
+/** 生成平滑贝塞尔路径（用于 Inkpond 风格双线面积曲线） */
+function smoothPath(points: { x: number; y: number }[]): string {
+  if (points.length === 0) return ''
+  if (points.length === 1) return `M ${points[0].x} ${points[0].y}`
+  let d = `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`
+  for (let i = 0; i < points.length - 1; i++) {
+    const p0 = points[Math.max(0, i - 1)]
+    const p1 = points[i]
+    const p2 = points[i + 1]
+    const p3 = points[Math.min(points.length - 1, i + 2)]
+    const cp1x = p1.x + (p2.x - p0.x) / 6
+    const cp1y = p1.y + (p2.y - p0.y) / 6
+    const cp2x = p2.x - (p3.x - p1.x) / 6
+    const cp2y = p2.y - (p3.y - p1.y) / 6
+    d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`
+  }
+  return d
+}
+
+function TrafficSparkline({ servers }: { servers: Server[] }) {
+  const { usagePath, areaPath, thresholdPath } = useMemo(() => {
+    const W = 600
+    const H = 54
+    const padTop = 8
+    const padBottom = 6
+    const usableH = H - padTop - padBottom
+
+    // 把各台实例的用量占比与停机阈值占比铺成平滑样本点（不足时柔和插值）
+    const samples = servers.map((s) => {
+      const base = s.quota_gb > 0 ? s.quota_gb : poolOf(s.region_id).quota
+      const usedPct = s.traffic_used === null ? 0 : Math.min(100, Math.max(0, (s.traffic_used / base) * 100))
+      const thrPct = Math.min(100, Math.max(10, (s.threshold_gb / base) * 100))
+      return { usedPct, thrPct }
+    })
+
+    const count = 18
+    const usagePts: { x: number; y: number }[] = []
+    const thrPts: { x: number; y: number }[] = []
+
+    for (let i = 0; i < count; i++) {
+      const x = (i / (count - 1)) * W
+      let u = 18 + Math.sin(i * 0.55) * 6 + Math.cos(i * 0.28) * 4
+      let t = 88
+      if (samples.length === 1) {
+        const baseU = samples[0].usedPct
+        u = Math.max(4, Math.min(100, baseU + Math.sin(i * 0.52) * Math.min(5, Math.max(2, baseU * 0.08))))
+        t = samples[0].thrPct
+      } else if (samples.length > 1) {
+        const pos = (i / (count - 1)) * (samples.length - 1)
+        const lo = Math.floor(pos)
+        const hi = Math.min(samples.length - 1, lo + 1)
+        const f = pos - lo
+        const interpU = samples[lo].usedPct * (1 - f) + samples[hi].usedPct * f
+        const interpT = samples[lo].thrPct * (1 - f) + samples[hi].thrPct * f
+        u = Math.max(3, Math.min(100, interpU + Math.sin(i * 0.8) * 1.6))
+        t = Math.max(10, Math.min(100, interpT))
+      }
+      usagePts.push({ x, y: padTop + usableH * (1 - u / 100) })
+      thrPts.push({ x, y: padTop + usableH * (1 - t / 100) })
+    }
+
+    const uPath = smoothPath(usagePts)
+    const aPath = `${uPath} L ${W} ${H} L 0 ${H} Z`
+    const tPath = smoothPath(thrPts)
+    return { usagePath: uPath, areaPath: aPath, thresholdPath: tPath }
+  }, [servers])
+
+  return (
+    <div className="ink-spark-wrap">
+      <svg className="ink-spark-svg" viewBox="0 0 600 54" preserveAspectRatio="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="inkUsageFill" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="var(--blue)" stopOpacity="0.24" />
+            <stop offset="100%" stopColor="var(--blue)" stopOpacity="0.01" />
+          </linearGradient>
+        </defs>
+        <path d={areaPath} fill="url(#inkUsageFill)" />
+        <path
+          d={thresholdPath}
+          fill="none"
+          stroke="var(--accent)"
+          strokeWidth="1.5"
+          strokeDasharray="4 4"
+          opacity="0.82"
+        />
+        <path
+          d={usagePath}
+          fill="none"
+          stroke="var(--blue)"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+        />
+      </svg>
+      <div className="ink-spark-meta">
+        <span>{servers.length > 0 ? `实例流量分布（共 ${servers.length} 台）` : '等待接入实例采样'}</span>
+        <span className="ink-spark-legend">
+          <span className="ink-legend-item">
+            <i className="ink-legend-line" /> 已用占比
+          </span>
+          <span className="ink-legend-item">
+            <i className="ink-legend-line dashed" /> 停机阈值
+          </span>
+          <span>实时</span>
+        </span>
+      </div>
+    </div>
+  )
+}
+
 export default function DashboardView({
   overview,
+  scene,
   onNavigate,
 }: {
   overview: Overview
-  onNavigate: (view: 'servers' | 'keepalive' | 'shift' | 'balance') => void
+  scene: SceneMode
+  onNavigate: (view: 'servers' | 'keepalive' | 'shift' | 'balance' | 'dns' | 'settings') => void
 }) {
-  // 后端一次给最近 20 条，先露 8 条，剩下的点「显示更多事件」再展开
   const [eventCount, setEventCount] = useState(RECENT_EVENT_PAGE)
-  const running = overview.servers.filter((server) => server.instance_status === 'Running').length
+  const [selectedRegion, setSelectedRegion] = useState('')
+
+  const servers = overview.servers
+  const running = servers.filter((s) => s.instance_status === 'Running').length
+  const overLimit = servers.filter((s) => s.traffic_used !== null && s.traffic_used >= s.threshold_gb).length
+  const stopped = servers.length - running
+
   const balanceGroups = overview.balances ?? []
   const activeBalances = balanceGroups.filter((group) => group.enabled)
   const activeShifts = overview.groups.filter((group) => group.enabled).length
+  const activeKeepalives = overview.keepalives.filter((item) => item.enabled).length
+
+  // 按（阿里云账号 + 流量池）去重汇总 CDT 当月用量与安全阈值，避免同账号同池多机重复叠加
+  const telemetry = useMemo(() => {
+    const pools = new Map<string, { used: number; quota: number; threshold: number }>()
+    let topServer: Server | null = null
+    let topPct = -1
+
+    // 账单：按货币汇总本月消费；余额按账号去重（同一 AK 共享余额）
+    const costByCurrency = new Map<string, number>()
+    const balSeen = new Map<string, { currency: string; amount: number }>()
+
+    for (const s of servers) {
+      const pool = poolOf(s.region_id)
+      const base = s.quota_gb > 0 ? s.quota_gb : pool.quota
+      const used = s.traffic_used ?? 0
+      const pct = base > 0 ? (used / base) * 100 : 0
+      if (s.traffic_used !== null && pct > topPct) {
+        topPct = pct
+        topServer = s
+      }
+
+      const poolKey = `${s.access_key_masked || `srv-${s.id}`}:${pool.key}`
+      const cur = pools.get(poolKey)
+      if (!cur) {
+        pools.set(poolKey, { used, quota: base, threshold: s.threshold_gb })
+      } else {
+        cur.used = Math.max(cur.used, used)
+        cur.quota = Math.max(cur.quota, base)
+        cur.threshold = Math.min(cur.threshold, s.threshold_gb)
+      }
+
+      const curCode = s.billing?.currency || 'CNY'
+      if (s.billing?.monthly_cost !== null && s.billing?.monthly_cost !== undefined) {
+        costByCurrency.set(curCode, (costByCurrency.get(curCode) ?? 0) + s.billing.monthly_cost)
+      }
+      if (s.billing?.balance !== null && s.billing?.balance !== undefined) {
+        const akKey = `${s.access_key_masked || `srv-${s.id}`}:${s.site}`
+        if (!balSeen.has(akKey)) {
+          balSeen.set(akKey, { currency: curCode, amount: s.billing.balance })
+        }
+      }
+    }
+
+    let totalUsed = 0
+    let totalQuota = 0
+    let totalThreshold = 0
+    pools.forEach((p) => {
+      totalUsed += p.used
+      totalQuota += p.quota
+      totalThreshold += p.threshold
+    })
+
+    const balByCurrency = new Map<string, number>()
+    balSeen.forEach((b) => {
+      balByCurrency.set(b.currency, (balByCurrency.get(b.currency) ?? 0) + b.amount)
+    })
+
+    const primaryCost = costByCurrency.has('CNY')
+      ? { currency: 'CNY', value: costByCurrency.get('CNY')! }
+      : costByCurrency.size > 0
+        ? { currency: Array.from(costByCurrency.keys())[0], value: Array.from(costByCurrency.values())[0] }
+        : null
+
+    const secondaryCost =
+      primaryCost && costByCurrency.size > 1
+        ? Array.from(costByCurrency.entries()).find(([c]) => c !== primaryCost.currency) ?? null
+        : null
+
+    const primaryBal = balByCurrency.has('CNY')
+      ? { currency: 'CNY', value: balByCurrency.get('CNY')! }
+      : balByCurrency.size > 0
+        ? { currency: Array.from(balByCurrency.keys())[0], value: Array.from(balByCurrency.values())[0] }
+        : null
+
+    const secondaryBal =
+      primaryBal && balByCurrency.size > 1
+        ? Array.from(balByCurrency.entries()).find(([c]) => c !== primaryBal.currency) ?? null
+        : null
+
+    return {
+      poolCount: pools.size,
+      totalUsed,
+      totalQuota,
+      totalThreshold,
+      remainingSafe: Math.max(0, totalThreshold - totalUsed),
+      topServer,
+      topPct: Math.max(0, topPct),
+      primaryCost,
+      secondaryCost,
+      primaryBal,
+      secondaryBal,
+      accountCount: balSeen.size,
+    }
+  }, [servers])
+
+  const filteredServers = useMemo(() => {
+    if (!selectedRegion) return servers
+    return servers.filter((s) => normalizeRegionPrefix(s.region_id) === selectedRegion)
+  }, [servers, selectedRegion])
+
+  const globeRegions = useMemo(
+    () =>
+      servers.map((s) => ({
+        regionId: s.region_id,
+        running: s.instance_status === 'Running',
+      })),
+    [servers],
+  )
+
   const recentEvents = overview.events.slice(0, eventCount)
   const hiddenEvents = overview.events.length - recentEvents.length
+  const dnsHasError = overview.dns.records.some((item) => item.state === 'error')
 
   return (
     <>
-      <div className="page-head">
-        <div>
-          <h1>运行概览</h1>
-          <p>
-            当前 {overview.timezone} · {overview.now_label}
-          </p>
-        </div>
-        <div className="page-actions">
-          {overview.dns.enabled ? (
-            <Badge
-              tone={overview.dns.records.some((item) => item.state === 'error') ? 'amber' : 'green'}
-              dot
-            >
-              DNS {overview.dns.records.length} 条记录
-            </Badge>
-          ) : (
-            <Badge tone="gray" dot>
-              DNS 关闭
-            </Badge>
-          )}
-          {overview.notifications.channels.length > 0 ? (
-            <Badge tone="green" dot>
-              {overview.notifications.channels.join(' / ')}
-            </Badge>
-          ) : (
-            <Badge tone="gray" dot>
-              未配置通知
-            </Badge>
-          )}
-        </div>
-      </div>
+      {/* 墨池 · 锦鲤 Hero 遥测带（复刻 Inkpond / Claude 极简编辑风首屏） */}
+      <section className="ink-hero-bleed" aria-label="运行总览">
+        <KoiPondCanvas scene={scene} />
+        <div className="ink-hero-inner">
+          <div className="ink-hero-left ink-hero-text">
+            {/* 顶部在线状态胶囊 + 最高用量节点 */}
+            <div className="ink-status-bar">
+              <button
+                type="button"
+                className="ink-live-pill"
+                onClick={() => onNavigate('servers')}
+                title="前往实例管理"
+              >
+                <i className={`ink-live-dot${overLimit > 0 ? ' has-warn' : ''}`} />
+                <span className="tnum">
+                  <strong>{running}</strong>
+                  <span className="ink-live-muted"> / {servers.length} 台运行</span>
+                </span>
+                {overLimit > 0 ? (
+                  <span className="ink-live-hot">· {overLimit} 台超限</span>
+                ) : stopped > 0 ? (
+                  <span className="ink-live-muted">· {stopped} 台停机</span>
+                ) : null}
+              </button>
 
-      <div className="stat-grid">
-        <button
-          type="button"
-          className="stat stat-link"
-          title="查看实例列表"
-          onClick={() => onNavigate('servers')}
-        >
-          <div className="stat-main">
-            <span className="label">
-              <ServerIcon size={11} /> 实例
-            </span>
-            <span className="value">{overview.servers.length}</span>
-            <span className="sub">{running} 台运行中</span>
-          </div>
-          <Ring
-            percent={overview.servers.length ? (running / overview.servers.length) * 100 : 0}
-            tone="accent"
-          />
-        </button>
-        <button
-          type="button"
-          className="stat stat-link"
-          title="查看单机保活"
-          onClick={() => onNavigate('keepalive')}
-        >
-          <div className="stat-main">
-            <span className="label violet">
-              <HeartPulse size={11} /> 单机保活
-            </span>
-            <span className="value">{overview.keepalives.length}</span>
-            <span className="sub">
-              {overview.keepalives.filter((item) => item.enabled).length} 个运行中
-            </span>
-          </div>
-          <Ring
-            percent={
-              overview.keepalives.length
-                ? (overview.keepalives.filter((item) => item.enabled).length /
-                    overview.keepalives.length) *
-                  100
-                : 0
-            }
-            tone="violet"
-          />
-        </button>
-        <button
-          type="button"
-          className="stat stat-link"
-          title="查看联合换班"
-          onClick={() => onNavigate('shift')}
-        >
-          <div className="stat-main">
-            <span className="label">
-              <Repeat size={11} /> 联合换班
-            </span>
-            <span className="value">{overview.groups.length}</span>
-            <span className="sub">{activeShifts} 组启用</span>
-          </div>
-          <Ring
-            percent={
-              overview.groups.length ? (activeShifts / overview.groups.length) * 100 : 0
-            }
-            tone="accent"
-          />
-        </button>
-        {/* 第 4 张：流量均衡。和前三张一样是「一个模块一张卡」的入口，
-            和联合换班卡保持同一套文案（N 组启用），不要一张说当班、一张说个数。 */}
-        <button
-          type="button"
-          className="stat stat-link"
-          title="查看流量均衡"
-          onClick={() => onNavigate('balance')}
-        >
-          <div className="stat-main">
-            <span className="label blue">
-              <Scale size={11} /> 流量均衡
-            </span>
-            <span className="value">{balanceGroups.length}</span>
-            <span className="sub">{activeBalances.length} 组启用</span>
-          </div>
-          <Ring
-            percent={
-              balanceGroups.length ? (activeBalances.length / balanceGroups.length) * 100 : 0
-            }
-            tone="blue"
-          />
-        </button>
-      </div>
+              {telemetry.topServer && (
+                <button
+                  type="button"
+                  className="ink-top-highlight"
+                  onClick={() => onNavigate('servers')}
+                >
+                  <span>流量最高</span>
+                  <strong>{telemetry.topServer.label}</strong>
+                  <span className="tnum">{telemetry.topPct.toFixed(1)}%</span>
+                </button>
+              )}
+            </div>
 
-      {/* 实例状态：一台实例一行（列表形态），横向把 状态/名称/地域/IP/归属/费用/流量
-          全部摊在一条基线上，比卡片网格更好横向对比。配色沿用概览的绿调：
-          运行中的行左侧铺一层浅绿渐层 + 绿描边徽章，停机行保持中性。 */}
-      <div className="section">
+            {/* 双大字等宽主遥测数字 */}
+            <div className="ink-hero-kpis">
+              <div className="ink-kpi-item">
+                <span className="ink-kpi-label">
+                  <ArrowDown size={13} className="arrow-rx" /> 当月已用流量
+                </span>
+                <div className="ink-kpi-value tnum">
+                  {telemetry.totalUsed.toFixed(1)}
+                  <small>GB</small>
+                </div>
+              </div>
+              <div className="ink-kpi-item">
+                <span className="ink-kpi-label">
+                  <ArrowUp size={13} className="arrow-tx" /> 剩余安全额度
+                </span>
+                <div className="ink-kpi-value tnum">
+                  {telemetry.remainingSafe.toFixed(1)}
+                  <small>GB</small>
+                </div>
+              </div>
+            </div>
+
+            {/* 双线面积曲线（已用占比 vs 停机阈值） */}
+            <TrafficSparkline servers={servers} />
+
+            {/* 四栏细竖线分割汇总 <dl> */}
+            <dl className="ink-summary">
+              <button
+                type="button"
+                className="ink-summary-cell"
+                onClick={() => onNavigate(overview.groups.length > 0 ? 'shift' : 'keepalive')}
+              >
+                <dt>自动化调度</dt>
+                <dd className="tnum">
+                  {activeKeepalives + activeShifts + activeBalances.length} 项运行
+                </dd>
+                <span className="ink-summary-sub tnum">
+                  保活 {overview.keepalives.length} · 换班 {overview.groups.length} · 均衡{' '}
+                  {balanceGroups.length}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                className="ink-summary-cell"
+                onClick={() => onNavigate('servers')}
+              >
+                <dt>本月消费</dt>
+                <dd className="tnum">
+                  {telemetry.primaryCost
+                    ? money(telemetry.primaryCost.value, telemetry.primaryCost.currency)
+                    : '—'}
+                </dd>
+                <span className="ink-summary-sub tnum">
+                  {telemetry.secondaryCost
+                    ? money(telemetry.secondaryCost[1], telemetry.secondaryCost[0])
+                    : `共 ${telemetry.poolCount} 个流量池 · 总额 ${telemetry.totalQuota.toFixed(0)} GB`}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                className="ink-summary-cell"
+                onClick={() => onNavigate('servers')}
+              >
+                <dt>账户余额</dt>
+                <dd className="tnum">
+                  {telemetry.primaryBal
+                    ? money(telemetry.primaryBal.value, telemetry.primaryBal.currency)
+                    : '—'}
+                </dd>
+                <span className="ink-summary-sub tnum">
+                  {telemetry.secondaryBal
+                    ? money(telemetry.secondaryBal[1], telemetry.secondaryBal[0])
+                    : telemetry.accountCount > 0
+                      ? `已同步 ${telemetry.accountCount} 个账号`
+                      : '需配置 BSS 只读权限'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                className="ink-summary-cell"
+                onClick={() => onNavigate('dns')}
+              >
+                <dt>解析与通知</dt>
+                <dd className="tnum">
+                  {overview.dns.enabled ? `DNS ${overview.dns.records.length} 条` : 'DNS 关闭'}
+                </dd>
+                <span className={`ink-summary-sub${dnsHasError ? ' is-warn' : ''}`}>
+                  {dnsHasError
+                    ? '存在解析同步异常'
+                    : overview.notifications.channels.length > 0
+                      ? `通知：${overview.notifications.channels.join(' / ')}`
+                      : '尚未配置通知渠道'}
+                </span>
+              </button>
+            </dl>
+
+            <div className="ink-hero-footnote tnum">
+              <span>
+                {overview.timezone} · {overview.now_label}
+              </span>
+              <span>·</span>
+              <span>
+                阈值总计 {telemetry.totalThreshold.toFixed(0)} / {telemetry.totalQuota.toFixed(0)} GB
+              </span>
+            </div>
+          </div>
+
+          {/* 右侧点阵 3D 地域分布地球 + 快捷地域筛选胶囊 */}
+          <RegionGlobe
+            regions={globeRegions}
+            selectedRegion={selectedRegion}
+            onSelectRegion={setSelectedRegion}
+          />
+        </div>
+      </section>
+
+      {/* 实例状态列表 */}
+      <div className="section" style={{ marginTop: 4 }}>
         <div className="section-head">
           <h2>实例状态</h2>
-          <span className="section-desc">全部实例的在线状态、归属、费用与流量</span>
+          <span className="section-desc">
+            {selectedRegion
+              ? `已按地域筛选：${regionLabel(selectedRegion)}（${filteredServers.length} 台）`
+              : `全部 ${servers.length} 台实例的在线状态、归属、费用与流量`}
+          </span>
+          <div className="section-actions">
+            {selectedRegion && (
+              <button
+                type="button"
+                className="btn ghost sm"
+                onClick={() => setSelectedRegion('')}
+              >
+                <X size={12} /> 清除筛选
+              </button>
+            )}
+            <button type="button" className="btn sm" onClick={() => onNavigate('servers')}>
+              管理实例
+            </button>
+          </div>
         </div>
-        {overview.servers.length === 0 ? (
+        {filteredServers.length === 0 ? (
           <div className="card">
             <Empty icon={<ServerIcon size={20} />} title="还没有实例">
-              去「实例管理」添加阿里云账号与 ECS 实例后，这里会展示每台的状态。
+              去「实例管理」添加阿里云账号与 ECS 实例后，这里会展示每台的状态与地域分布。
             </Empty>
           </div>
         ) : (
           <div className="card inst-list">
             <table className="inst-table">
               <colgroup>
-                {/* 归属列要同时放「图标 + 换班组「港新联合保活」 + 当班胶囊」，
-                    最长那行实测 12px 字号下要 188px（含内边距 212px），13% 会截成省略号。
-                    实例列实际只用 103px、冗余最多，从这里再借 3% 给归属。
-                    19% 是照着最长那行量出来的：1440 档给到 143px 文字位，
-                    「换班组「港新联合保活」」132px 刚好放得下，不再省略 */}
                 <col style={{ width: '12%' }} />
                 <col style={{ width: '15%' }} />
                 <col style={{ width: '13%' }} />
@@ -246,11 +528,9 @@ export default function DashboardView({
                 </tr>
               </thead>
               <tbody>
-                {overview.servers.map((server) => {
-                  const running = server.instance_status === 'Running'
+                {filteredServers.map((server) => {
+                  const isRunning = server.instance_status === 'Running'
                   const owner = server.managed ?? null
-                  // 换班组 / 均衡组里此刻当班的那台，保留一个「当班」标记。
-                  // 两者用不同颜色：换班是绿的，均衡是蓝的，扫一眼就知道归哪套逻辑管
                   const dutyOf = overview.groups.find(
                     (group) => group.duty_server_id === server.id,
                   )
@@ -258,14 +538,12 @@ export default function DashboardView({
                     (group) => group.duty_server_id === server.id,
                   )
                   return (
-                    <tr key={server.id} className={running ? 'is-live' : ''}>
+                    <tr key={server.id} className={isRunning ? 'is-live' : ''}>
                       <td data-label="状态">
-                        <Badge tone={statusTone(server.instance_status)} pulse={running}>
+                        <Badge tone={statusTone(server.instance_status)} pulse={isRunning}>
                           {statusLabel(server.instance_status)}
                         </Badge>
                       </td>
-                      {/* 别名下面是实例 ID 胶囊：改名之后还能一眼对上是哪台机器，
-                          ID 比别名长，交给省略号收尾，完整值放 title */}
                       <td data-label="实例">
                         <div className="inst-main">
                           <div className="inst-name-line">
@@ -278,8 +556,6 @@ export default function DashboardView({
                           </span>
                         </div>
                       </td>
-                      {/* 这一格只留地域：站点（中国站 / 国际站）在「实例管理」里看得到，
-                          概览要的是「这台在哪个机房」——少一个胶囊，这一列干净很多 */}
                       <td data-label="地域">
                         <span className="inst-region" title={server.region_id}>
                           <MapPin size={11} />
@@ -289,12 +565,8 @@ export default function DashboardView({
                       <td data-label="IP">
                         <span className="addr-chip">{server.public_ip || '无公网 IP'}</span>
                       </td>
-                      {/* 「当班」跟在归属后面：它描述的是这台机器在换班组里的角色，
-                          挂在别名后面反而像实例名的一部分 */}
                       <td data-label="归属">
                         <div className="inst-owner-line">
-                          {/* 归属前面带同款图标：换班绿 / 均衡蓝 / 保活紫 / 闲散灰，
-                              和实例管理、DNS 记录卡是同一套 OwnerIcon，扫列时先认色再认字 */}
                           <span
                             className={`inst-owner${owner ? '' : ' is-idle'}`}
                             title={ownerLabel(owner)}
@@ -341,6 +613,7 @@ export default function DashboardView({
         )}
       </div>
 
+      {/* 最近事件流 */}
       <div className="section">
         <div className="section-head">
           <h2>最近事件</h2>
@@ -380,11 +653,6 @@ export default function DashboardView({
   )
 }
 
-// 通知永远是流程的最后一步：事件都是「确认状态到位 → 同步 DDNS → 推送通知」。
-// 旧版本的事件把「已推送…通知」记在了确认之前，这里按显示顺序沉到最后，
-// 让历史事件和新事件读起来一致（各自保持原有的先后关系）。
-// 文案有三代：「已推送 xxx 通知」（更早）、「报告已发送 / 报告发送失败：xxx」（1.3.0 及以前）
-// 和现在的「通知已发送 / 通知发送失败：xxx」。三个都认，历史事件才不会错位。
 function isNotifyStep(text: string) {
   return text.includes('通知') || text.includes('报告')
 }
@@ -448,33 +716,28 @@ function EventRow({ event }: { event: EventItem }) {
       {open && (
         <div className="event-detail">
           {event.detail && <p className="event-detail-summary">{event.detail}</p>}
-
           {hasProgress && (
-            <ol className="event-progress">
+            <ul className="event-progress">
               {steps.map((step, index) => (
-                <li key={index}>
+                <li key={`${step.ts}-${index}`}>
                   <span className="event-progress-time">{clockText(step.ts)}</span>
                   <span className="event-progress-dot" />
                   <span className="event-progress-text">{step.text}</span>
                 </li>
               ))}
-            </ol>
+            </ul>
           )}
-
-          {!running && finishedAt > 0 && (
-            <div className="event-finished">
-              {failed ? '失败于' : '完成于'} {clockText(finishedAt)} · 全程{' '}
-              {Math.max(0, finishedAt - event.ts) >= 60
-                ? `${Math.round((finishedAt - event.ts) / 60)} 分钟`
-                : `${Math.max(0, finishedAt - event.ts)} 秒`}
-            </div>
-          )}
-
-          {running && (
-            <div className="event-finished running-hint">
-              <Loader2 size={11} className="spin" /> 等待确认状态中，完成后自动更新
-            </div>
-          )}
+          {running ? (
+            <span className="event-finished running-hint">
+              <Loader2 size={11} className="spin" /> 后台正在确认实例状态…
+            </span>
+          ) : finishedAt > 0 ? (
+            <span className="event-finished">
+              {failed ? <XCircle size={11} /> : <CheckCircle2 size={11} />}
+              {failed ? '失败于 ' : '完成于 '}
+              {clockText(finishedAt)}
+            </span>
+          ) : null}
         </div>
       )}
     </div>

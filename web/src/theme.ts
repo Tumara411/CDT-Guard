@@ -21,7 +21,7 @@ const SKIN_URL: Record<SkinMode, string> = {
 
 const SKIN_FAVICON: Record<SkinMode, string> = {
   classic:
-    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%230f8b63'/%3E%3Cstop offset='.46' stop-color='%230b7a58'/%3E%3Cstop offset='1' stop-color='%230a6d6b'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='10' fill='url(%23g)'/%3E%3Cg transform='translate(4 4)' fill='none' stroke='white' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m17 2 4 4-4 4'/%3E%3Cpath d='M3 11v-1a4 4 0 0 1 4-4h14'/%3E%3Cpath d='m7 22-4-4 4-4'/%3E%3Cpath d='M21 13v1a4 4 0 0 1-4 4H3'/%3E%3C/g%3E%3C/svg%3E",
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%231a1917'/%3E%3Cg fill='%23f2ece5'%3E%3Crect x='7' y='13' width='4' height='4' rx='1' opacity='.65'/%3E%3Crect x='12' y='9' width='4' height='4' rx='1'/%3E%3Crect x='12' y='14' width='4' height='4' rx='1'/%3E%3Crect x='12' y='19' width='4' height='4' rx='1' opacity='.75'/%3E%3Crect x='17' y='9' width='4' height='4' rx='1' fill='%23e08b6e'/%3E%3Crect x='17' y='14' width='4' height='4' rx='1' fill='%23e08b6e'/%3E%3Crect x='17' y='19' width='4' height='4' rx='1'/%3E%3Crect x='22' y='14' width='4' height='4' rx='1' fill='%23e08b6e'/%3E%3C/g%3E%3C/svg%3E",
   glass:
     "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%232589c2'/%3E%3Cg transform='translate(4 4) scale(1)' fill='none' stroke='%23ffffff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m17 2 4 4-4 4'/%3E%3Cpath d='M3 11v-1a4 4 0 0 1 4-4h14'/%3E%3Cpath d='m7 22-4-4 4-4'/%3E%3Cpath d='M21 13v1a4 4 0 0 1-4 4H3'/%3E%3C/g%3E%3C/svg%3E",
 }
@@ -64,8 +64,8 @@ export function applySkin(mode?: SkinMode | string | null): SkinMode {
 }
 
 const THEME_COLOR: Record<ResolvedTheme, string> = {
-  light: '#eceff3',
-  dark: '#080b0f',
+  light: '#f5f4f1',
+  dark: '#1a1917',
 }
 
 const MQ = '(prefers-color-scheme: dark)'

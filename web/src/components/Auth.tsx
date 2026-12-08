@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react'
-import { ArrowRight, LoaderCircle, LockKeyhole, Repeat, TriangleAlert, UserCog } from 'lucide-react'
+import { ArrowRight, LoaderCircle, LockKeyhole, TriangleAlert, UserCog } from 'lucide-react'
 import { post } from '../api'
 
 type Props = {
@@ -50,7 +50,18 @@ export default function Auth({ mode, brand, onDone }: Props) {
       <form className="card auth-card" onSubmit={submit}>
         <div className="auth-brand">
           <div className="brand-mark">
-            <Repeat size={18} />
+            <svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true">
+              <rect x="2" y="11" width="4" height="4" rx="1" fill="currentColor" opacity="0.45" />
+              <rect x="7" y="7" width="4" height="4" rx="1" fill="currentColor" opacity="0.72" />
+              <rect x="7" y="12" width="4" height="4" rx="1" fill="currentColor" opacity="0.88" />
+              <rect x="7" y="17" width="4" height="4" rx="1" fill="currentColor" opacity="0.58" />
+              <rect x="12" y="7" width="4" height="4" rx="1" fill="var(--accent)" />
+              <rect x="12" y="12" width="4" height="4" rx="1" fill="var(--accent)" />
+              <rect x="12" y="17" width="4" height="4" rx="1" fill="currentColor" opacity="0.85" />
+              <rect x="17" y="10" width="4" height="4" rx="1" fill="var(--accent)" opacity="0.92" />
+              <rect x="17" y="15" width="4" height="4" rx="1" fill="currentColor" opacity="0.7" />
+              <rect x="22" y="12" width="3.5" height="3.5" rx="1" fill="var(--accent)" opacity="0.75" />
+            </svg>
           </div>
           <div className="brand-text">
             <strong>{brand}</strong>

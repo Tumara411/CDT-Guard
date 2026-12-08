@@ -585,13 +585,13 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
                   <Segmented
                     value={form.skin}
                     options={[
-                      { value: 'classic', label: '绿色沉浸' },
+                      { value: 'classic', label: '墨池 · Claude' },
                       { value: 'glass', label: '蓝色玻璃' },
                     ]}
                     onChange={(value) => patch((draft) => (draft.skin = value))}
                   />
                   <div className="hint">
-                    绿色沉浸是默认界面；蓝色玻璃是半透明玻璃 + 淡蓝背景。切换会整页刷新以更新标签图标。
+                    墨池 · Claude 为默认宣纸/暖咖编辑风主题（支持锦鲤背景与点阵地球）；蓝色玻璃为半透明玻璃主题。
                   </div>
                 </div>
                 <div className="field">
