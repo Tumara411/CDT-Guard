@@ -186,7 +186,7 @@ class MainTest(unittest.TestCase):
              mock.patch.object(entry, "POSIX", True), \
              mock.patch.object(entry.os, "geteuid", return_value=0, create=True), \
              mock.patch.object(entry.os, "getuid", return_value=1000, create=True), \
-             mock.patch.object(entry.os, "lstat", return_value=mock.Mock(st_uid=0, st_gid=0), create=True), \
+             mock.patch.object(entry.os, "lstat", return_value=mock.Mock(st_uid=0, st_gid=0, st_mode=0o040755), create=True), \
              mock.patch.object(entry.Path, "exists", return_value=True), \
              mock.patch.object(entry.Path, "is_dir", return_value=True), \
              mock.patch.object(entry, "chown_tree", side_effect=lambda *a, **kw: events.append("chown") or 1), \
@@ -226,7 +226,7 @@ class MainTest(unittest.TestCase):
              mock.patch.object(entry, "POSIX", True), \
              mock.patch.object(entry.os, "geteuid", return_value=0, create=True), \
              mock.patch.object(entry.os, "getuid", return_value=10001, create=True), \
-             mock.patch.object(entry.os, "lstat", return_value=mock.Mock(st_uid=10001, st_gid=10001), create=True), \
+             mock.patch.object(entry.os, "lstat", return_value=mock.Mock(st_uid=10001, st_gid=10001, st_mode=0o040755), create=True), \
              mock.patch.object(entry.Path, "exists", return_value=True), \
              mock.patch.object(entry.Path, "is_dir", return_value=True), \
              mock.patch.object(entry, "chown_tree", side_effect=lambda r, u, g, deep=True: deep_args.append(deep) or 0), \
@@ -246,7 +246,7 @@ class MainTest(unittest.TestCase):
              mock.patch.object(entry, "POSIX", True), \
              mock.patch.object(entry.os, "geteuid", return_value=0, create=True), \
              mock.patch.object(entry.os, "getuid", return_value=10001, create=True), \
-             mock.patch.object(entry.os, "lstat", return_value=mock.Mock(st_uid=0, st_gid=0), create=True), \
+             mock.patch.object(entry.os, "lstat", return_value=mock.Mock(st_uid=0, st_gid=0, st_mode=0o040755), create=True), \
              mock.patch.object(entry.Path, "exists", return_value=True), \
              mock.patch.object(entry.Path, "is_dir", return_value=True), \
              mock.patch.object(entry, "chown_tree", side_effect=lambda r, u, g, deep=True: deep_args.append(deep) or 3), \
@@ -264,7 +264,7 @@ class MainTest(unittest.TestCase):
              mock.patch.object(entry, "POSIX", True), \
              mock.patch.object(entry.os, "geteuid", return_value=0, create=True), \
              mock.patch.object(entry.os, "getuid", return_value=10001, create=True), \
-             mock.patch.object(entry.os, "lstat", return_value=mock.Mock(st_uid=10001, st_gid=10001), create=True), \
+             mock.patch.object(entry.os, "lstat", return_value=mock.Mock(st_uid=10001, st_gid=10001, st_mode=0o040755), create=True), \
              mock.patch.object(entry.Path, "exists", return_value=True), \
              mock.patch.object(entry.Path, "is_dir", return_value=True), \
              mock.patch.object(entry, "chown_tree", return_value=0), \
