@@ -517,6 +517,8 @@ def _keepalive_window(payload: dict[str, Any]) -> tuple[str, str, int, int]:
     """
     start_raw = str(payload.get("start_time") or "").strip()
     end_raw = str(payload.get("end_time") or "").strip()
+    if end_raw == "24:00":
+        end_raw = "00:00"
     if bool(start_raw) != bool(end_raw):
         raise ValueError("运行时段的起止时刻要成对填写，或都留空（全天）")
     if start_raw:
@@ -537,6 +539,26 @@ def _keepalive_window(payload: dict[str, Any]) -> tuple[str, str, int, int]:
             raise ValueError("运行日期的结束日不能早于开始日（不支持跨月）")
 
     return start_raw, end_raw, start_day, end_day
+
+
+def _resolve_anchor_time(anchor_time: str, tz_name: str, now_ts: float | None = None) -> int:
+    """将 24 小时制整点对齐时刻（HH:MM）折算成最近一个不晚于当前的锚点时间戳。
+
+    这样无论 24h、48h 还是 72h 轮换，都会严格对齐到每天的该整点切班，
+    同时确保新建后第 1 位成员立即开始当班，不会因为锚点落在未来而偏移。
+    """
+    raw = anchor_time.strip()
+    if raw == "24:00":
+        raw = "00:00"
+    if not repo.is_hhmm(raw):
+        raise ValueError("切班基准时刻格式应为 24 小时制 HH:MM（如 00:00、04:00）")
+    hour, minute = (int(part) for part in raw.split(":"))
+    tz = _timezone(tz_name)
+    now = dt.datetime.fromtimestamp(now_ts, tz) if now_ts is not None else dt.datetime.now(tz)
+    candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if candidate > now:
+        candidate -= dt.timedelta(days=1)
+    return int(candidate.timestamp())
 
 
 def _managed_map() -> dict[int, dict[str, Any]]:
@@ -1032,6 +1054,11 @@ def register(app: FastAPI) -> None:
         # 一月一轮按天排，没有小时边界，时刻表校验（盖满一天）不适用
         if str(payload.get("cycle") or "day") != "month":
             _validate_group_timetable(payload)
+            anchor_time = str(payload.get("anchor_time") or "").strip()
+            if anchor_time:
+                config = repo.get_settings()
+                tz_name = config.get("timezone") or "Asia/Shanghai"
+                payload = {**payload, "anchor_at": _resolve_anchor_time(anchor_time, tz_name)}
         group_id = int(payload.get("id") or 0)
         member_ids = [
             int(item.get("server_id") or 0)

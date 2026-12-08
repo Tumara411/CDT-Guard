@@ -25,6 +25,7 @@ import { SLOW_TIMEOUT_MS, api, del, fetchLatestRelease, post } from '../api'
 import type { ApiTokenItem, Settings } from '../types'
 import { applySkin } from '../theme'
 import { Badge, Segmented, Switch } from './ui'
+import Time24Input from './Time24Input'
 
 type Props = {
   settings: Settings
@@ -558,15 +559,15 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
                   />
                   {form.daily_report_enabled && (
                     <div className="field" style={{ marginTop: 10 }}>
-                      <label htmlFor="reportTime">推送时间</label>
-                      <input
+                      <label htmlFor="reportTime">推送时间（24 小时制）</label>
+                      <Time24Input
                         id="reportTime"
-                        className="input"
-                        type="time"
                         value={form.daily_report_time}
-                        onChange={(event) =>
-                          patch((draft) => (draft.daily_report_time = event.target.value))
+                        onChange={(val) =>
+                          patch((draft) => (draft.daily_report_time = val))
                         }
+                        placeholder="08:00"
+                        title="每日报告推送时间（24 小时制）"
                       />
                     </div>
                   )}

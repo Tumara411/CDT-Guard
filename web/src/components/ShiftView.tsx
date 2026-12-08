@@ -18,11 +18,20 @@ type Props = {
 
 function countdown(target: number, now: number): string {
   const diff = Math.max(0, target - now)
-  const hours = Math.floor(diff / 3600)
+  const days = Math.floor(diff / 86400)
+  const hours = Math.floor((diff % 86400) / 3600)
   const minutes = Math.floor((diff % 3600) / 60)
   const seconds = diff % 60
-  if (hours > 24) return `${Math.floor(hours / 24)} 天 ${hours % 24} 小时`
-  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+  const hhmmss = `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+  if (days > 0) return `${days} 天 ${hhmmss}`
+  return hhmmss
+}
+
+function formatHoursSpan(hours: number): string {
+  if (!Number.isFinite(hours) || hours <= 0) return '0 小时'
+  const clean = Number.isInteger(hours) ? String(hours) : hours.toFixed(1)
+  if (hours >= 24 && hours % 24 === 0) return `${clean} 小时（${hours / 24} 天）`
+  return `${clean} 小时`
 }
 
 // 班次时间段：白班（00:00–12:00）；结束 00:00 按「当天到午夜」显示成 24:00；没填时刻就返回空串
@@ -63,10 +72,9 @@ export default function ShiftView({
         <div>
           <h1>联合换班</h1>
           <p>
-            把多台实例编成一组，按排班周期轮流当班，同一时刻只保留一台在线，其余节省停机。
-            一天一轮按小时（也可以填固定时刻表）换，一月一轮按天换；
-            当班流量达标会自动切到下一台没超的成员；找不到可接班的成员（全部达标或状态读不到）
-            就全局熔断停机。DDNS 始终指向当班实例。
+            把多台实例编成一组，支持<strong>按时长轮换（6h / 12h / 24h / 48h / 7 天等自由设定）</strong>、
+            <strong>每日 24 小时固定时刻表</strong>与<strong>按月日期排班</strong>，同一时刻只保留一台在线，其余节省停机；
+            当班流量达标自动故障转移，全组超限全局熔断，DDNS 始终指向当班实例。
           </p>
         </div>
         <div className="page-actions">
@@ -87,6 +95,11 @@ export default function ShiftView({
           {groups.map((group) => {
             const duty = group.members.find((member) => member.is_duty)
             const monthCycle = group.cycle === 'month'
+            const enabledMembers = group.members.filter((member) => member.enabled)
+            const isTimetable =
+              !monthCycle &&
+              enabledMembers.length >= 2 &&
+              enabledMembers.every((member) => member.start_time && member.end_time)
             // 倒计时渲染两份（标题行 / 元信息行），由 CSS 按宽度二选一：
             // 手机标题行要同时装下组名 + 状态 + 三个操作，再塞 134px 进去组名就没了
             const countdownOf = (place: 'head' | 'meta') =>
@@ -103,7 +116,7 @@ export default function ShiftView({
             return (
               <div className="card card-pad" key={group.id}>
                 <div className="group-head">
-                  <Repeat size={16} style={{ color: 'var(--green)' }} />
+                  <Repeat size={16} style={{ color: 'var(--accent)' }} />
                   <h3>{group.name}</h3>
                   <Badge tone={groupStateTone(group.state)} pulse={groupStatePulse(group.state)}>
                     {group.state_label}
@@ -170,9 +183,13 @@ export default function ShiftView({
                     flexWrap: 'wrap',
                   }}
                 >
-                  <span>
+                  <span className="tnum">
                     <Clock3 size={11} style={{ verticalAlign: -1 }} />{' '}
-                    {monthCycle ? `本月 ${monthDays} 天，按天轮换` : `一个周期 ${group.cycle_hours} 小时`}
+                    {monthCycle
+                      ? `按月排班 · 本月 ${monthDays} 天`
+                      : isTimetable
+                        ? '每日 24h 时刻表'
+                        : `按时长轮换 · 每轮 ${formatHoursSpan(group.cycle_hours)}`}
                   </span>
                   <span>
                     共 {group.members.filter((member) => member.enabled).length} 台参与
@@ -188,7 +205,7 @@ export default function ShiftView({
                   )}
                   {countdownOf('meta')}
                   <span style={{ marginLeft: 'auto' }}>
-                    当班 <b style={{ color: 'var(--green)' }}>{duty?.server?.label ?? '—'}</b>
+                    当班 <b style={{ color: 'var(--accent)' }}>{duty?.server?.label ?? '—'}</b>
                   </span>
                 </div>
 
@@ -216,13 +233,13 @@ export default function ShiftView({
                       >
                         <div className="slot-main">
                           <div className="slot-top">
-                            <span>
+                            <span className="tnum">
                               第 {member.position + 1} 位
                               {monthCycle
                                 ? ` · ${member.span_label || '本月未排班'}`
                                 : slotPeriod(member.slot_name, member.start_time, member.end_time)
                                   ? ` · ${slotPeriod(member.slot_name, member.start_time, member.end_time)}`
-                                  : ` · ${member.hours} 小时`}
+                                  : ` · ${member.slot_name ? `${member.slot_name} · ` : ''}${formatHoursSpan(member.hours)}`}
                             </span>
                             {!member.enabled && <Badge tone="gray">已禁用</Badge>}
                           </div>

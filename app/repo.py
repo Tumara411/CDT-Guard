@@ -1035,9 +1035,10 @@ def upsert_group(payload: dict[str, Any]) -> int:
         seen.add(server_id)
         hours = float(item.get("hours") or 0)
         days = int(item.get("days") or 0)
-        # 一月一轮按天数排，工时只是给界面看的估计值，不参与校验
-        if not month_cycle and (hours <= 0 or hours > 168):
-            raise ValueError("每台的运行时长应在 0–168 小时之间")
+        # 一月一轮按天数排，工时只是给界面看的估计值，不参与校验；
+        # 按时长轮换支持 0.5–720 小时（最长 30 天，满足 24h / 48h / 72h / 7天 / 15天 等灵活轮班）
+        if not month_cycle and (hours <= 0 or hours > 720):
+            raise ValueError("每台的运行时长应在 0–720 小时（30 天）之间")
         if month_cycle and days < 0:
             raise ValueError("每台的天数不能是负数")
         slot_name = str(item.get("slot_name") or "").strip()
@@ -1098,6 +1099,8 @@ def upsert_group(payload: dict[str, Any]) -> int:
         if conflict:
             raise ValueError(conflict)
 
+    custom_anchor = int(payload.get("anchor_at") or 0)
+    now_ts = int(time.time())
     conn = db.connect()
     conn.execute("BEGIN")
     try:
@@ -1144,16 +1147,21 @@ def upsert_group(payload: dict[str, Any]) -> int:
                 "WHERE id=?",
                 (name, enabled, failover, ddns_record, cycle, group_id),
             )
-            if old_signature != new_signature or old_cycle != cycle:
+            if custom_anchor > 0:
                 conn.execute(
-                    "UPDATE shift_groups SET anchor_at=? WHERE id=?", (int(time.time()), group_id)
+                    "UPDATE shift_groups SET anchor_at=? WHERE id=?", (custom_anchor, group_id)
+                )
+            elif old_signature != new_signature or old_cycle != cycle:
+                conn.execute(
+                    "UPDATE shift_groups SET anchor_at=? WHERE id=?", (now_ts, group_id)
                 )
             conn.execute("DELETE FROM shift_members WHERE group_id=?", (group_id,))
         else:
+            initial_anchor = custom_anchor if custom_anchor > 0 else now_ts
             cur = conn.execute(
                 "INSERT INTO shift_groups(name, enabled, failover_enabled, ddns_record, cycle, "
                 "anchor_at, created_at) VALUES(?,?,?,?,?,?,?)",
-                (name, enabled, failover, ddns_record, cycle, int(time.time()), int(time.time())),
+                (name, enabled, failover, ddns_record, cycle, initial_anchor, now_ts),
             )
             group_id = int(cur.lastrowid or 0)
 

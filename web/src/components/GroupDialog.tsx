@@ -1,35 +1,128 @@
 import { useEffect, useState } from 'react'
-import { ArrowDown, ArrowUp, Divide, GripVertical, Plus, Repeat, Trash2, TriangleAlert } from 'lucide-react'
+import {
+  ArrowDown,
+  ArrowUp,
+  Clock3,
+  Divide,
+  GripVertical,
+  Plus,
+  Repeat,
+  Trash2,
+  TriangleAlert,
+} from 'lucide-react'
 import { api, post, SLOW_TIMEOUT_MS } from '../api'
 import type { Server, ShiftGroup } from '../types'
 import { Modal, Segmented, Switch } from './ui'
 import ServerPicker from './ServerPicker'
+import Time24Input from './Time24Input'
 
-type Cycle = 'day' | 'month'
+/** 三种清晰的排班模式：
+ *  - duration: 按时长轮换（每台自由设 6h / 12h / 24h / 48h / 72h / 7天 / 任意时长，最灵活）
+ *  - timetable: 每日 24 小时固定时刻表（00:00–24:00 首尾自动咬合）
+ *  - month: 按月日期排班（1 号起到月末，自动适应 28/29/30/31 天）
+ */
+type ScheduleMode = 'duration' | 'timetable' | 'month'
 
 type Row = {
   /** 0 = 还没选实例 */
   server_id: number
+  /** 按时长轮换：单班小时数（0.5–720） */
   hours: number
-  /** 一月一轮用：本月连上多少天 */
+  /** 时长输入界面的显示单位，保存时统一折算为小时 */
+  unit: 'hour' | 'day'
+  /** 按月排班：本月连上多少天 */
   days: number
   enabled: boolean
   slot_name: string
+  /** 每日时刻表：24 小时制 HH:MM（结束支持 24:00） */
   start_time: string
   end_time: string
 }
 
-/** 新建时先摆两行空位：选择框留空，由用户自己挑，不自动塞前两台 */
-function emptyRow(): Row {
+const DURATION_QUICK: { hours: number; label: string }[] = [
+  { hours: 6, label: '6h' },
+  { hours: 12, label: '12h' },
+  { hours: 24, label: '24h' },
+  { hours: 48, label: '48h' },
+  { hours: 72, label: '72h' },
+  { hours: 168, label: '7天' },
+]
+
+function emptyRow(defaultHours = 24): Row {
   return {
     server_id: 0,
-    hours: 12,
+    hours: defaultHours,
+    unit: defaultHours >= 24 && defaultHours % 24 === 0 ? 'hour' : 'hour',
     days: 0,
     enabled: true,
     slot_name: '',
     start_time: '',
     end_time: '',
   }
+}
+
+/** 将「分钟数」转成 24 小时制 HH:MM；allow24 时 1440 显示为 24:00 */
+function minuteToHHMM(total: number, allow24 = false): string {
+  if (allow24 && total >= 1440) return '24:00'
+  const clamped = Math.max(0, Math.min(1439, Math.round(total)))
+  const h = Math.floor(clamped / 60)
+  const m = clamped % 60
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
+}
+
+function hhmmToMinutes(value: string, asEnd = false): number {
+  const s = (value || '').trim()
+  if (!s) return -1
+  if (s === '24:00') return 1440
+  const [hs, ms] = s.split(':').map(Number)
+  if (Number.isNaN(hs) || Number.isNaN(ms)) return -1
+  const mins = hs * 60 + ms
+  if (asEnd && mins === 0) return 1440
+  return mins
+}
+
+function slotDurationHours(start: string, end: string): number {
+  const s = hhmmToMinutes(start, false)
+  const e = hhmmToMinutes(end, true)
+  if (s < 0 || e < 0 || e <= s) return 0
+  return Math.round(((e - s) / 60) * 100) / 100
+}
+
+function formatHoursHuman(hours: number): string {
+  if (!Number.isFinite(hours) || hours <= 0) return '0 小时'
+  const clean = Number.isInteger(hours) ? String(hours) : hours.toFixed(1)
+  if (hours >= 24 && hours % 24 === 0) {
+    return `${clean} 小时（${hours / 24} 天）`
+  }
+  if (hours > 24) {
+    const d = Math.floor(hours / 24)
+    const rem = Math.round((hours - d * 24) * 10) / 10
+    return `${clean} 小时（${d} 天 ${rem} 小时）`
+  }
+  return `${clean} 小时`
+}
+
+/** 均分 24 小时（00:00 → 24:00），首尾严格无缝咬合 */
+function evenTimetable(rows: Row[]): Row[] {
+  const liveIndices = rows.map((r, i) => (r.enabled ? i : -1)).filter((i) => i >= 0)
+  const count = liveIndices.length
+  if (count === 0) return rows
+  const base = Math.floor(1440 / count)
+  const remainder = 1440 - base * count
+  let cursor = 0
+  const map = new Map<number, { start: string; end: string; hours: number }>()
+  liveIndices.forEach((rowIdx, pos) => {
+    const start = minuteToHHMM(cursor, false)
+    const span = pos === count - 1 ? 1440 - cursor : base + (pos < remainder ? 1 : 0)
+    cursor += span
+    const end = minuteToHHMM(cursor, true)
+    map.set(rowIdx, { start, end, hours: Math.round((span / 60) * 100) / 100 })
+  })
+  return rows.map((row, idx) => {
+    const hit = map.get(idx)
+    if (!hit) return { ...row, start_time: '', end_time: '' }
+    return { ...row, start_time: hit.start, end_time: hit.end }
+  })
 }
 
 /** 把 total 天分给 count 个人，除不尽的余数全给最后一位 */
@@ -48,14 +141,6 @@ type MonthSpan = {
   filled: boolean
 }
 
-/** 一月一轮：把每行天数换算成「几号到几号」。
- *
- * 1 号起按顺序铺，最后一位一直排到月末（每月天数变了会自动伸缩）；
- * 前面各按自己填的天数，但会给后面每行留至少 1 天，避免把整月吃光。
- *
- * 停用的成员不占日子：引擎的 active_members 会把他过滤掉，这里要是还给他排段，
- * 界面上写着「1–10 / 11–20 / 21–31」，实际跑起来是「1–10 / 11–31」，表里不一。
- */
 function monthSpans(rows: Row[], monthDays: number): MonthSpan[] {
   const live = rows.filter((row) => row.enabled)
   let cursor = 1
@@ -81,44 +166,22 @@ function monthSpans(rows: Row[], monthDays: number): MonthSpan[] {
   })
 }
 
-/** 把「HH:MM 起始 + 时长小时」换算成「HH:MM 结束」；算到 24:00 归零成 00:00（表示到午夜） */
-function endFromStart(start: string, hours: number): string {
-  if (!start || !hours) return ''
-  const [sh, sm] = start.split(':').map(Number)
-  if (Number.isNaN(sh) || Number.isNaN(sm)) return ''
-  const total = (sh * 60 + sm + Math.round(hours * 60)) % (24 * 60)
-  const h = Math.floor(total / 60)
-  const m = total % 60
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
-}
-
-/** 由起止时刻算时长（小时）；end 为 00:00 表示到午夜，按 +24 小时算 */
-function slotDuration(start: string, end: string): number {
-  if (!start || !end) return 0
-  const [sh, sm] = start.split(':').map(Number)
-  const [eh, em] = end.split(':').map(Number)
-  if ([sh, sm, eh, em].some(Number.isNaN)) return 0
-  let minutes = eh * 60 + em - (sh * 60 + sm)
-  if (minutes <= 0) minutes += 24 * 60
-  return Math.round((minutes / 60) * 2) / 2
-}
-
-/** 把「距 0 点的分钟数」转成 HH:MM，1440 归零 */
-function minuteToHHMM(total: number): string {
-  const t = ((total % 1440) + 1440) % 1440
-  const h = Math.floor(t / 60)
-  const m = t % 60
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
+function detectInitialMode(group: ShiftGroup | null): ScheduleMode {
+  if (!group) return 'duration'
+  if (group.cycle === 'month') return 'month'
+  const enabled = (group.members ?? []).filter((m) => m.enabled)
+  if (enabled.length >= 2 && enabled.every((m) => m.start_time && m.end_time)) {
+    return 'timetable'
+  }
+  return 'duration'
 }
 
 type Props = {
   group: ShiftGroup | null
   servers: Server[]
-  /** 今天所在月份的天数，由后端按排班时区算好下发：平摊、日期区间、"本月 N 天" 全用它 */
   monthDays: number
   onClose: () => void
   onSaved: (message: string) => void
-  /** 在选择器里取消了某台机器的单机保活后，让父级刷新一次归属 */
   onKeepaliveCleared?: () => void
 }
 
@@ -131,67 +194,102 @@ export default function GroupDialog({
   onKeepaliveCleared,
 }: Props) {
   const editing = Boolean(group && group.id)
+  const initialMode = detectInitialMode(group)
+
   const [name, setName] = useState(group?.name ?? '联合换班')
   const [enabled, setEnabled] = useState(group?.enabled ?? true)
   const [failover, setFailover] = useState(group?.failover_enabled ?? true)
-  const [cycle, setCycle] = useState<Cycle>(group?.cycle === 'month' ? 'month' : 'day')
+  const [mode, setMode] = useState<ScheduleMode>(initialMode)
+
+  // 按时长轮换的切班基准：now = 立即从当前时间起算 / align = 对齐每日固定 24h 整点（如 00:00）
+  const [anchorMode, setAnchorMode] = useState<'keep' | 'now' | 'align'>(
+    editing && initialMode === 'duration' ? 'keep' : 'align',
+  )
+  const [anchorTime, setAnchorTime] = useState('00:00')
+
   const [rows, setRows] = useState<Row[]>(() => {
     if (group?.members?.length) {
-      return group.members.map((member) => ({
-        server_id: member.server_id,
-        hours: member.hours,
-        days: member.days ?? 0,
-        enabled: member.enabled,
-        slot_name: member.slot_name ?? '',
-        start_time: member.start_time ?? '',
-        end_time: member.end_time ?? '',
-      }))
+      return group.members.map((member) => {
+        const endDisplay =
+          member.end_time === '00:00' && member.start_time && member.start_time !== '00:00'
+            ? '24:00'
+            : member.end_time ?? ''
+        const hrs = member.hours || 24
+        return {
+          server_id: member.server_id,
+          hours: hrs,
+          unit: hrs >= 24 && hrs % 24 === 0 && hrs >= 72 ? 'day' : 'hour',
+          days: member.days ?? 0,
+          enabled: member.enabled,
+          slot_name: member.slot_name ?? '',
+          start_time: member.start_time ?? '',
+          end_time: endDisplay,
+        }
+      })
     }
-    return [emptyRow(), emptyRow()]
+    return [emptyRow(24), emptyRow(24)]
   })
+
   const [picking, setPicking] = useState<number | null>(null)
-  // 组绑定的记录改在这里选：一条域名只归一个组，选项只列还没被占用的
   const [record, setRecord] = useState(group?.ddns_record?.split('、')[0] ?? '')
   const [recordOptions, setRecordOptions] = useState<string[]>([])
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  // 日期框正在敲数字时的临时值：不然「9→20」敲到「2」就被夹到 9，第二位数字进不来
   const [dayDraft, setDayDraft] = useState<{ index: number; field: 'start' | 'end'; text: string } | null>(
     null,
   )
 
-  const total = rows
-    .filter((row) => row.enabled && row.server_id)
+  const liveIndices = rows.map((row, idx) => (row.enabled ? idx : -1)).filter((idx) => idx >= 0)
+  const firstLiveIndex = liveIndices[0] ?? 0
+  const lastLiveIndex = liveIndices[liveIndices.length - 1] ?? rows.length - 1
+
+  const totalDurationHours = rows
+    .filter((row) => row.enabled)
     .reduce((sum, row) => sum + (row.hours || 0), 0)
 
-  // 月模式每行的实际日期段：最后一位排到月末，前面按天数顺延（停用行不占日子）
   const spans = monthSpans(rows, monthDays)
-  // 「最后一位」指最后一个启用的成员：停用的行不参与排班，止日不该锁在他身上
   const isLastRow = (index: number) => !rows.slice(index + 1).some((row) => row.enabled)
-  // 「第一位」同理：停用行排在前面时，起日锁在第一个启用的成员身上
   const firstLive = (index: number) =>
     Boolean(rows[index]?.enabled) && !rows.slice(0, index).some((row) => row.enabled)
-  // 一个字都没填时不显示任何日期，避免看起来像已经分好了
   const anyDayFilled = rows.some((row) => row.enabled && (row.days || 0) > 0)
-
-  /** 切周期：只切模式，不替用户预填上半月/下半月，日期由他自己选 */
-  function changeCycle(next: Cycle) {
-    setCycle(next)
-    setError('')
-  }
 
   function labelOf(serverId: number): string {
     return servers.find((server) => server.id === serverId)?.label ?? '（实例已删除）'
   }
 
-  /** 底部预览：把当月怎么分的直接写成日期段，月末伸缩一眼可见 */
-  function monthPreview(): string {
-    const parts = rows
-      .map((row, index) => ({ row, span: spans[index] }))
-      .filter((item) => item.span.span > 0 && item.row.server_id)
-      .map((item) => `${item.span.startDay}–${item.span.endDay} 日 ${labelOf(item.row.server_id)}`)
-    if (parts.length === 0) return '选好实例后，这里显示当月怎么分'
-    return `本月 ${monthDays} 天：${parts.join(' ｜ ')}`
+  /** 切换排班模式时自动补全该模式的合理默认值，绝不留空框让人无从下手 */
+  function changeMode(next: ScheduleMode) {
+    setMode(next)
+    setError('')
+    if (next === 'timetable') {
+      const hasValid = rows
+        .filter((r) => r.enabled)
+        .every((r) => hhmmToMinutes(r.start_time, false) >= 0 && hhmmToMinutes(r.end_time, true) > 0)
+      if (!hasValid) {
+        setRows((current) => evenTimetable(current))
+      }
+    } else if (next === 'month') {
+      if (!anyDayFilled) {
+        const live = rows.filter((r) => r.enabled)
+        const spread = spreadDays(live.length, monthDays)
+        let cursor = 0
+        setRows((current) =>
+          current.map((row) => {
+            if (!row.enabled) return { ...row, days: 0 }
+            const d = spread[cursor] ?? 1
+            cursor += 1
+            return { ...row, days: d }
+          }),
+        )
+      }
+    } else if (next === 'duration') {
+      setRows((current) =>
+        current.map((row) => ({
+          ...row,
+          hours: row.hours > 0 ? row.hours : 24,
+        })),
+      )
+    }
   }
 
   function update(index: number, patch: Partial<Row>) {
@@ -204,12 +302,18 @@ export default function GroupDialog({
       const target = index + direction
       if (target < 0 || target >= next.length) return current
       ;[next[index], next[target]] = [next[target], next[index]]
+      // 时刻表模式下移动顺序后自动重新对齐起止衔接
+      if (mode === 'timetable') return evenTimetable(next)
       return next
     })
   }
 
   function remove(index: number) {
-    setRows((current) => current.filter((_, i) => i !== index))
+    setRows((current) => {
+      const next = current.filter((_, i) => i !== index)
+      if (mode === 'timetable') return evenTimetable(next)
+      return next
+    })
   }
 
   function add() {
@@ -218,41 +322,62 @@ export default function GroupDialog({
       setError('所有实例都已经在这个组里了')
       return
     }
-    setRows((current) => [...current, emptyRow()])
+    setRows((current) => {
+      const next = [...current, emptyRow(mode === 'duration' ? 24 : 8)]
+      if (mode === 'timetable') return evenTimetable(next)
+      if (mode === 'month') {
+        const live = next.filter((r) => r.enabled)
+        const spread = spreadDays(live.length, monthDays)
+        let cursor = 0
+        return next.map((r) => {
+          if (!r.enabled) return { ...r, days: 0 }
+          const d = spread[cursor] ?? 1
+          cursor += 1
+          return { ...r, days: d }
+        })
+      }
+      return next
+    })
     setError('')
   }
 
-  /** 平摊工时：24 小时按成员数均分，组员 1 从 0 点起步，依次首尾相接 */
-  function splitEvenly() {
-    if (rows.length === 0) return
-    if (rows.some((row) => !row.server_id)) {
-      setError('先把每行的实例选上，再平摊工时')
-      return
-    }
-    const count = rows.length
-    // 用分钟做整数均分，除不尽的余数补给最后一位，保证总和正好 24 小时
-    const base = Math.floor((24 * 60) / count)
-    const remainder = 24 * 60 - base * count
-    let cursor = 0
-    setRows((current) =>
-      current.map((row, index) => {
-        const start = minuteToHHMM(cursor)
-        const thisMinutes = index === count - 1 ? 24 * 60 - cursor : base + (index < remainder ? 1 : 0)
-        cursor += thisMinutes
-        const end = minuteToHHMM(cursor)
-        return { ...row, start_time: start, end_time: end, hours: slotDuration(start, end) }
-      }),
-    )
+  /** 一键给所有成员设同一个轮换时长（例如每台 24h = 每天换班、每台 48h = 两天一换） */
+  function applyGroupDuration(hours: number, unit: 'hour' | 'day' = 'hour') {
+    setRows((current) => current.map((row) => ({ ...row, hours, unit })))
     setError('')
   }
 
-  /** 平摊天数：当月天数按启用成员数均分，组员 1 从 1 号起步，余数给最后一位 */
+  /** 每日时刻表：均分 24 小时 */
+  function splitEvenly24h() {
+    setRows((current) => evenTimetable(current))
+    setError('')
+  }
+
+  /** 每日时刻表：首尾无缝联动 —— 改某行结束时刻自动同步给下一行起始时刻 */
+  function updateTimetableBoundary(index: number, field: 'start_time' | 'end_time', nextVal: string) {
+    setRows((current) => {
+      const next = current.map((r) => ({ ...r }))
+      const enabledIds = next.map((r, i) => (r.enabled ? i : -1)).filter((i) => i >= 0)
+      const pos = enabledIds.indexOf(index)
+      if (pos < 0) return current
+
+      next[index][field] = nextVal
+
+      if (field === 'end_time' && pos < enabledIds.length - 1) {
+        const nextRowIdx = enabledIds[pos + 1]
+        next[nextRowIdx].start_time = nextVal === '24:00' ? '00:00' : nextVal
+      } else if (field === 'start_time' && pos > 0) {
+        const prevRowIdx = enabledIds[pos - 1]
+        next[prevRowIdx].end_time = nextVal === '00:00' ? '24:00' : nextVal
+      }
+
+      return next
+    })
+    setError('')
+  }
+
+  /** 平摊天数（按月模式） */
   function splitDays() {
-    if (rows.length === 0) return
-    if (rows.some((row) => !row.server_id)) {
-      setError('先把每行的实例选上，再平摊天数')
-      return
-    }
     const live = rows.filter((row) => row.enabled)
     const spread = spreadDays(live.length, monthDays)
     let cursor = 0
@@ -267,18 +392,15 @@ export default function GroupDialog({
     setError('')
   }
 
-  /** 改月模式的止日：本行吃到这一天，后面各行的区间自动顺延 */
   function setEndDay(index: number, value: number) {
     if (!rows[index]?.enabled) return
     const start = spans[index].startDay || 1
-    // 后面还有几个启用的成员，就得给他留几天；停用的行不占位置
     const reserve = rows.slice(index + 1).filter((row) => row.enabled).length
     const max = Math.max(monthDays - reserve, start)
     const day = Math.min(Math.max(Math.round(value) || start, start), max)
     update(index, { days: day - start + 1 })
   }
 
-  /** 改月模式的起始日：等价于让上一个启用的成员提前收工，本行的止日保持不动 */
   function setStartDay(index: number, value: number) {
     if (index <= 0 || !rows[index]?.enabled) return
     const prevIndex = rows
@@ -305,7 +427,6 @@ export default function GroupDialog({
     )
   }
 
-  /** 日期输入框显示值：正在输入时用草稿，否则用算出来的日期段 */
   function dayValue(index: number, field: 'start' | 'end'): string {
     if (dayDraft && dayDraft.index === index && dayDraft.field === field) return dayDraft.text
     const span = spans[index]
@@ -313,41 +434,12 @@ export default function GroupDialog({
     return String(field === 'start' ? span.startDay : span.endDay)
   }
 
-  /** 边敲边生效：草稿留原文，实际排班按数字走 */
   function typeDay(index: number, field: 'start' | 'end', raw: string) {
     const text = raw.replace(/[^0-9]/g, '').slice(0, 2)
     setDayDraft({ index, field, text })
     if (!text) return
     if (field === 'end') setEndDay(index, Number(text))
     else setStartDay(index, Number(text))
-  }
-
-  /** 改起止时刻 → 实时回填该行工时 */
-  function updateTime(index: number, patch: { start_time?: string; end_time?: string }) {
-    setRows((current) =>
-      current.map((row, i) => {
-        if (i !== index) return row
-        const next = { ...row, ...patch }
-        next.hours = slotDuration(next.start_time, next.end_time)
-        return next
-      }),
-    )
-  }
-
-  /** 改工时 → 自动填该行起止时刻：起始 = 前一位的结束（首位从 00:00），结束 = 起始 + 工时 */
-  function updateHours(index: number, hours: number) {
-    setRows((current) => {
-      const start = index === 0 ? '00:00' : current[index - 1]?.end_time || '00:00'
-      return current.map((row, i) => {
-        if (i !== index) return row
-        // 按班次时长轮换（整组时刻都空）时只改 hours。一改就把时刻写进这一行，
-        // 整组立刻变成「部分成员填时刻」，保存时被「要么全填要么全空」拦住。
-        // 时刻表模式（这行已有起止）才联动回填，保持两边一致。
-        if (!row.start_time && !row.end_time) return { ...row, hours }
-        const end = endFromStart(start, hours)
-        return { ...row, hours, start_time: start, end_time: end }
-      })
-    })
   }
 
   useEffect(() => {
@@ -362,7 +454,6 @@ export default function GroupDialog({
     return () => {
       alive = false
     }
-    // 只在打开 / 切换组时取一次；record 变化不需要重拉选项
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [group?.id])
 
@@ -377,73 +468,88 @@ export default function GroupDialog({
       setError('至少需要两台实例')
       return
     }
-    if (cycle === 'month') {
-      // 一月一轮按日期排：每行都得落到具体日子，界面显示的是几号到几号
-      // （只看启用的行：停用的成员本来就不参与排班）
-      const hole = spans.findIndex((span, index) => rows[index].enabled && span.span < 1)
-      if (hole >= 0) {
-        setError(
-          isLastRow(hole)
-            ? '最后一位没有可排的日期了，先把前面成员的天数缩短一点'
-            : `第 ${hole + 1} 行还没排到日期，填一下止日或点「平摊天数」`,
-        )
-        return
-      }
-    } else if (total <= 0) {
-      setError('总时长必须大于 0')
-      return
-    }
     const ids = rows.map((row) => row.server_id)
     if (new Set(ids).size !== ids.length) {
       setError('同一台实例不能重复添加')
       return
     }
-    // 起止时刻要么全空（走老 hours 累加），要么成对填写；月模式根本不看时刻
-    for (const row of cycle === 'month' ? [] : rows) {
-      const hasStart = Boolean(row.start_time)
-      const hasEnd = Boolean(row.end_time)
-      if (hasStart !== hasEnd) {
-        setError('班次起止时刻要成对填写，或都留空')
+
+    if (mode === 'month') {
+      const hole = spans.findIndex((span, index) => rows[index].enabled && span.span < 1)
+      if (hole >= 0) {
+        setError(
+          isLastRow(hole)
+            ? '最后一位没有可排的日期了，先把前面成员的天数缩短一点'
+            : `第 ${hole + 1} 行还没排到日期，请填止日或点「平摊本月天数」`,
+        )
         return
       }
+    } else if (mode === 'duration') {
+      for (let i = 0; i < rows.length; i++) {
+        if (!rows[i].enabled) continue
+        if (!Number.isFinite(rows[i].hours) || rows[i].hours <= 0 || rows[i].hours > 720) {
+          setError(`第 ${i + 1} 行的运行时长需在 0.5–720 小时（30 天）之间`)
+          return
+        }
+      }
+      if (anchorMode === 'align' && !anchorTime) {
+        setError('请填写 24 小时制整点对齐时刻（例如 00:00）')
+        return
+      }
+    } else if (mode === 'timetable') {
+      for (let i = 0; i < rows.length; i++) {
+        if (!rows[i].enabled) continue
+        const s = hhmmToMinutes(rows[i].start_time, false)
+        const e = hhmmToMinutes(rows[i].end_time, true)
+        if (s < 0 || e < 0) {
+          setError(`第 ${i + 1} 行的 24 小时起止时刻未填写完整`)
+          return
+        }
+        if (e <= s) {
+          setError(`第 ${i + 1} 行的结束时刻必须晚于开始时刻（午夜结束选 24:00）`)
+          return
+        }
+      }
     }
-    // 只有部分成员填了时刻会被引擎当成「没填」整组退回按小时轮换，
-    // 界面上却还显示着时刻表 —— 直接拦住，别让它静默降级
-    const enabledRows = cycle === 'month' ? [] : rows.filter((row) => row.enabled)
-    const timedRows = enabledRows.filter((row) => row.start_time && row.end_time)
-    if (timedRows.length > 0 && timedRows.length !== enabledRows.length) {
-      setError('要么每台都填起止时刻（按时刻表轮换），要么全部留空（按班次时长轮换）')
-      return
+
+    const cycle = mode === 'month' ? 'month' : 'day'
+    const payload: Record<string, unknown> = {
+      id: group?.id ?? 0,
+      name,
+      enabled,
+      failover_enabled: failover,
+      cycle,
+      ddns_record: record,
+      members: rows.map((row, index) => ({
+        server_id: row.server_id,
+        hours:
+          mode === 'timetable'
+            ? slotDurationHours(row.start_time, row.end_time) || 1
+            : row.hours,
+        days: mode === 'month' ? spans[index].span : 0,
+        enabled: row.enabled,
+        slot_name: row.slot_name,
+        start_time: mode === 'timetable' ? row.start_time : '',
+        end_time: mode === 'timetable' ? (row.end_time === '24:00' ? '00:00' : row.end_time) : '',
+      })),
     }
+
+    if (mode === 'duration' && anchorMode === 'align' && anchorTime) {
+      payload.anchor_time = anchorTime
+    } else if (mode === 'duration' && anchorMode === 'now' && editing) {
+      payload.anchor_at = Math.floor(Date.now() / 1000)
+    }
+
     setBusy(true)
     try {
       const result = await post<{ id: number; bootstrap?: { error?: string } }>(
         '/api/v1/groups',
-        {
-          id: group?.id ?? 0,
-          name,
-          enabled,
-          failover_enabled: failover,
-          cycle,
-          ddns_record: record,
-          members: rows.map((row, index) => ({
-            server_id: row.server_id,
-            hours: row.hours,
-            // 月模式提交界面上实际显示的日期段，所见即所存
-            days: cycle === 'month' ? spans[index].span : 0,
-            enabled: row.enabled,
-            slot_name: row.slot_name,
-            start_time: cycle === 'month' ? '' : row.start_time,
-            end_time: cycle === 'month' ? '' : row.end_time,
-          })),
-        },
-        // 新建组会立刻按排班表整队（等引擎锁 + 开机 + 停待机），普通 20 秒不够
+        payload,
         SLOW_TIMEOUT_MS,
       )
       if (editing) {
         onSaved('换班组已更新')
       } else if (result?.bootstrap?.error) {
-        // 组本身已经存好，只是首轮整队没跑通 —— 说清楚，别让人以为组没建成
         onSaved('换班组已创建，但校正组员状态失败，详情见最近事件')
       } else {
         onSaved('换班组已创建，正在按排班表校正组员状态')
@@ -455,20 +561,28 @@ export default function GroupDialog({
     }
   }
 
+  function footerSummary(): string {
+    if (mode === 'month') {
+      return `按月循环 · 本月共 ${monthDays} 天`
+    }
+    if (mode === 'timetable') {
+      return '每日固定 24 小时循环（00:00–24:00）'
+    }
+    return totalDurationHours > 0
+      ? `完整周期 ${formatHoursHuman(totalDurationHours)}，按序循环`
+      : '请设置每台实例的当班时长'
+  }
+
   return (
     <Modal
       title={editing ? '编辑换班组' : '新建换班组'}
-      icon={<Repeat size={16} style={{ color: 'var(--green)' }} />}
+      icon={<Repeat size={16} style={{ color: 'var(--accent)' }} />}
       onClose={onClose}
       wide
       footer={
         <>
-          <span style={{ fontSize: 12, color: 'var(--muted)' }}>
-            {cycle === 'month'
-              ? monthPreview()
-              : total > 0
-                ? `一个周期 ${total} 小时，按顺序轮换`
-                : '选好实例后，这里显示一个周期多长'}
+          <span className="tnum" style={{ fontSize: 12, color: 'var(--muted)' }}>
+            {footerSummary()}
           </span>
           <span className="spacer" />
           <button className="btn" onClick={onClose}>
@@ -494,178 +608,368 @@ export default function GroupDialog({
           className="input"
           value={name}
           onChange={(event) => setName(event.target.value)}
-          placeholder="联合换班"
+          placeholder="例如：港新 48 小时轮换组"
         />
       </div>
 
       <div className="field">
-        <label>排班周期</label>
+        <label>轮班模式</label>
         <Segmented
-          value={cycle}
+          value={mode}
           options={[
-            { value: 'day', label: '一天一轮' },
-            { value: 'month', label: '一月一轮' },
+            { value: 'duration', label: '按时长轮换（推荐）' },
+            { value: 'timetable', label: '每日时刻表（24h）' },
+            { value: 'month', label: '按月日期排班' },
           ]}
-          onChange={changeCycle}
+          onChange={changeMode}
         />
         <div className="hint">
-          {cycle === 'month'
-            ? '周期 1 个月：组员按天轮换，每月 1 号 0 点从第 1 位开始，最后一位排到月末。'
-            : '周期 1 天：组员在 24 小时内轮换，填了起止时刻就按固定时刻表走。'}
+          {mode === 'duration'
+            ? '最灵活：每台自由设定连续当班小时或天数（如 12h / 24h / 48h / 72h / 7天），依次循环无缝交接。'
+            : mode === 'timetable'
+              ? '按 24 小时制固定时钟切分全天（00:00–24:00），改相邻节点时刻会自动无缝咬合，杜绝空档或重叠。'
+              : '按自然月 1 号到月末排日号，最后一位自动伸缩匹配 28 / 29 / 30 / 31 天，跨月自动重置。'}
         </div>
       </div>
+
+      {/* 模式一专属：全员快捷时长预设 + 24h 整点对齐基准 */}
+      {mode === 'duration' && (
+        <div className="field">
+          <label>
+            <Clock3 size={12} /> 切班整点对齐（24 小时制）
+          </label>
+          <div className="shift-anchor-bar">
+            <Segmented
+              value={anchorMode}
+              options={
+                editing && initialMode === 'duration'
+                  ? [
+                      { value: 'keep', label: '保持原基准' },
+                      { value: 'align', label: '按整点对齐' },
+                      { value: 'now', label: '立即重新起算' },
+                    ]
+                  : [
+                      { value: 'align', label: '按整点对齐' },
+                      { value: 'now', label: '立即从现在起算' },
+                    ]
+              }
+              onChange={setAnchorMode}
+            />
+            {anchorMode === 'align' && (
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                <span className="shift-ctrl-label">每天切班时刻</span>
+                <Time24Input
+                  value={anchorTime}
+                  onChange={setAnchorTime}
+                  placeholder="00:00"
+                  title="24 小时制切班基准（例如每 24h / 48h 在 00:00 或 04:00 准时切换）"
+                />
+              </div>
+            )}
+          </div>
+          <div className="hint">
+            {anchorMode === 'align'
+              ? `例如每台设 24h 或 48h、基准设 ${anchorTime || '00:00'}，则每隔 1 天 / 2 天都会精准在 ${anchorTime || '00:00'} 自动切班。`
+              : anchorMode === 'keep'
+                ? '保持当前排班进度与既有倒计时不变，不打断正在当班的实例。'
+                : '从点击保存的当前时刻立刻开始计第 1 位当班。'}
+          </div>
+        </div>
+      )}
 
       <div className="field">
         <label>
-          {cycle === 'month'
-            ? '轮换顺序（每台当班几号到几号）'
-            : '轮换顺序（每台运行多少小时 / 班次时刻）'}
+          {mode === 'duration'
+            ? '成员顺序与单班时长（支持 0.5–720 小时）'
+            : mode === 'timetable'
+              ? '成员顺序与 24 小时固定时段（首尾自动衔接）'
+              : '成员顺序与当月日期段（1 号起顺延至月末）'}
         </label>
+
         <div className="member-editor">
-          {rows.map((row, index) => (
-            <div className="member-row" key={`${row.server_id}-${index}`}>
-              <GripVertical size={14} style={{ color: 'var(--muted-soft)' }} />
-              <span className="member-order">{index + 1}</span>
-              <button
-                type="button"
-                className={`select member-pick${row.server_id ? '' : ' is-empty'}`}
-                title="点击选择实例"
-                onClick={() => setPicking(index)}
-              >
-                <span className="member-pick-text">
-                  {row.server_id ? labelOf(row.server_id) : '选择实例'}
-                </span>
-              </button>
-              <input
-                className="input member-slot"
-                value={row.slot_name}
-                placeholder="班次名称"
-                onChange={(event) => update(index, { slot_name: event.target.value })}
-              />
-              {cycle === 'day' ? (
-                <>
-                  <div className="member-times">
-                    <input
-                      className="input"
-                      type="time"
-                      value={row.start_time}
-                      onChange={(event) => updateTime(index, { start_time: event.target.value })}
-                      title="起始时刻"
-                    />
-                    <span className="member-time-sep">–</span>
-                    <input
-                      className="input"
-                      type="time"
-                      value={row.end_time}
-                      onChange={(event) => updateTime(index, { end_time: event.target.value })}
-                      title="结束时刻（到午夜选 00:00）"
-                    />
-                  </div>
-                  <div className="member-hours">
-                    <input
-                      className="input"
-                      type="number"
-                      min={0.5}
-                      step={0.5}
-                      value={row.hours}
-                      onChange={(event) => updateHours(index, Number(event.target.value))}
-                    />
-                    <span>小时</span>
-                  </div>
-                </>
-              ) : (
-                <div className="member-days">
+          {rows.map((row, index) => {
+            const displayDurationVal =
+              row.unit === 'day'
+                ? Math.round((row.hours / 24) * 10) / 10
+                : row.hours
+            const slotHours =
+              mode === 'timetable' ? slotDurationHours(row.start_time, row.end_time) : row.hours
+            return (
+              <div className="shift-row-card" key={`${row.server_id}-${index}`}>
+                {/* 第一行：排序号 + 实例选择 + 班次备注 + 排序删除 */}
+                <div className="shift-row-top">
+                  <GripVertical size={14} style={{ color: 'var(--muted-soft)', flexShrink: 0 }} />
+                  <span className="member-order">{index + 1}</span>
+                  <button
+                    type="button"
+                    className={`select member-pick${row.server_id ? '' : ' is-empty'}`}
+                    title="点击选择实例"
+                    onClick={() => setPicking(index)}
+                  >
+                    <span className="member-pick-text">
+                      {row.server_id ? labelOf(row.server_id) : '选择实例'}
+                    </span>
+                  </button>
                   <input
-                    className="input"
-                    type="text"
-                    inputMode="numeric"
-                    value={dayValue(index, 'start')}
-                    placeholder={firstLive(index) ? '1' : ''}
-                    readOnly={firstLive(index) || !row.enabled}
-                    title={
-                      firstLive(index)
-                        ? '每月从 1 号 0 点起算'
-                        : '起始日：改了等于让上一个成员提前收工'
-                    }
-                    onChange={(event) => typeDay(index, 'start', event.target.value)}
-                    onBlur={() => setDayDraft(null)}
+                    className="input member-slot"
+                    value={row.slot_name}
+                    placeholder="备注（选填）"
+                    onChange={(event) => update(index, { slot_name: event.target.value })}
                   />
-                  <span className="member-time-sep">–</span>
-                  <input
-                    className="input"
-                    type="text"
-                    inputMode="numeric"
-                    value={dayValue(index, 'end')}
-                    placeholder={isLastRow(index) ? String(monthDays) : ''}
-                    readOnly={isLastRow(index) || !row.enabled}
-                    title={
-                      !row.enabled
-                        ? '这个成员已停用，本月不排班'
-                        : isLastRow(index)
-                          ? `最后一位自动排到月末（本月 ${monthDays} 天）`
-                          : '结束日：本行上到这一天，后面的行顺延'
-                    }
-                    onChange={(event) => typeDay(index, 'end', event.target.value)}
-                    onBlur={() => setDayDraft(null)}
-                  />
-                  <span>日</span>
+                  <button
+                    type="button"
+                    className="btn ghost icon sm"
+                    title="上移"
+                    disabled={index === 0}
+                    onClick={() => move(index, -1)}
+                  >
+                    <ArrowUp size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost icon sm"
+                    title="下移"
+                    disabled={index === rows.length - 1}
+                    onClick={() => move(index, 1)}
+                  >
+                    <ArrowDown size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost icon sm"
+                    title="移除"
+                    disabled={rows.length <= 2}
+                    onClick={() => remove(index)}
+                  >
+                    <Trash2 size={13} style={{ color: 'var(--red)' }} />
+                  </button>
                 </div>
-              )}
-              <button
-                type="button"
-                className="btn ghost icon sm"
-                title="上移"
-                disabled={index === 0}
-                onClick={() => move(index, -1)}
-              >
-                <ArrowUp size={13} />
-              </button>
-              <button
-                type="button"
-                className="btn ghost icon sm"
-                title="下移"
-                disabled={index === rows.length - 1}
-                onClick={() => move(index, 1)}
-              >
-                <ArrowDown size={13} />
-              </button>
-              <button
-                type="button"
-                className="btn ghost icon sm"
-                title="移除"
-                onClick={() => remove(index)}
-              >
-                <Trash2 size={13} style={{ color: 'var(--red)' }} />
-              </button>
-            </div>
-          ))}
+
+                {/* 第二行：舒展的时间 / 时长 / 日期配置区，绝不挤扁截断 */}
+                <div className="shift-row-controls">
+                  {mode === 'duration' && (
+                    <>
+                      <span className="shift-ctrl-label">当班时长</span>
+                      <div className="shift-duration-box">
+                        <input
+                          className="input shift-duration-input"
+                          type="number"
+                          min={row.unit === 'day' ? 1 : 0.5}
+                          max={row.unit === 'day' ? 30 : 720}
+                          step={row.unit === 'day' ? 1 : 1}
+                          value={displayDurationVal || ''}
+                          onChange={(event) => {
+                            const raw = Number(event.target.value)
+                            if (Number.isNaN(raw)) return
+                            const hrs = row.unit === 'day' ? raw * 24 : raw
+                            update(index, { hours: Math.max(0.5, Math.min(720, hrs)) })
+                          }}
+                        />
+                        <div className="shift-unit-toggle" role="group" aria-label="时长单位">
+                          <button
+                            type="button"
+                            className={row.unit === 'hour' ? 'is-active' : ''}
+                            onClick={() => update(index, { unit: 'hour' })}
+                          >
+                            小时
+                          </button>
+                          <button
+                            type="button"
+                            className={row.unit === 'day' ? 'is-active' : ''}
+                            onClick={() =>
+                              update(index, {
+                                unit: 'day',
+                                hours: Math.min(720, Math.max(24, Math.round(row.hours / 24) * 24)),
+                              })
+                            }
+                          >
+                            天
+                          </button>
+                        </div>
+                      </div>
+                      <div className="shift-quick-chips">
+                        {DURATION_QUICK.map((preset) => (
+                          <button
+                            key={preset.hours}
+                            type="button"
+                            className={`shift-chip${row.hours === preset.hours ? ' is-active' : ''}`}
+                            onClick={() =>
+                              update(index, {
+                                hours: preset.hours,
+                                unit: preset.hours >= 168 ? 'day' : 'hour',
+                              })
+                            }
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
+                      <span className="shift-span-badge">{formatHoursHuman(row.hours)}</span>
+                    </>
+                  )}
+
+                  {mode === 'timetable' && (
+                    <>
+                      <span className="shift-ctrl-label">24h 时段</span>
+                      <Time24Input
+                        value={row.start_time}
+                        readOnly={(index === firstLiveIndex && row.start_time === '00:00') || !row.enabled}
+                        title={
+                          index === firstLiveIndex && row.start_time === '00:00'
+                            ? '每日时刻表固定从 00:00 起算'
+                            : '起始时刻（修改后将自动同步上一台的结束时刻）'
+                        }
+                        onChange={(val) => updateTimetableBoundary(index, 'start_time', val)}
+                      />
+                      <span className="member-time-sep">至</span>
+                      <Time24Input
+                        value={row.end_time}
+                        allow24
+                        readOnly={(index === lastLiveIndex && row.end_time === '24:00') || !row.enabled}
+                        title={
+                          index === lastLiveIndex && row.end_time === '24:00'
+                            ? '最后一位固定排至 24:00 午夜，保证全天无空档'
+                            : '结束时刻（修改后将自动衔接下一台的开始时刻）'
+                        }
+                        onChange={(val) => updateTimetableBoundary(index, 'end_time', val)}
+                      />
+                      <span className="shift-span-badge">
+                        {slotHours > 0 ? `共 ${slotHours} 小时` : '需早于结束'}
+                      </span>
+                    </>
+                  )}
+
+                  {mode === 'month' && (
+                    <>
+                      <span className="shift-ctrl-label">当月日期</span>
+                      <div className="member-days">
+                        <input
+                          className="input"
+                          type="text"
+                          inputMode="numeric"
+                          value={dayValue(index, 'start')}
+                          placeholder={firstLive(index) ? '1' : ''}
+                          readOnly={firstLive(index) || !row.enabled}
+                          title={
+                            firstLive(index)
+                              ? '每月从 1 号 0 点起算'
+                              : '起始日：修改将同步调整上一台收工日'
+                          }
+                          onChange={(event) => typeDay(index, 'start', event.target.value)}
+                          onBlur={() => setDayDraft(null)}
+                        />
+                        <span className="member-time-sep">至</span>
+                        <input
+                          className="input"
+                          type="text"
+                          inputMode="numeric"
+                          value={dayValue(index, 'end')}
+                          placeholder={isLastRow(index) ? String(monthDays) : ''}
+                          readOnly={isLastRow(index) || !row.enabled}
+                          title={
+                            !row.enabled
+                              ? '该成员已停用'
+                              : isLastRow(index)
+                                ? `最后一位自动排至月末（本月 ${monthDays} 天）`
+                                : '结束日：后面的成员自动顺延'
+                          }
+                          onChange={(event) => typeDay(index, 'end', event.target.value)}
+                          onBlur={() => setDayDraft(null)}
+                        />
+                        <span>日</span>
+                      </div>
+                      <span className="shift-span-badge">
+                        {spans[index]?.span ? `共 ${spans[index].span} 天` : '未排班'}
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+            )
+          })}
         </div>
-        <div className="member-toolbar">
-          <button className="btn sm" onClick={add}>
+
+        {/* 快捷操作栏 */}
+        <div className="member-toolbar" style={{ flexWrap: 'wrap', marginTop: 8 }}>
+          <button type="button" className="btn sm" onClick={add}>
             <Plus size={13} /> 添加成员
           </button>
-          {cycle === 'month' ? (
-            <button
-              className="btn sm"
-              title="当月天数按成员数均分，除不尽的余数给最后一位"
-              onClick={splitDays}
-            >
-              <Divide size={13} /> 平摊天数
+
+          {mode === 'duration' && (
+            <>
+              <button type="button" className="btn sm" onClick={() => applyGroupDuration(12, 'hour')}>
+                全员 12h
+              </button>
+              <button type="button" className="btn sm" onClick={() => applyGroupDuration(24, 'hour')}>
+                全员 24h（每天一换）
+              </button>
+              <button type="button" className="btn sm" onClick={() => applyGroupDuration(48, 'hour')}>
+                全员 48h（两天一换）
+              </button>
+              <button type="button" className="btn sm" onClick={() => applyGroupDuration(168, 'day')}>
+                全员 7 天
+              </button>
+            </>
+          )}
+
+          {mode === 'timetable' && (
+            <button type="button" className="btn sm" onClick={splitEvenly24h}>
+              <Divide size={13} /> 均分 24 小时
             </button>
-          ) : (
-            <button
-              className="btn sm"
-              title="24 小时按成员数均分，组员 1 从 0 点起步"
-              onClick={splitEvenly}
-            >
-              <Divide size={13} /> 平摊工时
+          )}
+
+          {mode === 'month' && (
+            <button type="button" className="btn sm" onClick={splitDays}>
+              <Divide size={13} /> 平摊本月 {monthDays} 天
             </button>
           )}
         </div>
-        <div className="hint">
-          {cycle === 'month'
-            ? '从 1 号 0 点起按日期依次轮换，不看小时边界；最后一位自动排到月末，2 月只有 28/29 天时会自己缩短。交班时先给下一位开机，确认运行后才把上一位节省停机。'
-            : '填写「班次名称 + 起止时刻」后按固定时刻表每天自动换班；留空则按「小时数」顺序轮换。交接同样先开下一位、确认运行后才停上一位。'}
+
+        {/* 实时可视化排班时间轴预览 */}
+        <div className="shift-preview-box">
+          <div className="shift-preview-head">
+            <strong>排班预览</strong>
+            <span className="tnum">{footerSummary()}</span>
+          </div>
+          <div className="shift-preview-bar">
+            {rows.map((row, idx) => {
+              if (!row.enabled) return null
+              const weight =
+                mode === 'month'
+                  ? Math.max(1, spans[idx]?.span || 1)
+                  : mode === 'timetable'
+                    ? Math.max(0.5, slotDurationHours(row.start_time, row.end_time) || 1)
+                    : Math.max(0.5, row.hours || 1)
+              const nameText = row.server_id ? labelOf(row.server_id) : `实例 ${idx + 1}`
+              const spanText =
+                mode === 'month'
+                  ? spans[idx]?.filled
+                    ? `${spans[idx].startDay}–${spans[idx].endDay}日`
+                    : ''
+                  : mode === 'timetable'
+                    ? `${row.start_time || '00:00'}–${row.end_time || '24:00'}`
+                    : `${row.hours}h`
+              return (
+                <div
+                  key={`${row.server_id}-${idx}`}
+                  className={`shift-preview-seg tone-${idx % 4}`}
+                  style={{ flexGrow: weight }}
+                  title={`${nameText} · ${spanText}`}
+                >
+                  {nameText} · {spanText}
+                </div>
+              )
+            })}
+          </div>
+          {mode === 'timetable' && (
+            <div className="shift-preview-ticks">
+              <span>00:00</span>
+              <span>06:00</span>
+              <span>12:00</span>
+              <span>18:00</span>
+              <span>24:00</span>
+            </div>
+          )}
         </div>
       </div>
 
@@ -693,7 +997,7 @@ export default function GroupDialog({
         <Switch label="启用该换班组" checked={enabled} onChange={setEnabled} />
         <Switch
           label="允许故障转移"
-          hint="当班流量达标，或当班被抢占后一直起不来，自动切到另一台成员；流量全超且无人可接时全局熔断停机。一月一轮按天代班：每天 0 点重新尝试原当班，恢复了就交回排班"
+          hint="当班流量达标，或当班被抢占后一直起不来，自动切到另一台成员；流量全超且无人可接时全局熔断停机。"
           checked={failover}
           onChange={setFailover}
         />

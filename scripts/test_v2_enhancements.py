@@ -42,7 +42,7 @@ if str(ROOT) not in sys.path:
 
 from fastapi.testclient import TestClient
 
-from app import aliyun, billing, db, ddns, dns, main, notify, ops, repo, shift
+from app import aliyun, api, billing, db, ddns, dns, main, notify, ops, repo, shift
 
 
 def _reset_db() -> None:
@@ -463,6 +463,132 @@ class TestV2Enhancements(unittest.TestCase):
         self.assertEqual(rec["target_id"], restored["香港-B"]["id"])
         self.assertEqual(repo.get_setting("traffic_warn_pct"), "85")
         self.assertEqual(repo.get_setting("notify_tg_api_base"), "https://tg.example.com")
+
+
+    def test_48h_duration_rotation_and_anchor_alignment(self) -> None:
+        """测试 v2.1.1 灵活时长轮换（48h / 96h 周期）与 24 小时制整点对齐。"""
+        import datetime as dt
+
+        s1 = repo.upsert_server(
+            {
+                "label": "香港-48A",
+                "access_key_id": "LTAI5tS1",
+                "access_key_secret": "SEC_S1",
+                "region_id": "cn-hongkong",
+                "instance_id": "i-s1",
+            }
+        )
+        s2 = repo.upsert_server(
+            {
+                "label": "香港-48B",
+                "access_key_id": "LTAI5tS2",
+                "access_key_secret": "SEC_S2",
+                "region_id": "cn-hongkong",
+                "instance_id": "i-s2",
+            }
+        )
+        tz = dt.timezone(dt.timedelta(hours=8))
+        now = dt.datetime(2026, 12, 9, 14, 30, tzinfo=tz).timestamp()
+
+        # 24 小时制整点对齐（04:00）
+        anchor_ts = api._resolve_anchor_time("04:00", "Asia/Shanghai", now_ts=now)
+        expected_anchor = int(dt.datetime(2026, 12, 9, 4, 0, tzinfo=tz).timestamp())
+        self.assertEqual(anchor_ts, expected_anchor)
+
+        # 若当前时刻早于 04:00，则回退到前一天 04:00，保证锚点不落未来
+        early = dt.datetime(2026, 12, 9, 2, 15, tzinfo=tz).timestamp()
+        self.assertEqual(
+            api._resolve_anchor_time("04:00", "Asia/Shanghai", now_ts=early),
+            int(dt.datetime(2026, 12, 8, 4, 0, tzinfo=tz).timestamp()),
+        )
+
+        # 每台 48 小时（完整周期 96 小时 / 4 天）
+        gid = repo.upsert_group(
+            {
+                "name": "48h轮换",
+                "enabled": True,
+                "cycle": "day",
+                "anchor_at": anchor_ts,
+                "members": [
+                    {"server_id": s1, "hours": 48},
+                    {"server_id": s2, "hours": 48},
+                ],
+            }
+        )
+        group = repo.get_group(gid) or {}
+
+        # 第 1 天 14:30 -> 机器 A 当班，下次切班精准落在 12-11 04:00（48 小时后）
+        picked1 = shift.duty_at(group, now)
+        self.assertIsNotNone(picked1)
+        self.assertEqual(picked1[0]["server_id"], s1)
+        self.assertEqual(
+            int(shift.next_switch_at(group, now) or 0),
+            int(dt.datetime(2026, 12, 11, 4, 0, tzinfo=tz).timestamp()),
+        )
+
+        # 第 3 天 05:00 -> 机器 B 当班，下次切班精准落在 12-13 04:00
+        day3 = dt.datetime(2026, 12, 11, 5, 0, tzinfo=tz).timestamp()
+        picked2 = shift.duty_at(group, day3)
+        self.assertIsNotNone(picked2)
+        self.assertEqual(picked2[0]["server_id"], s2)
+        self.assertEqual(
+            int(shift.next_switch_at(group, day3) or 0),
+            int(dt.datetime(2026, 12, 13, 4, 0, tzinfo=tz).timestamp()),
+        )
+
+    def test_720h_ceiling_and_keepalive_2400(self) -> None:
+        """测试单班时长放宽至 720 小时（30 天）以及保活 24:00 归一化。"""
+        s1 = repo.upsert_server(
+            {
+                "label": "长班A",
+                "access_key_id": "LTAI5tL1",
+                "access_key_secret": "SEC_L1",
+                "region_id": "cn-hongkong",
+                "instance_id": "i-l1",
+            }
+        )
+        s2 = repo.upsert_server(
+            {
+                "label": "长班B",
+                "access_key_id": "LTAI5tL2",
+                "access_key_secret": "SEC_L2",
+                "region_id": "cn-hongkong",
+                "instance_id": "i-l2",
+            }
+        )
+
+        # 720 小时（30 天）合法
+        gid = repo.upsert_group(
+            {
+                "name": "长周期组",
+                "enabled": True,
+                "cycle": "day",
+                "members": [
+                    {"server_id": s1, "hours": 720},
+                    {"server_id": s2, "hours": 168},
+                ],
+            }
+        )
+        self.assertGreater(gid, 0)
+
+        # 超过 720 小时拒绝
+        with self.assertRaises(ValueError):
+            repo.upsert_group(
+                {
+                    "id": gid,
+                    "name": "超长周期",
+                    "enabled": True,
+                    "cycle": "day",
+                    "members": [
+                        {"server_id": s1, "hours": 721},
+                        {"server_id": s2, "hours": 24},
+                    ],
+                }
+            )
+
+        # 保活运行时段支持 24:00 归一化为 00:00
+        start_t, end_t, _, _ = api._keepalive_window({"start_time": "08:00", "end_time": "24:00"})
+        self.assertEqual((start_t, end_t), ("08:00", "00:00"))
 
 
 if __name__ == "__main__":

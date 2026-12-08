@@ -3,6 +3,7 @@ import { HeartPulse, TriangleAlert } from 'lucide-react'
 import { post } from '../api'
 import type { Keepalive, Server } from '../types'
 import { Modal, Segmented, Switch } from './ui'
+import Time24Input from './Time24Input'
 
 type Props = {
   /** 新建时必传：从实例卡片「加入保活」或选机器之后进来 */
@@ -146,22 +147,19 @@ export default function KeepaliveDialog({ server, item, onClose, onSaved }: Prop
         <Segmented value={timeMode} options={MODE_OPTIONS} onChange={setTimeMode} />
         {timeMode === 'custom' && (
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 }}>
-            <input
-              className="input"
-              type="time"
-              style={{ flex: '1 1 0', width: 'auto' }}
+            <Time24Input
               value={startTime}
-              onChange={(event) => setStartTime(event.target.value)}
-              title="开始时刻"
+              onChange={setStartTime}
+              placeholder="08:00"
+              title="开始时刻（24 小时制）"
             />
-            <span className="member-time-sep">–</span>
-            <input
-              className="input"
-              type="time"
-              style={{ flex: '1 1 0', width: 'auto' }}
+            <span className="member-time-sep">至</span>
+            <Time24Input
               value={endTime}
-              onChange={(event) => setEndTime(event.target.value)}
-              title="结束时刻"
+              allow24
+              onChange={setEndTime}
+              placeholder="23:00"
+              title="结束时刻（24 小时制，到午夜选 24:00）"
             />
           </div>
         )}
