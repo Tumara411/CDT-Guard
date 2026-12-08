@@ -39,7 +39,7 @@ type Props = {
 }
 
 type Tab = 'general' | 'ddns' | 'notify' | 'ops' | 'about'
-type NotifyTab = 'channel' | 'category'
+type NotifyTab = 'channel' | 'category' | 'preview'
 
 const TIMEZONES = [
   'Asia/Shanghai',
@@ -310,9 +310,9 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
     <>
       <div className="page-head">
         <div>
-          <h1>设置</h1>
+          <h1>系统设置</h1>
           <p>
-            账号、巡检节奏、DDNS 解析与通知推送都在这里配置。切换左侧菜单即可，改完点底部「保存」生效。
+            管理员账号、巡检节奏、DDNS 动态解析、多渠道通知与在线升级均在此配置。改完点击底部「保存」生效。
           </p>
         </div>
       </div>
@@ -672,7 +672,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
                     onChange={(value) => patch((draft) => (draft.ddns.provider = value))}
                   />
                   <div className="hint">
-                    支持多级后缀（如 .com.cn / .co.uk / .eu.org）自动识别根域；记录类型（A / AAAA）在左侧「DNS解析」页逐条设置。
+                    支持多级后缀（如 .com.cn / .co.uk / .eu.org）自动识别根域；记录类型（A / AAAA）在左侧「DNS 解析」页逐条设置。
                   </div>
                 </div>
 
@@ -873,6 +873,12 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
                     onClick={() => setNotifyTab('category')}
                   >
                     通知类别
+                  </button>
+                  <button
+                    className={notifyTab === 'preview' ? 'on' : ''}
+                    onClick={() => setNotifyTab('preview')}
+                  >
+                    推送样式预览
                   </button>
                 </div>
 
@@ -1365,6 +1371,8 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
                     </div>
                   </>
                 )}
+
+                {notifyTab === 'preview' && <NotificationPreview />}
               </>
             )}
 
@@ -1411,6 +1419,206 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
         </div>
       </div>
     </>
+  )
+}
+
+function NotificationPreview() {
+  const [channel, setChannel] = useState<'telegram' | 'bark' | 'email'>('telegram')
+  const [scene, setScene] = useState<'shift' | 'failover' | 'breaker' | 'daily'>('shift')
+
+  const samples = {
+    shift: {
+      tone: 'ok' as const,
+      badge: '联合换班',
+      mark: '●',
+      title: 'CDT 换班完成 · 换班组：港新联合',
+      lead: '当前班次  第 2 班（12:00–24:00）',
+      barkLevel: 'active',
+      blocks: [
+        {
+          head: '🟢 当班实例  香港-主力',
+          rows: [
+            ['实例', 'i-j6c8a001', true],
+            ['地址', '47.243.12.32', true],
+            ['解析', '已同步', false],
+            ['地域', '中国香港', false],
+            ['流量', '148.62 GB', false],
+            ['状态', '运行中', false],
+          ],
+        },
+        {
+          head: '⚪ 停机实例  香港-备用',
+          rows: [
+            ['实例', 'i-j6c8a002', true],
+            ['地址', '47.243.13.33', true],
+            ['地域', '中国香港', false],
+            ['流量', '121.35 GB', false],
+            ['状态', '已停机（节省停机）', false],
+          ],
+        },
+      ],
+    },
+    failover: {
+      tone: 'warn' as const,
+      badge: '故障转移',
+      mark: '▲',
+      title: 'CDT 故障转移 · 换班组：港新联合',
+      lead: '当班实例流量已达停机阈值，已平滑切换至备用实例。',
+      barkLevel: 'active',
+      blocks: [
+        {
+          head: '🟢 接替实例  新加坡-二线',
+          rows: [
+            ['实例', 'i-t4n9b003', true],
+            ['地址', '47.243.14.34', true],
+            ['解析', '已同步', false],
+            ['地域', '新加坡', false],
+            ['流量', '96.08 GB', false],
+            ['状态', '运行中', false],
+          ],
+        },
+        {
+          head: '⚪ 超限实例  香港-主力',
+          rows: [
+            ['实例', 'i-j6c8a001', true],
+            ['地址', '47.243.12.32', true],
+            ['地域', '中国香港', false],
+            ['流量', '189.40 GB', false],
+            ['状态', '已停机（节省停机）', false],
+          ],
+        },
+      ],
+    },
+    breaker: {
+      tone: 'danger' as const,
+      badge: '全局熔断',
+      mark: '■',
+      title: 'CDT 全局熔断 · 换班组：港新联合',
+      lead: '双实例流量均已达停机阈值，已触发全局熔断，均已节省停机。',
+      barkLevel: 'timeSensitive · 穿透专注模式',
+      blocks: [
+        {
+          head: '⚪ 香港-主力',
+          rows: [
+            ['实例', 'i-j6c8a001', true],
+            ['地址', '47.243.12.32', true],
+            ['地域', '中国香港', false],
+            ['已用', '189.40 GB（阈值 188 GB）', false],
+            ['状态', '已停机（节省停机）', false],
+          ],
+        },
+      ],
+    },
+    daily: {
+      tone: 'info' as const,
+      badge: '每日简报',
+      mark: '◆',
+      title: 'CDT-Management 每日运行简报',
+      lead: '共纳管 3 台实例（1 台运行中） · 09:00',
+      barkLevel: 'active',
+      blocks: [
+        {
+          head: '🟢 香港-主力',
+          rows: [
+            ['实例', 'i-j6c8a001', true],
+            ['地域', '中国香港', false],
+            ['账单', '¥12.34  ·  余额 ¥1234.56', false],
+            ['流量', '148.62 / 200 GB（余 51.38 GB）', false],
+            ['占比', '74.3%  🟡 注意', false],
+          ],
+        },
+      ],
+    },
+  }
+
+  const cur = samples[scene]
+
+  return (
+    <div className="np-wrap">
+      <div className="np-toolbar">
+        <Segmented
+          value={channel}
+          onChange={(v) => setChannel(v as 'telegram' | 'bark' | 'email')}
+          options={[
+            { value: 'telegram', label: 'Telegram' },
+            { value: 'bark', label: 'Bark（iOS）' },
+            { value: 'email', label: 'HTML 邮件' },
+          ]}
+        />
+        <Segmented
+          value={scene}
+          onChange={(v) => setScene(v as 'shift' | 'failover' | 'breaker' | 'daily')}
+          options={[
+            { value: 'shift', label: '换班完成' },
+            { value: 'failover', label: '故障转移' },
+            { value: 'breaker', label: '全局熔断' },
+            { value: 'daily', label: '每日简报' },
+          ]}
+        />
+      </div>
+
+      {channel === 'bark' ? (
+        <div className={`np-card np-bark tone-${cur.tone}`}>
+          <div className="np-bark-top">
+            <span className="np-brand-mark">CDT</span>
+            <span className="np-bark-app">CDT-Management</span>
+            <span className="np-pill">{cur.barkLevel}</span>
+            <span className="np-time tnum">刚刚</span>
+          </div>
+          <div className="np-bark-title">{cur.title}</div>
+          <div className="np-bark-body">
+            <div>{cur.lead}</div>
+            {cur.blocks.map((blk) => (
+              <div key={blk.head} className="np-bark-blk">
+                <strong>{blk.head}</strong>
+                {blk.rows.slice(0, 4).map(([k, v]) => (
+                  <div key={String(k)}>
+                    {k}：{v}
+                  </div>
+                ))}
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : (
+        <div className={`np-card np-${channel} tone-${cur.tone}`}>
+          <div className="np-stripe" />
+          <div className="np-head">
+            <span className={`np-dot tone-${cur.tone}`} />
+            <strong>CDT-Management</strong>
+            <span className="np-ch-sub">
+              {channel === 'telegram' ? 'Telegram Bot' : 'SMTP HTML 邮件卡片'}
+            </span>
+            <span className={`np-badge tone-${cur.tone}`}>{cur.badge}</span>
+          </div>
+          <div className="np-body">
+            <div className="np-title">
+              {channel === 'telegram' && <span className={`np-mark tone-${cur.tone}`}>{cur.mark}</span>}
+              {cur.title}
+            </div>
+            <div className="np-lead">{cur.lead}</div>
+            {cur.blocks.map((blk) => (
+              <div key={blk.head} className="np-block">
+                <div className="np-block-head">{blk.head}</div>
+                {blk.rows.map(([k, v, isCode]) => (
+                  <div key={String(k)} className="np-row">
+                    <span className="np-key">{k}</span>
+                    {isCode ? <code className="np-code">{v}</code> : <span className="tnum">{v}</span>}
+                  </div>
+                ))}
+              </div>
+            ))}
+          </div>
+          {channel === 'email' && (
+            <div className="np-foot">由 CDT-Management 自动巡检推送 · 可在面板「系统设置 → 通知」调整规则</div>
+          )}
+        </div>
+      )}
+
+      <div className="hint" style={{ margin: 0 }}>
+        所有渠道共享统一「墨池 · Claude」编辑排版语义：Telegram 渲染等宽结构卡片、Bark 自动精简适配 iOS 锁屏并支持紧急告警穿透专注模式、邮件内置暖宣纸 HTML 卡片模板。
+      </div>
+    </div>
   )
 }
 

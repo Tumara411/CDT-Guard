@@ -42,7 +42,7 @@ VOLUME ["/data"]
 EXPOSE 8080
 
 LABEL org.opencontainers.image.title="CDT-Management" \
-      org.opencontainers.image.description="阿里云 CDT 抢占实例保活与联合换班控制台" \
+      org.opencontainers.image.description="阿里云 CDT 流量护盾、多机联合换班与双栈 DDNS 控制台" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${COMMIT}" \
       org.opencontainers.image.created="${BUILT_AT}" \

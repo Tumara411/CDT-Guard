@@ -319,9 +319,9 @@ class NotificationTest(unittest.TestCase):
             "threshold_gb": 18,
         }
         block = messages.report_block(server)
-        # 9.41 / 20 = 47.05%，按 200 算会变成 4.71%
-        self.assertIn("使用率：47.05%", block)
-        self.assertIn("剩余：10.59 GB", block)
+        # 9.41 / 20 = 47.05%（按 1 位小数展示为 47.1%），按 200 算会变成 4.7%
+        self.assertIn("占比  47.1%", block)
+        self.assertIn("余 10.59 GB", block)
 
     def test_limit_notification_follows_pool(self) -> None:
         """超限通知/事件文案跟着地域走：国内按 20 GB 口径，海外按 200 GB。"""
@@ -337,7 +337,7 @@ class NotificationTest(unittest.TestCase):
             messages.SCOPE_KEEPALIVE,
             "StopCharging",
         )
-        self.assertIn("已用：19.00 GB（阈值 18 GB）", domestic.text)
+        self.assertIn("已用  19.00 GB（阈值 18 GB）", domestic.text)
         self.assertNotIn("200", domestic.text)
 
         overseas = messages.over_limit(
@@ -346,8 +346,8 @@ class NotificationTest(unittest.TestCase):
             messages.SCOPE_KEEPALIVE,
             "StopCharging",
         )
-        self.assertIn("已用：199.00 GB（阈值 180 GB）", overseas.text)
-        self.assertIn("剩余：1.00 GB", messages.report_block(
+        self.assertIn("已用  199.00 GB（阈值 180 GB）", overseas.text)
+        self.assertIn("余 1.00 GB", messages.report_block(
             {**base, "label": "海外机", "region_id": "cn-hongkong",
              "traffic_used": 199.0, "quota_gb": 200, "threshold_gb": 180}
         ))

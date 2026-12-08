@@ -424,8 +424,8 @@ class TrafficProtection(_Base):
         self.assertTrue(self.sent, "超限停机必须通知")
         # 与换班「当班超限 + 关故障转移」同一份通知：同一件事同一套话，
         # 只有组名和「去点哪个按钮」不同
-        self.assertIn("全局熔断报告（均衡组：", self.sent[0].title)
-        self.assertIn("该均衡组没有启用故障转移", self.sent[0].html)
+        self.assertIn("全局熔断 · 均衡组：", self.sent[0].title)
+        self.assertIn("该均衡组未开启故障转移", self.sent[0].html)
         self.assertIn("立即均衡", self.sent[0].html)
 
     def test_stopped_duty_does_not_drift_to_another_member(self) -> None:
@@ -573,9 +573,9 @@ class TrafficProtection(_Base):
         balance.reconcile_all(dict(CONFIG, notify_on_breaker="1"), time.time())
         self.assertTrue(self.sent)
         text = self.sent[0].html
-        self.assertIn("📍 地域：", text)
-        self.assertIn("📈 已用：", text)
-        self.assertIn("状态：", text)
+        self.assertIn("  地域  ", text)
+        self.assertIn("  已用  ", text)
+        self.assertIn("  状态  ", text)
 
 
 class DutyRecovery(_Base):
@@ -674,7 +674,7 @@ class SettleNotice(_Base):
         # 概览和换班结算同格式：当班 + 待机台数
         self.assertIn("当班 均衡B，待机 2 台", str(event["detail"]))
         self.assertEqual(len(self.sent), 1, "自动均衡必须发通知")
-        self.assertIn("均衡完成报告", self.sent[0].title)
+        self.assertIn("均衡完成", self.sent[0].title)
         # 末条进度要写清「发没发出去」，不是内部渠道名
         self.assertEqual(event["progress"][-1]["text"], "通知已发送")
 
@@ -691,7 +691,7 @@ class SettleNotice(_Base):
         event = self._event("balance_manual")
         self.assertIn("手动均衡完成", str(event["title"]))
         self.assertEqual(len(self.sent), 1, "手动均衡必须发通知")
-        self.assertIn("手动均衡完成报告", self.sent[0].title)
+        self.assertIn("手动均衡完成", self.sent[0].title)
 
     def test_traffic_failover_uses_transfer(self) -> None:
         self._settle_on(self.a)
@@ -705,7 +705,7 @@ class SettleNotice(_Base):
         self.assertIn("当班 均衡B", str(event["detail"]))
         self.assertEqual(len(self.sent), 1, "故障转移必须发通知")
         # 通知标题与换班共用「故障转移」，靠范围括号区分归属
-        self.assertIn("故障转移报告", self.sent[0].title)
+        self.assertIn("故障转移", self.sent[0].title)
         self.assertIn("均衡组：", self.sent[0].title)
 
     def test_stall_failover_names_the_dead_one(self) -> None:
@@ -1204,9 +1204,9 @@ class SwitchStopsOthers(_Base):
 
         self.assertTrue(sent, "收尾后应该发一份均衡报告")
         html = sent[-1].html
-        self.assertIn("🟢 <b>当班账号 </b>", html)
-        self.assertIn("Stopped (StopCharging)", html, "停机的待机成员要写真实模式")
-        self.assertIn("🟢 状态：Running", html, "当班那台按真实状态写")
+        self.assertIn("🟢 <b>当班实例</b>", html)
+        self.assertIn("已停机（节省停机）", html, "停机的待机成员要写真实模式")
+        self.assertIn("  状态  运行中", html, "当班那台按真实状态写")
 
 
 class BreakerReportsRealState(_Base):

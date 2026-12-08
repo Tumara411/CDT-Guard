@@ -1,7 +1,7 @@
-/* 把 test-data/notify/*.html 截成 README 用的通知示例图。
-
-   前置：先跑 python scripts/notify_shots.py 生成 HTML
-   用法：node scripts/notify_shots.cjs
+/* 把 test-data/notify/showcase-{light,dark}.html 截成 README 用的高分通知示例图。
+   用法：
+     python scripts/notify_shots.py
+     node scripts/notify_shots.cjs
 */
 
 const { spawn } = require('child_process')
@@ -12,10 +12,9 @@ const path = require('path')
 const SRC = path.join(__dirname, '..', 'test-data', 'notify')
 const OUT = path.join(__dirname, '..', 'docs', 'screenshots')
 const PORT = 9334
-const WIDTH = 612 // 卡片 560 + body 左右各 26 的留白
-const PADDING = 26
 
 const BROWSERS = [
+  process.env.CHROME_PATH,
   'C:/Program Files/Google/Chrome/Application/chrome.exe',
   'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
@@ -23,7 +22,7 @@ const BROWSERS = [
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   '/usr/bin/google-chrome',
   '/usr/bin/chromium',
-]
+].filter(Boolean)
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -43,11 +42,11 @@ async function waitForDevtools(timeoutMs = 20000) {
       const page = targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl)
       if (page) return page.webSocketDebuggerUrl
     } catch (_error) {
-      /* 还没起来，继续等 */
+      /* waiting */
     }
     await sleep(300)
   }
-  throw new Error('DevTools 端口没就绪')
+  throw new Error('DevTools 端口未就绪')
 }
 
 class Cdp {
@@ -97,9 +96,7 @@ class Cdp {
       awaitPromise: true,
       returnByValue: true,
     })
-    if (result.exceptionDetails) {
-      throw new Error(result.exceptionDetails.text)
-    }
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.text)
     return result.result.value
   }
 
@@ -108,112 +105,74 @@ class Cdp {
     await this.send('Page.navigate', { url })
     await loaded
   }
-
-  async viewport(width, height, dsf = 2) {
-    await this.send('Emulation.setDeviceMetricsOverride', {
-      width,
-      height,
-      deviceScaleFactor: dsf,
-      mobile: false,
-    })
-  }
-
-  async shot(file) {
-    const { data } = await this.send('Page.captureScreenshot', {
-      format: 'png',
-      fromSurface: true,
-      captureBeyondViewport: true,
-    })
-    fs.writeFileSync(path.join(OUT, file), Buffer.from(data, 'base64'))
-  }
 }
 
-;(async () => {
-  if (!fs.existsSync(SRC)) {
-    throw new Error(`没找到 ${SRC}，先跑 python scripts/notify_shots.py`)
-  }
+async function main() {
   fs.mkdirSync(OUT, { recursive: true })
-
-  // 下划线开头的是给总览用的中间页，单独处理
-  const pages = fs
-    .readdirSync(SRC)
-    .filter((name) => name.endsWith('.html') && !name.startsWith('_'))
-    .sort()
-  if (!pages.length) throw new Error(`${SRC} 里没有 html`)
-
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'cdt-notify-'))
-  const browser = spawn(
-    findBrowser(),
+  const browser = findBrowser()
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'cdt-notify-cdp-'))
+  const child = spawn(
+    browser,
     [
-      '--headless=new',
       `--remote-debugging-port=${PORT}`,
       `--user-data-dir=${profile}`,
+      '--headless=new',
+      '--disable-gpu',
       '--no-first-run',
       '--no-default-browser-check',
-      '--disable-extensions',
-      '--hide-scrollbars',
-      '--force-color-profile=srgb',
-      '--allow-file-access-from-files',
       'about:blank',
     ],
     { stdio: 'ignore' },
   )
 
-  let cdp
   try {
     const wsUrl = await waitForDevtools()
     const socket = new WebSocket(wsUrl)
     await new Promise((resolve, reject) => {
-      socket.addEventListener('open', resolve)
-      socket.addEventListener('error', reject)
+      socket.addEventListener('open', resolve, { once: true })
+      socket.addEventListener('error', reject, { once: true })
     })
-    cdp = new Cdp(socket)
+    const cdp = new Cdp(socket)
     await cdp.send('Page.enable')
     await cdp.send('Runtime.enable')
 
-    for (const name of pages) {
-      const url = 'file:///' + path.join(SRC, name).replace(/\\/g, '/')
-      await cdp.viewport(WIDTH, 900)
-      await cdp.goto(url)
-      await sleep(500)
-
-      // 按卡片实际高度裁掉下方空白，图不带大片底色
-      const cardHeight = await cdp.evaluate(
-        `Math.ceil(document.querySelector('.card').getBoundingClientRect().height)`,
-      )
-      const height = cardHeight + PADDING * 2
-      await cdp.viewport(WIDTH, height)
-      await sleep(300)
-
-      const png = name.replace(/\.html$/, '.png')
-      await cdp.shot(png)
-      console.log(`  ✓ ${png}  (${WIDTH}×${height})`)
-    }
-
-    // README 用的总览：九张卡片 3×3，按整页高度截，比例交给 README 的 width 控制
-    const overview = path.join(SRC, '_overview.html')
-    if (fs.existsSync(overview)) {
-      await cdp.goto('file:///' + overview.replace(/\\/g, '/'))
-      await sleep(600)
-      const size = await cdp.evaluate(`(() => {
-        const d = document.documentElement
-        return { w: d.scrollWidth, h: d.scrollHeight }
-      })()`)
-      await cdp.viewport(size.w, size.h + 4, 1.5)
-      await sleep(500)
-      const { data } = await cdp.send('Page.captureScreenshot', {
-        format: 'png',
-        fromSurface: true,
-        captureBeyondViewport: true,
+    for (const theme of ['light', 'dark']) {
+      const htmlPath = path.join(SRC, `showcase-${theme}.html`)
+      const fileUrl = 'file:///' + htmlPath.replace(/\\/g, '/')
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: 1480,
+        height: 1200,
+        deviceScaleFactor: 2,
+        mobile: false,
       })
-      fs.writeFileSync(path.join(OUT, '25-notify-overview.png'), Buffer.from(data, 'base64'))
-      console.log(`  ✓ 25-notify-overview.png  (${size.w}×${size.h} @1.5x)`)
+      await cdp.goto(fileUrl)
+      await sleep(300)
+      const height = await cdp.evaluate('Math.ceil(document.body.scrollHeight)')
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: 1480,
+        height,
+        deviceScaleFactor: 2,
+        mobile: false,
+      })
+      await sleep(150)
+      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' })
+      const outFile = path.join(OUT, `notify-showcase-${theme}.png`)
+      fs.writeFileSync(outFile, Buffer.from(data, 'base64'))
+      console.log(`captured ${outFile} (1480x${height}@2x)`)
     }
+    socket.close()
   } finally {
-    if (cdp) cdp.socket.close()
-    browser.kill()
+    child.kill()
+    await sleep(300)
+    try {
+      fs.rmSync(profile, { recursive: true, force: true })
+    } catch (_e) {
+      /* Windows 下浏览器进程释放句柄略有延迟，忽略临时目录清理错误 */
+    }
   }
-})().catch((error) => {
-  console.error('截图失败：' + error.message)
+}
+
+main().catch((err) => {
+  console.error(err)
   process.exit(1)
 })

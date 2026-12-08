@@ -3171,9 +3171,9 @@ class Engine:
             raise ValueError("只支持 start / stop")
         server = repo.get_server(server_id, decrypt_secret=True)
         if server is None:
-            raise ValueError("服务器不存在")
+            raise ValueError("实例不存在")
         if not str(server.get("instance_id") or "").strip():
-            raise ValueError("这台服务器还没填实例 ID，无法启停")
+            raise ValueError("该实例尚未填写实例 ID，无法启停")
 
         label = "开机" if action == "start" else "停机"
         target_status = "Running" if action == "start" else "Stopped"
@@ -3300,7 +3300,7 @@ class Engine:
         )
         results = notify.send_all(config, message)
         repo.set_flag(flag)
-        event_id = repo.add_event("daily_report", messages.ev("每日报告已推送"), f"已推送 / {len(servers)} 台服务器")
+        event_id = repo.add_event("daily_report", messages.ev("每日简报已推送"), f"已推送 / {len(servers)} 台实例")
         notify.note_notify(event_id, results)
         return True
 

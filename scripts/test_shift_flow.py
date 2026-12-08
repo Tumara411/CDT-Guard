@@ -205,7 +205,7 @@ class ManualSwitch(unittest.TestCase):
             self._reconcile()
 
         # 收尾推一条「手动换班完成」报告，只推一次
-        self.assertEqual(self.sent, ["CDT 手动换班完成报告（换班组：手换组）"], self.sent)
+        self.assertEqual(self.sent, ["CDT 手动换班完成 · 换班组：手换组"], self.sent)
 
         events = repo.list_events(limit=50, group_id=self.group_id)
         manual = [e for e in events if e["kind"] == "manual"]
@@ -683,7 +683,7 @@ class ManualSwitchTimetable(unittest.TestCase):
         self.assertEqual(texts[-2:], ["全部状态确认完毕", "通知已发送"], texts)
         self.assertFalse([e["title"] for e in events if e["title"].endswith("故障转移")], events)
         # 报告标题「手动换班完成」
-        self.assertEqual(self.sent, ["CDT 手动换班完成报告（换班组：时刻表组）"], self.sent)
+        self.assertEqual(self.sent, ["CDT 手动换班完成 · 换班组：时刻表组"], self.sent)
 
 
 class Timezone(unittest.TestCase):

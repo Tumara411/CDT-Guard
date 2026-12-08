@@ -315,6 +315,28 @@ def _send_telegram(config: dict[str, str], message: Message) -> None:
 BARK_LIMIT = 3500
 _BARK_LEVELS = {"active", "timeSensitive", "passive", "critical"}
 _URGENT_KINDS = {"breaker", "limit_stop", "error", "balance_breaker", "balance_limit", "balance_error"}
+_RULE_RE = re.compile(r"^[─━\-]{6,}$")
+
+
+def format_bark_body(message: Message) -> str:
+    """为 Bark（iOS 锁屏/通知中心）生成精炼无冗余的正文：去重标题行、收起长横线。"""
+    raw = str(message.fields.get("body_text") or "").strip()
+    if not raw:
+        raw = (message.text or _strip_tags(message.html) or message.title).strip()
+    lines: list[str] = []
+    for line in raw.replace("\r\n", "\n").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if _RULE_RE.match(stripped):
+            lines.append("")
+            continue
+        # 将双空格键值行收敛为紧凑「键：值」，避免 iPhone 窄屏折行
+        compact = re.sub(r"^(\S{2,4})\s{2,}(.+)$", r"\1：\2", stripped)
+        lines.append(compact)
+    body = "\n".join(lines).strip()
+    body = re.sub(r"\n{3,}", "\n\n", body)
+    return _clip(body or message.title, BARK_LIMIT)
 
 
 def _send_bark(config: dict[str, str], message: Message) -> None:
@@ -327,11 +349,11 @@ def _send_bark(config: dict[str, str], message: Message) -> None:
         raise ValueError("Bark 服务端地址必须以 http:// 或 https:// 开头")
 
     title = message.title.strip() or settings.BRAND
-    if not title.startswith(settings.BRAND):
+    if not title.startswith(("CDT", settings.BRAND)):
         title = f"{settings.BRAND} · {title}"
 
-    body_text = _clip((message.text or _strip_tags(message.html) or title).strip(), BARK_LIMIT)
-    level = (config.get("notify_bark_level") or "active").strip()
+    body_text = format_bark_body(message)
+    level = (config.get("notify_bark_level") or "auto").strip()
     if level == "auto":
         level = "timeSensitive" if message.kind in _URGENT_KINDS else "active"
     elif level not in _BARK_LEVELS:
@@ -382,14 +404,92 @@ def _send_bark(config: dict[str, str], message: Message) -> None:
 # 邮件
 # --------------------------------------------------------------------------
 
-def _email_html(message: Message) -> str:
-    body = message.html.replace("\r\n", "\n").replace("\n", "<br>\n")
-    style = (
-        "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,"
-        "'PingFang SC','Microsoft YaHei',sans-serif;"
-        "font-size:14px;line-height:1.8;color:#1f2328"
+_EMAIL_ACCENT = {
+    "ok": ("#5F8A52", "#EDF4EB", "正常"),
+    "warn": ("#C8623F", "#FBF0EC", "注意"),
+    "danger": ("#C53B3B", "#FCEEEE", "紧急"),
+    "info": ("#4F7EA6", "#EEF3F8", "简报"),
+}
+
+
+def render_email_html(message: Message) -> str:
+    """渲染与 WebUI 一致的「墨池 · Claude」暖宣纸编辑风 HTML 邮件卡片。"""
+    import html as _html
+
+    tone = str(message.fields.get("tone") or "")
+    if tone not in _EMAIL_ACCENT:
+        if message.kind in _URGENT_KINDS:
+            tone = "danger"
+        elif "warn" in message.kind or "failover" in message.kind or "error" in message.kind:
+            tone = "warn"
+        elif message.kind in ("daily_report", "test"):
+            tone = "info"
+        else:
+            tone = "ok"
+    accent, pill_bg, default_badge = _EMAIL_ACCENT[tone]
+    badge = _html.escape(str(message.fields.get("badge") or default_badge))
+    title_text = _html.escape(message.title or settings.BRAND)
+
+    raw_body = str(message.fields.get("body_html") or message.html or "").replace("\r\n", "\n").strip()
+    # 把细线分隔符转成真正的 HTML 发丝横线，<code> 渲染成暖宣纸胶囊
+    sections: list[str] = []
+    for line in raw_body.splitlines():
+        if _RULE_RE.match(line.strip()):
+            sections.append(
+                '<div style="height:1px;background:#E6E1D8;margin:12px 0;"></div>'
+            )
+            continue
+        styled = line.replace(
+            "<code>",
+            '<code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+            'font-size:12px;background:#ECE8E1;color:#262523;padding:2px 6px;border-radius:4px;">',
+        )
+        if styled.startswith("  "):
+            parts = re.split(r"\s{2,}", styled.strip(), maxsplit=1)
+            if len(parts) == 2:
+                sections.append(
+                    '<div style="display:flex;font-size:13px;line-height:1.75;color:#3B3936;">'
+                    f'<span style="display:inline-block;min-width:44px;color:#7D776E;">{parts[0]}</span>'
+                    f'<span style="color:#262523;">{parts[1]}</span>'
+                    "</div>"
+                )
+                continue
+        sections.append(f'<div style="font-size:13.5px;line-height:1.7;color:#262523;">{styled or "&nbsp;"}</div>')
+
+    content_html = "\n".join(sections)
+    brand_esc = _html.escape(settings.BRAND)
+
+    return (
+        '<!doctype html><html lang="zh-CN"><body style="margin:0;padding:24px 16px;background:#F5F4F1;'
+        "font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','Segoe UI','PingFang SC',"
+        '\'Microsoft YaHei\',sans-serif;color:#262523;">'
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0">'
+        '<tr><td align="center">'
+        '<div style="max-width:560px;width:100%;text-align:left;background:#FDFCFA;'
+        'border:1px solid #E3DFD7;border-radius:14px;overflow:hidden;">'
+        f'<div style="height:3px;background:{accent};"></div>'
+        '<div style="padding:14px 20px;border-bottom:1px solid #ECE8E1;background:#FAF8F4;">'
+        f'<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:{accent};'
+        'vertical-align:middle;margin-right:8px;"></span>'
+        f'<span style="font-size:12.5px;font-weight:600;color:#262523;letter-spacing:-0.01em;">{brand_esc}</span>'
+        f'<span style="float:right;font-size:11px;font-weight:600;color:{accent};background:{pill_bg};'
+        f'padding:2px 8px;border-radius:999px;">{badge}</span>'
+        "</div>"
+        '<div style="padding:18px 20px 20px;">'
+        f'<div style="font-size:16px;font-weight:650;color:#1D1C1A;letter-spacing:-0.02em;margin:0 0 12px;">{title_text}</div>'
+        f"{content_html}"
+        "</div>"
+        '<div style="padding:11px 20px;border-top:1px solid #ECE8E1;background:#FAF8F4;'
+        'font-size:11.5px;color:#8A8379;">'
+        f"由 {brand_esc} 自动巡检推送 · 可在面板「系统设置 → 通知」调整规则"
+        "</div>"
+        "</div>"
+        "</td></tr></table></body></html>"
     )
-    return f'<div style="{style}">{body}</div>'
+
+
+def _email_html(message: Message) -> str:
+    return render_email_html(message)
 
 
 def _send_email(config: dict[str, str], message: Message) -> None:
@@ -449,7 +549,13 @@ def _send_webhook(config: dict[str, str], message: Message) -> None:
     body = config.get("notify_wh_body", "")
     if not body:
         body = json.dumps(
-            {"title": message.title, "text": message.text, "kind": message.kind},
+            {
+                "title": message.title,
+                "text": message.text,
+                "kind": message.kind,
+                "tone": message.fields.get("tone") or "info",
+                "summary": message.fields.get("summary") or "",
+            },
             ensure_ascii=False,
         )
     else:

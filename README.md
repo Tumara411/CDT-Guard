@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/banner-light.svg">
-    <img alt="CDT-Management — Aliyun CDT Traffic Shield & Multi-Node Orchestrator" src="docs/banner-light.svg" width="100%">
+    <img alt="CDT-Management — 阿里云 CDT 流量护盾、多机联合换班与双栈 DDNS 控制台" src="docs/banner-light.svg" width="100%">
   </picture>
 </p>
 
@@ -15,62 +15,112 @@
 </p>
 
 <p align="center">
-  <a href="#界面预览">界面预览</a> &nbsp;·&nbsp;
-  <a href="#系统架构">系统架构</a> &nbsp;·&nbsp;
-  <a href="#v20-强化特性">v2.0 特性</a> &nbsp;·&nbsp;
-  <a href="#核心调度模块">调度模块</a> &nbsp;·&nbsp;
+  <a href="#界面与通知预览">界面与通知</a> &nbsp;·&nbsp;
+  <a href="#核心能力">核心能力</a> &nbsp;·&nbsp;
+  <a href="#工作原理">工作原理</a> &nbsp;·&nbsp;
   <a href="#快速部署">快速部署</a> &nbsp;·&nbsp;
   <a href="#权限安全与运维">权限与运维</a> &nbsp;·&nbsp;
-  <a href="#常见问题">常见问题</a>
+  <a href="#常见问题">常见问题</a> &nbsp;·&nbsp;
+  <a href="CHANGELOG.md">更新日志</a>
 </p>
 
 ---
 
-**CDT-Management** 是一套轻量级自托管 Docker 面板，面向使用阿里云 CDT（云数据传输）免费流量池的 ECS 实例，统一提供**超限强制停机护盾**、**单机保活**、**多机联合换班**、**多机流量均衡**与**双栈动态 DNS**。
+**CDT-Management** 是一套轻量级自托管 Docker 面板，面向使用阿里云 CDT（云数据传输）免费流量池的 ECS 实例，一站式提供**超限强制节省停机护盾**、**单机保活**、**多机联合换班**、**多机流量均衡**、**双栈动态 DNS**、**四渠道统一告警**与**面板在线热升级**。
 
 > [!NOTE]
-> 本项目基于原作者 **BeacherZ** 的 [**BeacherZ/cdt-management**](https://github.com/BeacherZ/cdt-management)（MIT）深度演进强化，保留全部原项目稳定性设计并完整继承其上游致谢（[**BeacherZ/dailycheckin-plus**](https://github.com/BeacherZ/dailycheckin-plus)）；新版 **墨池 · Claude** 界面视觉与交互结构致敬 [**monitor-probe/monitor-theme-default**](https://github.com/monitor-probe/monitor-theme-default)（MIT）与 [**ayingQAQ/monitor-ascii-pond**](https://github.com/ayingQAQ/monitor-ascii-pond)（MIT）。详情见 [NOTICE.md](NOTICE.md)。
+> 本项目基于 [**BeacherZ/cdt-management**](https://github.com/BeacherZ/cdt-management)（MIT）演进强化，完整保留原项目稳定性架构并继承其上游致谢（[**BeacherZ/dailycheckin-plus**](https://github.com/BeacherZ/dailycheckin-plus)）；默认「墨池 · Claude」界面与排版美学致敬 [**monitor-probe/monitor-theme-default**](https://github.com/monitor-probe/monitor-theme-default)（MIT）与 [**ayingQAQ/monitor-ascii-pond**](https://github.com/ayingQAQ/monitor-ascii-pond)（MIT）。详细版权与依赖清单见 [NOTICE.md](NOTICE.md)。
 
 ---
 
-## 界面预览
+## 界面与通知预览
 
-默认启用 **墨池 · Claude（Inkpond）** 主题——温润宣纸浅色（`#F5F4F1`）与暖咖炭黑深色（`#1A1917`）双色自适应，内置像素 ASCII 锦鲤背景、点阵地域地球、等宽遥测数字与双线流量分布图；顶栏支持一键切换景效（`锦鲤` / `收起`）与深浅模式（`浅色` / `深色` / `跟随系统`），亦可在「设置 → 外观」切换为经典「蓝色玻璃」主题。
+面板、图表与多渠道推送全面统一为 **墨池 · Claude（Inkpond）** 视觉语言——温润宣纸浅色（`#F5F4F1`）与暖咖炭黑深色（`#1A1917`）双色自适应，克制陶土橙（`#C8623F`）点缀，等宽遥测数字清晰易读；顶栏支持一键切换景效（`锦鲤` / `收起`）与深浅模式（`浅色` / `深色` / `跟随系统`），亦可在「系统设置 → 外观」切回「蓝色玻璃」皮肤。
+
+### 运行概览（深浅双色自适应）
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <a href="docs/screenshots/03-dashboard-dark.png">
-        <img src="docs/screenshots/03-dashboard-dark.png" alt="运行概览 · 深色暖咖" width="100%">
+      <a href="docs/screenshots/dashboard-dark.png">
+        <img src="docs/screenshots/dashboard-dark.png" alt="运行概览 · 深色暖咖" width="100%">
       </a>
       <br>
-      <sub><strong>深色暖咖（Inkpond Dark）</strong> · 暖咖底色、陶土橙标记与锦鲤动效</sub>
+      <sub><strong>深色暖咖（Inkpond Dark）</strong> · 24h 实测走势、像素锦鲤与点阵地域地球</sub>
     </td>
     <td width="50%" align="center">
-      <a href="docs/screenshots/02-dashboard.png">
-        <img src="docs/screenshots/02-dashboard.png" alt="运行概览 · 浅色宣纸" width="100%">
+      <a href="docs/screenshots/dashboard-light.png">
+        <img src="docs/screenshots/dashboard-light.png" alt="运行概览 · 浅色宣纸" width="100%">
       </a>
       <br>
-      <sub><strong>浅色宣纸（Inkpond Light）</strong> · 宣纸卡片、发丝描边与点阵地域筛选</sub>
+      <sub><strong>浅色宣纸（Inkpond Light）</strong> · 宣纸卡片、发丝描边与快捷地域筛选</sub>
     </td>
   </tr>
 </table>
 
-<details>
-<summary>查看通知推送示例（Telegram / Bark / 邮件 / Webhook）</summary>
-<br>
+### 单实例 7 天历史流量与阈值触达预测（ETA）
+
+在「运行概览」或「实例管理」中点击任意实例的流量条或曲线图标，即可查看近 24 小时 / 近 7 天累计流量走势、时段增量柱、每日新增分布与预计触达停机阈值的时间（ETA），自动兼容月初 CDT 清零且不产生额外阿里云 API 调用：
+
 <p align="center">
-  <a href="docs/screenshots/25-notify-overview.png">
-    <img src="docs/screenshots/25-notify-overview.png" width="96%" alt="通知示例：换班完成、故障转移、全局熔断、超限停机、均衡完成、抢占恢复、每日报告">
+  <a href="docs/screenshots/traffic-history-dark.png">
+    <img src="docs/screenshots/traffic-history-dark.png" alt="单实例 7 天历史流量曲线与 ETA 预测" width="92%">
   </a>
 </p>
-</details>
+
+### 多渠道统一编辑风推送（Telegram / Bark iOS / HTML 邮件 / Webhook）
+
+所有推送渠道统一使用「墨池 · Claude」语义排版与一致的「实例」术语——Telegram 输出克制清晰的等宽结构消息，Bark 自动适配 iOS 锁屏并支持熔断/超限告警穿透专注模式（`timeSensitive`），邮件内置暖宣纸 HTML 卡片模板；同时可在面板「系统设置 → 通知 → 推送样式预览」中实时预览各渠道样式：
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/notify-showcase-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/notify-showcase-light.png">
+    <img alt="多渠道推送示例：Telegram、Bark iOS 锁屏与暖宣纸 HTML 邮件" src="docs/screenshots/notify-showcase-light.png" width="100%">
+  </picture>
+</p>
 
 ---
 
-## 系统架构
+## 核心能力
 
-单轮巡检内自动按阿里云账号合并 CDT 流量池查询，按「账号 + 地域」分批（100 台/批）预取 ECS 状态，并通过有界线程池并发刷新，显著降低 API 频次与多机延迟。
+### 四大核心支柱
+
+| 维度 | 核心能力说明 |
+| :--- | :--- |
+| **防烧钱流量护盾** | 停机默认使用 `StopCharging`（节省停机），超限与熔断路径支持自动附带 `ForceStop=true` 紧急强停防系统卡死；新增**多级流量提前预警**（按自然月去重）、**账户低余额预警（CNY/USD）**与**月账单预算预警**。 |
+| **四套自动化调度** | 单机保活、联合换班、流量均衡与闲散手动各自独立、互不冲突；换班支持**按时长轮换**（0.5–720 小时 / 30 天，24h 整点对齐）、**每日 24h 时刻表**与**按月日期排班**三种模式。 |
+| **双栈 DDNS 与四渠道并发告警** | 原生支持 **Cloudflare** 与 **阿里云 DNS（Alidns）**，支持 IPv4（`A`）与 IPv6（`AAAA`）双栈同步、多级公共后缀（`.com.cn` / `.co.uk` / `.eu.org`）自动拆根与缺失记录自动创建；通知支持 **Telegram（含自定义反代）**、**Bark（iOS 原生 / 自建服务）**、**SMTP 暖宣纸 HTML 邮件**与 **Webhook**，多渠道并发派发且复用连接池。 |
+| **高性能与零门槛运维** | 有界线程池并发巡检、同 AK CDT 查询去重、100 台/批 ECS 预取、`AcsClient` 复用；后端开启 GZip 压缩、静态资源强缓存与 SQLite 页缓存，前端后台标签页自动暂停轮询；内置 **WebUI 在线热升级与自动崩溃回滚**、加密备份迁移、分权 API Token 与 Prometheus `/metrics`。 |
+
+### 调度模块一览
+
+一台实例同时只能归属其中一种自动化流程；所有实例之上均叠加优先级最高的**超限停机保护**（不限抢占式、按量付费或包年包月）：
+
+| 模块 | 适用场景 | 调度机制 |
+| :--- | :--- | :--- |
+| **单机保活** | 单台抢占式实例，或按作息定时开关机 | 掉线即自动拉起；支持配置每日 24h 时段与每月日期运行窗口，窗口外自动节省停机 |
+| **联合换班** | 多账号多实例按周期轮值，摊平 CDT 免费池 | 支持「按时长轮换（如 `12h / 24h / 48h / 7天`）」「每日时刻表」与「按月日期排班」；严格遵循先启新机 → 同步 DDNS → 停旧机 |
+| **流量均衡** | 多台部署同款服务，希望按实际消耗均匀分摊 | 按 1 / 3 / 6 / 12 / 24 小时整点评估，当班超出最少用量成员设定差值即无感切流 |
+| **DNS 解析** | 换班 / 均衡无感切换，或抢占式重启换 IP 自动续连 | 一条 `A` / `AAAA` 记录绑定单台实例、换班组或均衡组，目标就绪后自动同步公网地址 |
+
+<details>
+<summary>展开查看 CDT 流量池口径、熔断与恢复细节</summary>
+
+- **阿里云 CDT 免费池口径**：数据直接读取自 `cdt:ListCdtInternetTraffic`。阿里云按账号划分两个共享池——**中国内地 20 GB/月**、**非中国内地（含中国香港）200 GB/月**。同账号同池下所有实例共享该额度，面板会按地域自动填充配额，也支持按账号实际额度微调。
+- **超限锁定与自动恢复**：任一实例触发停机阈值后立即执行停机并打上锁定标记，不再自动拉起；跨月流量池重置或调高阈值后自动清除标记并恢复调度。
+- **故障转移与全局熔断**：当班实例超限或连续拉起超时时自动由健康备用实例接替；若全组均已超限或未开启故障转移，则触发全局熔断并推送紧急告警（Bark 智能分级自动穿透专注模式）。
+
+</details>
+
+> [!IMPORTANT]
+> **防超额建议**：阿里云 CDT 流量统计存在约 5–15 分钟延迟，建议为停机阈值预留缓冲——200 GB 海外池建议设为 `180–188 GB`，20 GB 内地池建议设为 `17–18 GB`，巡检间隔设为 `60 秒`。建议将面板部署在**非阿里云**或常驻管理机上，避免停机后失联。
+
+---
+
+## 工作原理
+
+单轮巡检按阿里云账号自动合并 CDT 查询、按「账号 + 地域」分批预取 ECS 状态，并通过有界线程池并发刷新；详细设计说明（状态机、换班加速、去重标记、热更回滚机制）见 [docs/architecture.md](docs/architecture.md)。
 
 ```mermaid
 flowchart LR
@@ -86,16 +136,16 @@ flowchart LR
     end
 
     subgraph Orchestrate["四套互不干扰流程"]
-        F["单机保活<br/>运行时段/日期窗口"]
-        G["联合换班<br/>按工时或天数轮值"]
-        H["流量均衡<br/>整点比差切最低用量"]
-        I["闲散手动<br/>人工启停 + 超限保底"]
+        F["单机保活<br/>时段与日期窗口"]
+        G["联合换班<br/>时长 / 时刻表 / 按月"]
+        H["流量均衡<br/>整点比差切低用量"]
+        I["闲散手动<br/>人工启停 + 超限兜底"]
     end
 
-    subgraph Sink["解析 · 告警 · 可观测"]
+    subgraph Sink["解析 · 并发告警 · 可观测"]
         J["双栈 DDNS<br/>Cloudflare / Alidns<br/>A & AAAA"]
-        K["多渠道并发告警<br/>Telegram / Bark / SMTP / Webhook"]
-        L["运维接口<br/>Prometheus /metrics & API Token"]
+        K["四渠道并发推送<br/>Telegram / Bark / Email / Webhook"]
+        L["运维与自升级<br/>热升级 · 7天ETA · Prometheus"]
     end
 
     A & B --> D
@@ -108,60 +158,22 @@ flowchart LR
 
 ---
 
-## v2.0 强化特性
-
-| 维度 | 核心能力 |
-| :--- | :--- |
-| **并发与性能** | 保活、换班、均衡、闲散与账单全面升级为有界线程池并发巡检（`CDT_REFRESH_WORKERS`）；同周期内自动合并同 AK 的 CDT 查询与同地域 100 台批量 `DescribeInstances` 预取；内置 `AcsClient` 连接池复用；后端启用 **GZip 压缩**、静态资源强缓存、SQLite 页缓存与 `/overview` N+1 查询消除；前端支持后台标签页暂停轮询与基于历史采样的 **24 小时流量真实走势与速率估算**。 |
-| **防烧钱护盾** | 停机默认使用 `StoppedMode=StopCharging`（节省停机）；超限与熔断支持自动携带 `ForceStop=true` 强制停机防止死机拖延；新增**多级流量提前预警**（按月去重）、**低余额预警（CNY/USD）**与**月账单预算预警**。 |
-| **DDNS 与通知** | 原生支持 **Cloudflare** 与 **阿里云 DNS（Alidns）**；支持 **IPv4（`A`）与 IPv6（`AAAA`）双栈同步**；支持 `.com.cn` / `.co.uk` / `.eu.org` 等多级后缀自动拆根；Cloudflare 支持 Zone/Record 缓存与缺失记录自动创建；通知支持 **Telegram（含自定义反代）**、**Bark（iOS 原生推送，支持自建服务、粘贴完整 URL 自动拆分与专注模式智能分级穿透）**、**SMTP 邮件**与 **Webhook**，多渠道并发派发且共用连接池。 |
-| **安全与运维** | 自动识别 HTTPS / 反代下发 `Secure` Cookie 并注入安全响应头；提供 `readonly` / `admin` 分权 **外部 API Token**；内置标准 **Prometheus `/metrics`** 指标端点；支持 **WebUI 在线一键升级与自动崩溃回滚**（SHA-256 校验、原地热重启，无需挂载 `docker.sock`，支持可选 GitHub 加速前缀与一键回滚）；支持 **PBKDF2 + AES-256-GCM 加密配置备份与跨机恢复**、CSV/JSON 批量导入实例。 |
-| **界面与工程** | 默认切换为 **墨池 · Claude（Inkpond）** 双色编辑风 WebUI，新增 **单实例 24h / 7 天历史流量曲线与阈值触达时间（ETA）预测弹窗**；合并双套前端为单工程单次构建；迁移至 FastAPI `lifespan`；GitHub Actions 集成全量自动化测试、Release 热更包与 `amd64` / `arm64` 多架构自动发版。 |
-
----
-
-## 核心调度模块
-
-四套能力各自独立，一台实例同时只能归属其中一种自动化流程；所有实例之上均叠加优先级最高的**流量保护**（不限抢占式、按量付费或包年包月）。
-
-| 模块 | 适用场景 | 调度方式 |
-| :--- | :--- | :--- |
-| **单机保活** | 单台抢占式或需定时启停的实例 | 掉线即自动拉起；支持配置每日时段与每月日期运行窗口，窗口外自动节省停机 |
-| **联合换班** | 多台实例按时间轮流在线，摊平多账号 CDT 额度 | 支持「按时长轮换（`6h / 12h / 24h / 48h / 72h / 7天`，最长 30 天，支持 24h 整点对齐）」「每日 24h 固定时刻表（首尾自动衔接）」与「按月日期排班」，先启新机再停旧机 |
-| **流量均衡** | 多台部署相同服务，希望流量包均匀消耗 | 按 1 / 3 / 6 / 12 / 24 小时整点评估，当班超出最少用量成员设定差值即无感切换 |
-| **DNS 解析** | 换班 / 均衡无感切流，或抢占式重启换 IP 自动续连 | 一条 `A` / `AAAA` 记录绑定实例、换班组或均衡组，目标 IP 变动自动同步解析 |
-
-<details>
-<summary>展开查看流量保护与调度细节规则</summary>
-
-- **CDT 免费池口径**：流量读取自 `cdt:ListCdtInternetTraffic`。阿里云按账号划分两个共享池——**中国内地 20 GB/月**、**非中国内地（含中国香港）200 GB/月**。同账号同池下所有实例共用该份额度，面板默认按地域自动填充配额，也可按账号实际额度手动微调。
-- **超限与恢复**：任一实例触发停机阈值后立即执行节省停机（紧急路径默认 `ForceStop=true`）并锁定不再拉起；当跨月流量池重置或调高阈值后自动清除标记并恢复调度。
-- **故障转移与熔断**：换班组 / 均衡组当班实例超限或连续 3 次拉起失败时自动切换至健康成员；全组超限时触发全局熔断并停机告警。
-- **平滑交接原则**：换班与均衡切换均遵循「先拉起接替实例并确认 `Running` → 同步 DDNS → 最后停机旧当班」顺序，确认真实状态到位后收尾并推送通知。
-
-</details>
-
-> [!IMPORTANT]
-> **防超额建议**：阿里云 CDT 流量统计存在约 5–15 分钟延迟，请务必为停机阈值预留安全缓冲——例如 200 GB 海外池建议设为 `180–188 GB`，20 GB 内地池建议设为 `17–18 GB`，巡检间隔设为 `60 秒`。同时建议将本面板部署在**非阿里云**或常驻管理节点上，避免停机后失联。
-
----
-
 ## 快速部署
 
-默认数据目录为 `/opt/docker/cdt-management`，容器内监听 `8080` 并映射至宿主机 `8282`。部署完成后访问 `http://<你的地址>:8282` 创建管理员账号。
+默认数据目录为 `/opt/docker/cdt-management`，容器内监听 `8080` 并映射至宿主机 `8282`。部署完成后访问 `http://<你的地址>:8282` 按引导创建管理员账号即可使用。
 
 ### 方式一：一键脚本（推荐）
 
-自动检测并安装 Docker，拉取多架构镜像并启动容器：
+自动检测并安装 Docker，拉取 `amd64 / arm64` 多架构镜像并启动容器：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Tumara411/cdt-management/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Tumara411/cdt-management/main/install.sh | sudo bash
 ```
 
 自定义端口或数据目录：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Tumara411/cdt-management/main/install.sh | PORT=18282 DIR=/srv/cdt bash
+curl -fsSL https://raw.githubusercontent.com/Tumara411/cdt-management/main/install.sh | PORT=18282 DIR=/srv/cdt sudo -E bash
 ```
 
 ### 方式二：Docker Compose
@@ -185,8 +197,7 @@ services:
 ```
 
 ```bash
-mkdir -p /opt/docker/cdt-management
-docker compose up -d
+mkdir -p /opt/docker/cdt-management && docker compose up -d
 ```
 
 ### 方式三：Docker Run
@@ -202,34 +213,42 @@ docker run -d --name cdt-management --restart unless-stopped --init \
   ghcr.io/tumara411/cdt-management:latest
 ```
 
+### 在线一键升级与回滚
+
+从 `v2.3.0` 起，无需挂载 `docker.sock`，在面板「**系统设置 → 关于与在线升级**」中即可完成一站式在线升级：
+
+1. 自动检查 GitHub 最新 Release 并展示更新说明与升级包体积（约 570 KB）。
+2. 点击「**立即在线升级**」后自动下载、强制校验 SHA-256、核验 Python 依赖兼容性，并通过原地优雅重启平滑切换版本（容器不断线）。
+3. 若国内网络访问 GitHub 较慢，可直接在升级卡片中填入可选加速前缀（例如 `https://gh-proxy.com/`）。
+4. **双保险护栏**：新版本若连续 2 次未能完成健康启动将自动回滚，日常亦支持随时一键回滚；后续通过 Docker 拉取更高版本镜像时自动清理过期热更并切回镜像内置代码。
+
 <details>
-<summary>环境变量参考、升级与卸载命令</summary>
+<summary>展开查看完整环境变量、宿主机整镜像升级与卸载命令</summary>
 
 #### 常用环境变量
 
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `CDT_DATA_DIR` | `/data` | SQLite 数据库与加密主密钥 `master.key` 存放目录 |
-| `CDT_REFRESH_WORKERS` | `6` | 并发巡检最大工作线程数 |
-| `CDT_SECURE_COOKIE` | `auto` | Cookie `Secure` 标志策略：`auto`（自动识别 HTTPS/反代）/ `1` / `0` |
+| `CDT_DATA_DIR` | `/data` | SQLite 数据库、加密主密钥 `master.key` 与热更包目录 |
+| `CDT_REFRESH_WORKERS` | `6` | 并发巡检最大工作线程数（1–16） |
+| `CDT_SECURE_COOKIE` | `auto` | Cookie `Secure` 策略：`auto`（自动识别 HTTPS/反代）/ `1` / `0` |
+| `CDT_GITHUB_PROXY` | — | 在线升级默认 GitHub 加速前缀（亦可在 WebUI 中直接配置） |
+| `CDT_DISABLE_SELF_UPDATE` | `0` | 设为 `1` 时禁用容器内在线热升级，仅允许镜像级更新 |
 | `CDT_ADMIN_USERNAME` | — | 无人值守部署时自动初始化管理员用户名 |
 | `CDT_ADMIN_PASSWORD` | — | 无人值守部署时自动初始化管理员密码（不少于 10 位） |
+| `PUID` / `PGID` | `10001` | 按宿主机用户身份运行容器（NAS / 家目录部署免手动 `chown`） |
 
-#### 升级
+#### 宿主机整镜像升级与卸载
 
 ```bash
-# 一键脚本安装用户：重跑同一条命令即可，数据目录无损保留
-curl -fsSL https://raw.githubusercontent.com/Tumara411/cdt-management/main/install.sh | bash
+# 一键脚本升级整镜像（数据目录无损保留）
+curl -fsSL https://raw.githubusercontent.com/Tumara411/cdt-management/main/install.sh | sudo bash
 
-# Docker Compose 用户
+# Docker Compose 升级整镜像
 docker compose pull && docker compose up -d
-```
 
-#### 卸载
-
-```bash
-# 仅移除容器、镜像与本项目数据（需二次确认 yes）
-curl -fsSL https://raw.githubusercontent.com/Tumara411/cdt-management/main/install.sh | UNINSTALL=1 bash
+# 卸载本项目（容器、镜像与数据目录，需输入 yes 二次确认）
+curl -fsSL https://raw.githubusercontent.com/Tumara411/cdt-management/main/install.sh | UNINSTALL=1 sudo -E bash
 ```
 
 </details>
@@ -238,31 +257,31 @@ curl -fsSL https://raw.githubusercontent.com/Tumara411/cdt-management/main/insta
 
 ## 权限、安全与运维
 
-### 阿里云 RAM 权限
+### 阿里云 RAM 最小权限
 
-请在 RAM 访问控制中为对应子账号授予最小必要权限（[国内站控制台](https://ram.console.aliyun.com/users) · [国际站控制台](https://ram.console.alibabacloud.com/users)）：
+请在 RAM 访问控制中为对应子账号授予最小必要权限（[中国站控制台](https://ram.console.aliyun.com/users) · [国际站控制台](https://ram.console.alibabacloud.com/users)）：
 
 | 权限策略 | 必要性 | 作用 |
 | :--- | :---: | :--- |
-| `AliyunECSFullAccess` | 必需 | 查询 ECS 状态、开机、节省停机与强制停机 |
+| `AliyunECSFullAccess` | 必需 | 查询实例状态、开机、节省停机与紧急强制停机 |
 | `AliyunCDTReadOnlyAccess` | 必需 | 读取账号级 CDT 当月公网流量用量 |
-| `AliyunBSSReadOnlyAccess` | 推荐 | 查询账户余额与实例本月消费账单（缺少时不影响启停） |
+| `AliyunBSSReadOnlyAccess` | 推荐 | 查询账户余额与实例本月账单（缺少时不影响启停与流量保护） |
 | `AliyunDNSFullAccess` | 按需 | 仅当 DDNS 服务商选用「阿里云 DNS（Alidns）」时需要 |
 
-### 数据备份、API Token 与 Prometheus 监控
+### 加密备份、API Token 与 Prometheus 监控
 
-在 Web 面板「**设置 → 安全与运维**」中可一站式完成以下操作：
+进入「**系统设置 → 安全与运维**」即可一站式管理：
 
-- **一键加密备份与跨机迁移**：输入口令导出 `PBKDF2-SHA256 + AES-256-GCM` 加密 JSON 快照（涵盖实例、已解密重加密的凭据、排班与 DNS 绑定），在新机器上选择 `merge` 或 `replace` 模式无损恢复，**不再需要手动搬运 `master.key`**。
-- **外部 API Token**：支持签发 `readonly`（只读）与 `admin`（管理）令牌，数据库仅保存 SHA-256 哈希。
-- **Prometheus `/metrics`**：使用 `readonly` Token 即可拉取标准指标，直接接入 Grafana / Alertmanager：
+- **一键加密备份与跨机迁移**：输入口令导出 `PBKDF2-SHA256 + AES-256-GCM` 加密 JSON 快照（含实例、重加密凭据、排班与 DNS 绑定），在新机器上选择 `merge` 或 `replace` 模式无损恢复，**无需手动搬运 `master.key`**。
+- **分权外部 API Token**：支持签发 `readonly`（只读）与 `admin`（管理）令牌，数据库仅保存 SHA-256 哈希。
+- **Prometheus `/metrics`**：使用 `readonly` Token 即可接入 Grafana / Alertmanager：
 
 ```bash
 curl -H "Authorization: Bearer <your_readonly_token>" http://127.0.0.1:8282/metrics
 ```
 
 > [!TIP]
-> 公网访问请务必在前端挂载 HTTPS 反向代理（Nginx / Caddy / Cloudflare Tunnel），面板会自动识别 `X-Forwarded-Proto: https` 并启用 `Secure` Cookie 与全套 HTTP 安全响应头。
+> 公网访问请务必在前端挂载 HTTPS 反向代理（Nginx / Caddy / Cloudflare Tunnel）。面板会自动识别 `X-Forwarded-Proto: https`，下发 `Secure` Cookie 并注入全套安全响应头（`X-Frame-Options`、`nosniff`、`Referrer-Policy`、`Permissions-Policy`）。
 
 ---
 
@@ -270,22 +289,24 @@ curl -H "Authorization: Bearer <your_readonly_token>" http://127.0.0.1:8282/metr
 
 | 问题 | 说明与处理方式 |
 | :--- | :--- |
-| **超阈值自动停机后，阿里云还会扣费吗？** | 本项目默认执行 **`StopCharging`（节省停机）**，停机后按量 ECS 的 CPU/内存与普通按量公网 IP **停止计费**，CDT 流量也不再增长。但**云盘存储费**（系统盘/数据盘按小时计费，通常每月几元）以及手动绑定的**独立弹性公网 IP（EIP）保有费**在停机后仍会继续扣费；建议使用实例自带按量公网 IP 配合本项目 DDNS。 |
-| **国内服务器连不上 Telegram 怎么办？** | 在「设置 → 通知 → Telegram」中填写自定义 `API Base`（例如自建 Cloudflare Worker 反代地址）或 HTTP/SOCKS5 代理即可直连。 |
-| **同一台实例能同时加入保活和换班组吗？** | 不能。单机保活、联合换班、流量均衡三选一，避免控制权冲突；需变更流程时先从原流程移出。 |
-| **手动搬迁数据目录需要备份哪些文件？** | 若不通过面板的加密备份功能迁移，需同时拷贝数据目录下的 `cdt-management.db` 与 `master.key`，丢失 `master.key` 将无法解密 AccessKey Secret。 |
-| **为什么换班到点没有立刻切换？** | 为保证业务不断流，系统必须先确认下一台实例进入 `Running` 状态并完成 DDNS 更新后才停机旧实例，通常有 1–2 分钟平滑过渡期。 |
+| **超阈值自动停机后，阿里云还会扣费吗？** | 默认执行 **`StopCharging`（节省停机）**，停机后按量 ECS 的 CPU/内存与按量公网 IP **停止计费**，CDT 流量也不再增长；仅**云盘存储费**（通常每月几元）及手动绑定的**独立弹性公网 IP（EIP）保有费**会继续产生。建议使用实例自带按量公网 IP 配合本项目 DDNS。 |
+| **面板在线一键升级安全吗？会升挂吗？** | 在线升级仅下载当前仓库 Release 附带的轻量更新包并强制校验 SHA-256，不依赖 `docker.sock` 也不引入宿主机特权；若新版本连续 2 次未能完成健康启动，入口脚本会自动回滚到上一健康版本或镜像内置版本。 |
+| **国内服务器连不上 Telegram 或 GitHub 怎么办？** | Telegram 可在「系统设置 → 通知 → Telegram」填写自定义反代 `API Base` 或 HTTP/SOCKS5 代理；在线升级可在「关于与在线升级」填入 GitHub 加速前缀（如 `https://gh-proxy.com/`）。 |
+| **同一台实例能同时加入单机保活和联合换班吗？** | 不能。单机保活、联合换班、流量均衡三选一，避免多套策略互相争抢控制权；需要切换流程时先从原流程移出即可。 |
+| **为什么换班到点没有瞬间切换？** | 为保证业务不断流，系统严格按「先启动接替实例并确认进入 `运行中` → 完成 DDNS 解析同步 → 最后停机旧实例」顺序推进，通常会有 1–2 分钟平滑交接期。 |
+| **手工迁移数据目录需要保留哪些文件？** | 若不使用面板内置的一键加密备份，须同时拷贝数据目录下的 `cdt-management.db` 与 `master.key`；丢失 `master.key` 将无法解密已存的 AccessKey Secret 与通知密钥。 |
 
 ---
 
 ## 致谢与许可
 
-衷心感谢以下开源项目与作者的贡献与灵感启发（完整清单与依赖许可详见 [NOTICE.md](NOTICE.md)）：
+衷心感谢以下开源项目与作者的贡献与灵感启发（完整清单与第三方依赖许可详见 [NOTICE.md](NOTICE.md)）：
 
 - **核心原项目**：[**BeacherZ/cdt-management**](https://github.com/BeacherZ/cdt-management)（MIT，Copyright © 2026 BeacherZ）—— 提供多机换班、保活、流量均衡、CDT 流量保护与加密存储核心底座。
 - **安装脚本来源（原项目引用）**：[**BeacherZ/dailycheckin-plus**](https://github.com/BeacherZ/dailycheckin-plus)（MIT）—— 一键安装与分级升级/卸载脚本架构。
 - **WebUI 设计与主题灵感**：
-  - [**monitor-probe/monitor-theme-default**](https://github.com/monitor-probe/monitor-theme-default)（MIT）及 [**monitor-probe/monitor**](https://github.com/monitor-probe/monitor) 生态 —— 启发了本面板的极简指标布局、分桶趋势聚合与传输优化。
-  - [**ayingQAQ/monitor-ascii-pond**](https://github.com/ayingQAQ/monitor-ascii-pond)（MIT，[在线预览](https://inkpond.monitor-themes.pages.dev/)）—— 启发了「墨池 · Claude」主题的暖纸/暖咖色彩体系、像素 ASCII 游鱼画布与点阵地域地球。
-- **Bark 推送生态**：[**Finb/Bark**](https://github.com/Finb/Bark)（MIT）—— iOS 原生推送协议与自建服务端生态。
-- 本项目继续遵循 [MIT License](LICENSE) 开源，完整保留上游版权声明。
+  - [**monitor-probe/monitor-theme-default**](https://github.com/monitor-probe/monitor-theme-default)（MIT）及 [**monitor-probe/monitor**](https://github.com/monitor-probe/monitor)（MIT）—— 启发了本面板的极简指标排版、分桶趋势聚合与传输优化。
+  - [**ayingQAQ/monitor-ascii-pond**](https://github.com/ayingQAQ/monitor-ascii-pond)（MIT，[在线预览](https://inkpond.monitor-themes.pages.dev/)）—— 启发了「墨池 · Claude」主题的暖宣纸/暖咖色彩体系、像素 ASCII 锦鲤画布与点阵地域地球。
+- **iOS 推送协议**：[**Finb/Bark**](https://github.com/Finb/Bark)（MIT）—— iOS 原生推送客户端与 Push API v2 协议。
+
+本项目遵循 [MIT License](LICENSE) 开源，完整保留所有上游版权声明。

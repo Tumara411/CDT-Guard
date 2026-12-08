@@ -1,22 +1,18 @@
-"""README 用的通知示例图：先用真实的通知生成函数出 HTML，再交给 CDP 截图。
+"""README 通知示例图生成器（「墨池 · Claude」浅色宣纸 & 深色暖咖双主题）。
 
-不手写文案，改 messages.py 之后重跑一遍，图就跟着变，不会和代码脱节。
+全部内容直接调用真实的 app/messages.py 与 app/notify.py 生成，绝不手写假文案，
+保证示例图与线上推送 100% 一致。
 
-第一步（本脚本）：
-    ./.venv/bin/python scripts/notify_shots.py
-    → 写出 test-data/notify/*.html（该目录已在 .gitignore 里）
-
-第二步：
-    node scripts/notify_shots.cjs
-    → 截成 docs/screenshots/16~24-notify-*.png，外加 25-notify-overview.png 总览
-
-README 只用到总览那一张：3×3 排九条，四种归属各占一条
-（换班组 / 单机保活 / 流量均衡 / 闲散手动），每日报告必在其中。
+步骤：
+    1) python scripts/notify_shots.py   → 生成 test-data/notify/showcase-{light,dark}.html
+    2) node scripts/notify_shots.cjs    → 渲染为 docs/screenshots/notify-showcase-{light,dark}.png
 """
 
 from __future__ import annotations
 
+import html as html_lib
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -26,119 +22,13 @@ sys.path.insert(0, str(ROOT))
 os.environ.setdefault("CDT_DATA_DIR", str(ROOT / "test-data"))
 os.environ.setdefault("CDT_DRY_RUN", "1")
 
-from app import messages  # noqa: E402
+from app import messages, notify  # noqa: E402
 
 OUT = ROOT / "test-data" / "notify"
-
-# 模板里的 CSS 用双花括号，因为整段会经过一次 str.format（{time} / {html}），
-# 塞回模板时先 STYLE.format() 把双括号还原成单括号，否则样式整段失效。
-STYLE = """  * {{ box-sizing: border-box; }}
-  html, body {{ margin: 0; padding: 0; background: #eef1f6; }}
-  body {{
-    padding: 26px;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
-  }}
-  .card {{
-    width: 560px;
-    background: #fff;
-    border-radius: 16px;
-    box-shadow: 0 10px 30px rgba(23, 35, 54, 0.13);
-    overflow: hidden;
-  }}
-  .head {{
-    display: flex; align-items: center; gap: 10px;
-    padding: 12px 18px;
-    background: #fafbfe;
-    border-bottom: 1px solid #eaeef5;
-  }}
-  .logo {{
-    width: 28px; height: 28px; border-radius: 9px; flex: none;
-    background: linear-gradient(135deg, #4f8cff, #1f5fd6);
-    color: #fff; font-size: 11px; font-weight: 700; letter-spacing: 0.3px;
-    display: flex; align-items: center; justify-content: center;
-  }}
-  .who {{ display: flex; flex-direction: column; line-height: 1.3; }}
-  .who b {{ font-size: 13px; font-weight: 650; color: #16202e; }}
-  .ch {{ font-size: 11px; color: #8492a6; }}
-  .time {{ margin-left: auto; font-size: 11px; color: #98a4b6; }}
-  .msg {{
-    padding: 16px 20px 20px;
-    font-size: 13px; line-height: 1.64; color: #1e2836;
-    white-space: pre-wrap; word-break: break-word;
-  }}
-  .msg b {{ font-weight: 700; color: #0f1724; }}
-  .msg code {{
-    font-family: ui-monospace, Consolas, monospace;
-    font-size: 12px; background: #f1f4f9; color: #324863;
-    padding: 1px 5px; border-radius: 4px;
-  }}"""
-
-HEAD = """  <div class="head">
-    <div class="logo">CDT</div>
-    <div class="who"><b>CDT-Management</b><span class="ch">Telegram · 通知机器人</span></div>
-    <div class="time">{time}</div>
-  </div>"""
-
-CARD = """<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<title>{name}</title>
-<style>
-{style}
-</style>
-</head>
-<body>
-<div class="card">
-{head}
-  <div class="msg">{html}</div>
-</div>
-</body>
-</html>
-"""
-
-# 总览：三列并排，卡片之间 22px，四周 28px —— README 里整张图缩到 96% 宽度，
-# 单张卡片仍能看清标题和状态行
-OVERVIEW = """<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<title>通知效果总览</title>
-<style>
-{style}
-  body {{ padding: 28px; }}
-  /* 三列「瀑布式」排：九张卡高度差得远（每日报告最长、超限停机最短），
-     用等高行会留下大片空白，按列往下摞才紧凑 */
-  .grid {{
-    column-count: 3;
-    column-gap: 22px;
-    width: 1664px;
-  }}
-  .grid .card {{
-    display: inline-block;
-    width: 100%;
-    margin: 0 0 22px;
-    break-inside: avoid;
-  }}
-</style>
-</head>
-<body>
-<div class="grid">
-{cards}
-</div>
-</body>
-</html>
-"""
+_RULE_RE = re.compile(r"^[─━\-]{6,}$")
 
 
-def card_html(message, clock: str) -> str:
-    return f"""<div class="card">
-{HEAD.format(time=clock)}
-  <div class="msg">{message.html}</div>
-</div>"""
-
-
-def server(
+def _server(
     label: str,
     instance_id: str,
     ip: str,
@@ -149,8 +39,6 @@ def server(
     stopped_mode: str = "",
 ) -> dict:
     return {
-        # 均衡通知按服务器 id 去重（messages._member_id 认 id / server_id），
-        # 演示数据里就用实例号末两位
         "id": int(instance_id[-2:]) if instance_id[-2:].isdigit() else 0,
         "label": label,
         "instance_id": instance_id,
@@ -164,175 +52,398 @@ def server(
     }
 
 
-MAIN = server("香港-主力", "i-demo00000000000001", "47.243.12.32", "cn-hongkong", 200, 148.62)
-BACKUP = server(
-    "香港-备用", "i-demo00000000000002", "47.243.13.33", "cn-hongkong", 200, 121.35,
-    "Stopped", "KeepCharging",
-)
-THIRD = server(
-    "新加坡-二线", "i-demo00000000000003", "47.243.14.34", "ap-southeast-1", 200, 96.08,
-    "Stopped", "StopCharging",
-)
+MAIN = _server("香港-主力", "i-j6c8a001", "47.243.12.32", "cn-hongkong", 200, 148.62)
+BACKUP = _server("香港-备用", "i-j6c8a002", "47.243.13.33", "cn-hongkong", 200, 121.35, "Stopped", "StopCharging")
+THIRD = _server("新加坡-二线", "i-t4n9b003", "47.243.14.34", "ap-southeast-1", 200, 96.08, "Stopped", "StopCharging")
+MAIN_OVER = _server("香港-主力", "i-j6c8a001", "47.243.12.32", "cn-hongkong", 200, 189.40, "Stopped", "StopCharging")
+BACKUP_OVER = _server("香港-备用", "i-j6c8a002", "47.243.13.33", "cn-hongkong", 200, 191.20, "Stopped", "KeepCharging")
+THIRD_LIVE = _server("新加坡-二线", "i-t4n9b003", "47.243.14.34", "ap-southeast-1", 200, 96.08)
+KEEPALIVE_OVER = _server("香港-保活机", "i-j6c8k004", "47.243.15.35", "cn-hongkong", 200, 189.40, "Stopped", "StopCharging")
+BAL_A = _server("新加坡-均衡A", "i-t4n9e006", "47.243.17.37", "ap-southeast-1", 200, 62.40)
+BAL_B = _server("新加坡-均衡B", "i-t4n9e007", "47.243.18.38", "ap-southeast-1", 200, 148.62, "Running", "")
 
-# 流量保护场景：阈值 188GB（200 × 0.94），下面这几台都已过线
-MAIN_OVER = server(
-    "香港-主力", "i-demo00000000000001", "47.243.12.32", "cn-hongkong", 200, 189.40,
-    "Stopped", "StopCharging",
-)
-BACKUP_OVER = server(
-    "香港-备用", "i-demo00000000000002", "47.243.13.33", "cn-hongkong", 200, 191.20,
-    "Stopped", "KeepCharging",
-)
-THIRD_OVER = server(
-    "新加坡-二线", "i-demo00000000000003", "47.243.14.34", "ap-southeast-1", 200, 188.75,
-    "Stopped", "StopCharging",
-)
-THIRD_TAKEOVER = server(
-    "新加坡-二线", "i-demo00000000000003", "47.243.14.34", "ap-southeast-1", 200, 96.08,
-)
 
-# 超限停机：单机保活 / 闲散手动的机器各自到阈值，被迫节省停机
-KEEPALIVE_OVER = server(
-    "香港-保活机", "i-demo00000000000004", "47.243.15.35", "cn-hongkong", 200, 189.40,
-    "Stopped", "StopCharging",
-)
-IDLE_OVER = server(
-    "新加坡-闲散机", "i-demo00000000000005", "47.243.16.36", "ap-southeast-1", 200, 189.40,
-    "Stopped", "StopCharging",
-)
+def _render_editorial_body(message: notify.Message) -> str:
+    raw = str(message.fields.get("body_html") or message.html or "").replace("\r\n", "\n").strip()
+    out: list[str] = []
+    for line in raw.splitlines():
+        if _RULE_RE.match(line.strip()):
+            out.append('<div class="rule"></div>')
+            continue
+        if line.startswith("  "):
+            parts = re.split(r"\s{2,}", line.strip(), maxsplit=1)
+            if len(parts) == 2:
+                out.append(f'<div class="kv"><span class="k">{parts[0]}</span><span class="v">{parts[1]}</span></div>')
+                continue
+        out.append(f'<div class="ln">{line}</div>')
+    return "\n".join(out)
 
-# 流量均衡：组内两台都开着，域名从用得多的那台换到用得最少的那台
-BAL_A = server("新加坡-均衡A", "i-demo00000000000006", "47.243.17.37", "ap-southeast-1", 200, 62.40)
-BAL_B = server(
-    "新加坡-均衡B", "i-demo00000000000007", "47.243.18.38", "ap-southeast-1", 200, 148.62,
-    "Stopped", "KeepCharging",
-)
 
-# 换班异常：当班该运行却超时没运行（Stopped → ⚪），standby 该停却还赖在 Running（→ 🟢）
-ERROR_DUTY = server(
-    "香港-主力", "i-demo00000000000001", "47.243.12.32", "cn-hongkong", 200, 148.62,
-    "Stopped", "StopCharging",
-)
-ERROR_STANDBY = server(
-    "香港-备用", "i-demo00000000000002", "47.243.13.33", "cn-hongkong", 200, 121.35,
-)
-ERROR_STANDBY2 = server(
-    "新加坡-二线", "i-demo00000000000003", "47.243.14.34", "ap-southeast-1", 200, 96.08,
-)
+def _render_tg_card(message: notify.Message, clock: str, channel_label: str = "Telegram Bot") -> str:
+    tone = str(message.fields.get("tone") or "info")
+    badge = html_lib.escape(str(message.fields.get("badge") or "通知"))
+    mark = messages.TONE_MARK.get(tone, "◆")
+    title = html_lib.escape(message.title)
+    body = _render_editorial_body(message)
+    return f"""
+    <article class="card tone-{tone}">
+      <div class="stripe"></div>
+      <header class="card-head">
+        <span class="dot"></span>
+        <div class="who">
+          <strong>CDT-Management</strong>
+          <span>{html_lib.escape(channel_label)}</span>
+        </div>
+        <span class="badge">{badge}</span>
+        <span class="time">{clock}</span>
+      </header>
+      <div class="card-body">
+        <h3 class="msg-title"><span class="mark">{mark}</span>{title}</h3>
+        {body}
+      </div>
+    </article>"""
 
-GROUP = "港新联合保活"
-BALANCE = "新加坡均衡"
 
-# 九条 = README 那张总览的 3×3，顺序即阅读顺序：
-# 换班组 → 单机保活 → 流量均衡 → 闲散手动，最后一条固定是每日报告。
-SHOTS = [
-    (
-        "16-notify-shift",
-        "换班完成报告",
-        messages.shift_done(
-            MAIN,
-            [BACKUP, THIRD],
-            messages.shift_period("第 2 班", "12:00", "24:00"),
-            "✅ 已同步",
-            group_name=GROUP,
-        ),
-        "12:00",
-    ),
-    (
-        "17-notify-failover",
-        "故障转移报告",
-        messages.shift_failover(
-            THIRD_TAKEOVER,
-            [MAIN_OVER],
-            [BACKUP],
-            "✅ 已同步",
-            group_name=GROUP,
-        ),
-        "18:26",
-    ),
-    (
-        "18-notify-breaker",
-        "全局熔断报告",
-        messages.breaker([MAIN_OVER, BACKUP_OVER, THIRD_OVER], group_name=GROUP),
-        "18:31",
-    ),
-    (
-        "19-notify-over-keepalive",
-        "超限停机报告（单机保活）",
-        messages.over_limit(KEEPALIVE_OVER, messages.SCOPE_KEEPALIVE),
-        "22:10",
-    ),
-    (
-        "20-notify-balance",
-        "均衡完成报告（流量均衡）",
-        messages.balance_switch(
-            BAL_A,
-            [BAL_A, BAL_B],
-            "✅ 已同步",
-            group_name=BALANCE,
-            prev=BAL_B,
-        ),
-        "20:07",
-    ),
-    (
-        "21-notify-over-idle",
-        "超限停机报告（闲散手动）",
-        messages.over_limit(IDLE_OVER, messages.SCOPE_IDLE),
-        "22:12",
-    ),
-    (
-        "22-notify-recovery",
-        "抢占恢复报告",
-        messages.recovery(MAIN, "✅ 已同步", group_name=GROUP),
-        "15:42",
-    ),
-    (
-        "23-notify-error",
-        "换班异常报告",
-        messages.shift_error(ERROR_DUTY, [ERROR_STANDBY, ERROR_STANDBY2], 8, group_name=GROUP),
-        "00:08",
-    ),
-    (
-        "24-notify-daily",
-        "每日报告",
-        messages.daily_report(
-            [
-                {**MAIN, "site": "china", "monthly_cost": 12.34, "balance_amount": 1234.56, "billing_currency": "CNY"},
-                {**BACKUP, "site": "china", "monthly_cost": 5.67, "balance_amount": 2345.67, "billing_currency": "CNY"},
-                {**THIRD, "site": "international", "monthly_cost": 3.21, "balance_amount": 0.0, "billing_currency": "USD"},
-            ],
-            "2026-11-19 09:00",
-        ),
-        "09:00",
-    ),
-]
+def _render_bark_card(message: notify.Message, clock: str, level_badge: str) -> str:
+    tone = str(message.fields.get("tone") or "danger")
+    title = html_lib.escape(message.title)
+    bark_lines = [html_lib.escape(ln) for ln in notify.format_bark_body(message).splitlines()]
+    body_html = "<br>".join(bark_lines)
+    return f"""
+    <article class="card bark tone-{tone}">
+      <div class="bark-top">
+        <span class="bark-icon">CDT</span>
+        <div class="who">
+          <strong>Bark · iOS 锁屏推送</strong>
+          <span>{html_lib.escape(level_badge)}</span>
+        </div>
+        <span class="time">{clock}</span>
+      </div>
+      <div class="bark-title">{title}</div>
+      <div class="bark-body">{body_html}</div>
+    </article>"""
+
+
+def _render_email_card(message: notify.Message, clock: str) -> str:
+    tone = str(message.fields.get("tone") or "info")
+    badge = html_lib.escape(str(message.fields.get("badge") or "简报"))
+    title = html_lib.escape(message.title)
+    body = _render_editorial_body(message)
+    return f"""
+    <article class="card mail tone-{tone}">
+      <div class="stripe"></div>
+      <header class="card-head">
+        <span class="dot"></span>
+        <div class="who">
+          <strong>SMTP · HTML 编辑风邮件</strong>
+          <span>发件人 noreply@cdt.ops</span>
+        </div>
+        <span class="badge">{badge}</span>
+        <span class="time">{clock}</span>
+      </header>
+      <div class="card-body">
+        <h3 class="msg-title">{title}</h3>
+        {body}
+      </div>
+      <footer class="mail-foot">由 CDT-Management 自动巡检发送 · 暖宣纸邮件模板</footer>
+    </article>"""
+
+
+PAGE_TEMPLATE = """<!doctype html>
+<html lang="zh-CN" data-theme="{theme}">
+<head>
+<meta charset="utf-8">
+<title>CDT-Management 多渠道通知总览（{theme}）</title>
+<style>
+  :root {{
+    --bg: #F5F4F1;
+    --card: #FDFCFA;
+    --inset: #F7F5F0;
+    --code-bg: #ECE8E1;
+    --line: rgba(38, 37, 35, 0.12);
+    --ink: #262523;
+    --ink-soft: #4A4742;
+    --muted: #78726A;
+    --ok: #5F8A52;
+    --ok-soft: rgba(95, 138, 82, 0.13);
+    --warn: #C8623F;
+    --warn-soft: rgba(200, 98, 63, 0.13);
+    --danger: #C53B3B;
+    --danger-soft: rgba(197, 59, 59, 0.12);
+    --info: #4F7EA6;
+    --info-soft: rgba(79, 126, 166, 0.13);
+    --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  }}
+  [data-theme="dark"] {{
+    --bg: #1A1917;
+    --card: #232120;
+    --inset: #2A2826;
+    --code-bg: #322F2C;
+    --line: rgba(255, 247, 240, 0.11);
+    --ink: #F2ECE5;
+    --ink-soft: #CEC7BE;
+    --muted: #9A9289;
+    --ok: #7FB36E;
+    --ok-soft: rgba(127, 179, 110, 0.16);
+    --warn: #E08B6E;
+    --warn-soft: rgba(224, 139, 110, 0.16);
+    --danger: #E66D6D;
+    --danger-soft: rgba(230, 109, 109, 0.16);
+    --info: #8FB6D8;
+    --info-soft: rgba(143, 182, 216, 0.16);
+  }}
+  * {{ box-sizing: border-box; }}
+  html, body {{
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }}
+  body {{
+    width: 1480px;
+    padding: 32px;
+  }}
+  .top-bar {{
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    padding-bottom: 18px;
+    margin-bottom: 22px;
+    border-bottom: 1px solid var(--line);
+  }}
+  .top-title {{
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 16px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+  }}
+  .top-dot {{
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--warn);
+  }}
+  .top-sub {{
+    font-size: 12.5px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }}
+  .grid {{
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 20px;
+    align-items: start;
+  }}
+  .col {{
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }}
+  .card {{
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    overflow: hidden;
+  }}
+  .stripe {{ height: 3px; background: var(--info); }}
+  .tone-ok .stripe, .tone-ok .dot {{ background: var(--ok); }}
+  .tone-warn .stripe, .tone-warn .dot {{ background: var(--warn); }}
+  .tone-danger .stripe, .tone-danger .dot {{ background: var(--danger); }}
+  .tone-info .stripe, .tone-info .dot {{ background: var(--info); }}
+  .tone-ok .badge {{ background: var(--ok-soft); color: var(--ok); }}
+  .tone-warn .badge {{ background: var(--warn-soft); color: var(--warn); }}
+  .tone-danger .badge {{ background: var(--danger-soft); color: var(--danger); }}
+  .tone-info .badge {{ background: var(--info-soft); color: var(--info); }}
+  .tone-ok .mark {{ color: var(--ok); }}
+  .tone-warn .mark {{ color: var(--warn); }}
+  .tone-danger .mark {{ color: var(--danger); }}
+  .tone-info .mark {{ color: var(--info); }}
+
+  .card-head {{
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 16px;
+    background: var(--inset);
+    border-bottom: 1px solid var(--line);
+  }}
+  .dot {{
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex: none;
+  }}
+  .who {{
+    display: flex;
+    flex-direction: column;
+    line-height: 1.3;
+  }}
+  .who strong {{ font-size: 12.5px; font-weight: 650; color: var(--ink); }}
+  .who span {{ font-size: 11px; color: var(--muted); }}
+  .badge {{
+    margin-left: auto;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+  }}
+  .time {{
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+  }}
+  .card-body {{
+    padding: 16px 18px 18px;
+    font-size: 13px;
+    line-height: 1.65;
+    color: var(--ink-soft);
+  }}
+  .msg-title {{
+    margin: 0 0 10px;
+    font-size: 14.5px;
+    font-weight: 650;
+    color: var(--ink);
+    letter-spacing: -0.015em;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }}
+  .rule {{
+    height: 1px;
+    background: var(--line);
+    margin: 10px 0;
+  }}
+  .ln {{ margin: 2px 0; }}
+  .ln b {{ color: var(--ink); font-weight: 620; }}
+  .kv {{
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    font-size: 12.5px;
+    line-height: 1.72;
+  }}
+  .kv .k {{
+    min-width: 34px;
+    color: var(--muted);
+  }}
+  .kv .v {{
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+  }}
+  code {{
+    font-family: var(--mono);
+    font-size: 11.5px;
+    background: var(--code-bg);
+    color: var(--ink);
+    padding: 1px 6px;
+    border-radius: 4px;
+  }}
+  .mail-foot {{
+    padding: 10px 18px;
+    background: var(--inset);
+    border-top: 1px solid var(--line);
+    font-size: 11px;
+    color: var(--muted);
+  }}
+  .bark {{
+    border-radius: 18px;
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }}
+  .bark-top {{
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }}
+  .bark-icon {{
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    background: var(--ink);
+    color: var(--card);
+    font-family: var(--mono);
+    font-size: 9.5px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }}
+  .bark-top .time {{ margin-left: auto; }}
+  .bark-title {{
+    font-size: 14px;
+    font-weight: 650;
+    color: var(--ink);
+    letter-spacing: -0.01em;
+  }}
+  .bark-body {{
+    font-size: 12.5px;
+    line-height: 1.65;
+    color: var(--ink-soft);
+    font-variant-numeric: tabular-nums;
+  }}
+</style>
+</head>
+<body>
+  <div class="top-bar">
+    <div class="top-title">
+      <span class="top-dot"></span>
+      <span>CDT-Management 多渠道推送示例</span>
+    </div>
+    <div class="top-sub">Telegram · Bark (iOS) · HTML Email · Webhook · Inkpond Editorial System</div>
+  </div>
+  <div class="grid">
+    <div class="col">{col1}</div>
+    <div class="col">{col2}</div>
+    <div class="col">{col3}</div>
+  </div>
+</body>
+</html>
+"""
 
 
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
-    for slug, name, message, clock in SHOTS:
-        target = OUT / f"{slug}.html"
+
+    m_shift = messages.shift_done(
+        MAIN, [BACKUP, THIRD], messages.shift_period("第 2 班", "12:00", "24:00"), "✅ 已同步", group_name="港新联合"
+    )
+    m_failover = messages.shift_failover(THIRD_LIVE, [MAIN_OVER], [BACKUP], "✅ 已同步", group_name="港新联合")
+    m_breaker = messages.breaker([MAIN_OVER, BACKUP_OVER], group_name="港新联合")
+    m_balance = messages.balance_switch(BAL_A, [BAL_A, BAL_B], "✅ 已同步", group_name="新加坡均衡", prev=BAL_B)
+    m_warn = messages.traffic_warn(MAIN, 85)
+    m_keepalive_over = messages.over_limit(KEEPALIVE_OVER, messages.SCOPE_KEEPALIVE)
+    m_daily = messages.daily_report(
+        [
+            {**MAIN, "site": "china", "monthly_cost": 12.34, "balance_amount": 1234.56, "billing_currency": "CNY"},
+            {**BACKUP, "site": "china", "monthly_cost": 5.67, "balance_amount": 2345.67, "billing_currency": "CNY"},
+            {**THIRD, "site": "international", "monthly_cost": 3.21, "balance_amount": 0.0, "billing_currency": "USD"},
+        ],
+        "2026-12-09 09:00",
+    )
+
+    col1 = _render_tg_card(m_shift, "12:00") + _render_tg_card(m_balance, "20:00")
+    col2 = (
+        _render_tg_card(m_failover, "18:26")
+        + _render_bark_card(m_keepalive_over, "22:10", "timeSensitive · 穿透专注模式")
+        + _render_bark_card(m_warn, "16:40", "active · 提前预警")
+    )
+    col3 = _render_tg_card(m_breaker, "18:31") + _render_email_card(m_daily, "09:00")
+
+    for theme in ("light", "dark"):
+        target = OUT / f"showcase-{theme}.html"
         target.write_text(
-            CARD.format(
-                name=name,
-                time=clock,
-                html=message.html,
-                style=STYLE.format(),
-                head=HEAD.format(time=clock),
-            ),
+            PAGE_TEMPLATE.format(theme=theme, col1=col1, col2=col2, col3=col3),
             encoding="utf-8",
         )
-        print(f"{target}  ← {name}（{message.title}）")
-
-    overview = OUT / "_overview.html"
-    overview.write_text(
-        OVERVIEW.format(
-            style=STYLE.format(),
-            cards="\n".join(card_html(message, clock) for _, _, message, clock in SHOTS),
-        ),
-        encoding="utf-8",
-    )
-    print(f"{overview}  ← 九条通知总览")
+        print(f"wrote {target}")
 
 
 if __name__ == "__main__":

@@ -968,7 +968,7 @@ def register(app: FastAPI) -> None:
         require_csrf(request)
         snapshot = billing.refresh_server(server_id, force=True)
         if snapshot is None:
-            raise HTTPException(status_code=400, detail="费用查询已关闭，或服务器不存在")
+            raise HTTPException(status_code=400, detail="费用查询已关闭，或实例不存在")
         if snapshot.get("error") and snapshot.get("monthly_cost") is None:
             # 两个接口都失败才算这次刷新失败，让前端把原因吐出来
             raise HTTPException(status_code=502, detail=snapshot["error"])
@@ -1016,7 +1016,7 @@ def register(app: FastAPI) -> None:
         require_csrf(request)
         server_id = int(payload.get("server_id") or 0)
         if not server_id:
-            raise ValueError("请选择服务器")
+            raise ValueError("请选择实例")
         # 三选一：已在换班组 / 均衡组里的机器不能再加单机保活。
         # 反方向（换班组、均衡组入组时）各自也有 ensure_free，这里补齐才闭环。
         owners.ensure_free([server_id], owners.KEEPALIVE, labels=_server_labels())
@@ -1629,11 +1629,26 @@ def register(app: FastAPI) -> None:
 
         if channel not in ("telegram", "email", "webhook", "bark"):
             raise ValueError("未知渠道")
+        now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        body_html = (
+            "通知渠道连接正常，已做好巡检告警推送准备。\n"
+            f"{messages.SEP}\n"
+            f"  渠道  <code>{channel}</code>\n"
+            f"  时间  <code>{now_str}</code>\n"
+            f"  版本  <code>v{settings.VERSION}</code>"
+        )
         message = notify.Message(
             kind="test",
-            title="通知通道测试",
-            html=f"✅ <b>{settings.BRAND} 通知测试</b>\n\n配置工作正常。\n⏰ {dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-            text="通知通道测试：配置工作正常。",
+            title=f"{settings.BRAND} 通知通道测试",
+            html=f"◆ <b>{settings.BRAND} 通知通道测试</b>\n\n{body_html}",
+            text=f"通知渠道 {channel} 工作正常（{now_str}）",
+            fields={
+                "tone": "info",
+                "badge": "通道测试",
+                "summary": "通知渠道连接正常",
+                "body_html": body_html,
+                "body_text": f"通知渠道连接正常。\n渠道：{channel}\n时间：{now_str}\n版本：v{settings.VERSION}",
+            },
         )
         try:
             notify.send(config, channel, message)

@@ -1,23 +1,26 @@
 # 架构说明
 
-一份给自己看的实现笔记：为什么这么拆、状态存在哪、换班怎么保证不重复操作。
+本文记录 **CDT-Management（v2.4）** 的系统设计、并发与状态机约束、在线热升级护栏与安全模型，便于维护者快速把握全局。
 
 ## 进程模型
 
-单进程，三个线程：
+单容器单进程，核心由事件循环与后台守护线程协同驱动：
 
 ```
-uvicorn (asyncio)
- ├── FastAPI 路由          → 同步端点丢到线程池，不阻塞事件循环
- └── scheduler 线程 (daemon)
-       ├─ 每 N 秒（对齐到设置的起始秒位）：engine.reconcile_all()
-       ├─ 每分钟：检查日报时间
-       └─ 每小时：清理事件与采样
+uvicorn (asyncio + GZipMiddleware + 静态强缓存)
+ ├── FastAPI 路由                → 同步端点丢入线程池，不阻塞事件循环
+ ├── scheduler 守护线程
+ │     ├─ 日常巡检（按配置间隔） → 并发线程池（CDT_REFRESH_WORKERS）+ 同 AK 去重 + 100台/批预取
+ │     ├─ 换班/均衡加速通道（10s）→ 仅查刚下发指令组的 ECS 状态，不查流量
+ │     ├─ 异步操作确认器（5s）   → 确认开机/停机到位后收尾事件与推送通知
+ │     ├─ 每分钟                 → 检查每日简报时间
+ │     └─ 每小时                 → 清理过期事件、采样与失效会话
+ └── updater 后台任务（按需）    → 下载、SHA-256 校验、解压激活热更包并触发原地 os.execv 重启
 ```
 
-没有独立 Worker、没有任务队列。对账是幂等的，重复执行没有副作用，所以不需要租约或分布式锁 —— 一个进程内用 `threading.Lock`（非阻塞）挡住并发即可。
+没有外部数据库、没有消息队列。对账是幂等的，进程内通过全局锁与按组细粒度锁防止并发踩踏。
 
-SQLite 用 WAL + 每线程独立连接（`threading.local`）。读写混跑不打架；`busy_timeout=15s` 兜住偶发争用。
+SQLite 采用 `WAL` + `synchronous=NORMAL` + `temp_store=MEMORY` + `8 MB` 页缓存 + 每线程独立连接（`threading.local`），`busy_timeout=15s` 兜住并发写入。
 
 ## 数据模型
 
@@ -292,25 +295,21 @@ idle → starting（已下发开机、等 Running）
 | 场景 | 事件 kind / 标题 | 通知 | 开关 |
 | --- | --- | --- | --- |
 | 新建组后的首次指派 | `balance_new` / 新建均衡组 | 不发（用户刚点完保存） | — |
-| 巡检里补做首次指派、差值到点 | `balance_done` / 均衡完成 | `CDT 均衡完成报告` | `notify_on_balance` |
-| 用户点立即均衡 | `balance_manual` / 手动均衡完成 | `CDT 手动均衡完成报告` | `notify_on_balance` |
-| 当班到阈值、起不来换人 | `balance_failover` / 当班超限，故障转移（起不来写当班未就绪） | `CDT 故障转移报告` | `notify_on_failover` |
-| 当班掉线被原位拉起 | `balance_recover` / 当班已恢复运行 | `CDT 抢占恢复报告` | `notify_on_recovery` |
-| 当班或休息成员到阈值停机 | `balance_limit` / 流量超限，已节省停机 | `CDT 超限停机报告` | `notify_on_limit_stop` |
-| 没人能接班（能读到的都到阈值） | `balance_breaker` / 全局熔断 | `CDT 全局熔断报告` | `notify_on_breaker` |
-| 切换超过 10 分钟没到位 | `balance_error` / 均衡异常 | `CDT 均衡异常报告` | `notify_on_balance_error` |
+| 巡检里补做首次指派、差值到点 | `balance_done` / 均衡完成 | `CDT 均衡完成 · 均衡组：…` | `notify_on_balance` |
+| 用户点立即均衡 | `balance_manual` / 手动均衡完成 | `CDT 手动均衡完成 · 均衡组：…` | `notify_on_balance` |
+| 当班到阈值、起不来换人 | `balance_failover` / 当班超限，故障转移（起不来写当班未就绪） | `CDT 故障转移 · 均衡组：…` | `notify_on_failover` |
+| 当班掉线被原位拉起 | `balance_recover` / 当班已恢复运行 | `CDT 抢占恢复 · 均衡组：…` | `notify_on_recovery` |
+| 当班或休息成员到阈值停机 | `balance_limit` / 流量超限，已节省停机 | `CDT 超限停机 · …` | `notify_on_limit_stop` |
+| 没人能接班（能读到的都到阈值） | `balance_breaker` / 全局熔断 | `CDT 全局熔断 · 均衡组：…` | `notify_on_breaker` |
+| 切换超过 10 分钟没到位 | `balance_error` / 均衡异常 | `CDT 均衡异常 · 均衡组：…` | `notify_on_balance_error` |
 
-新建组和掉线恢复都不推「均衡」报告：前者是用户自己刚做过的事，后者是系统把班补回来（事件里能查到全过程，真起不来会走「故障转移」，那条才推送）。恢复本身仍会提醒一次「抢占恢复」，开关是 `notify_on_recovery`。「新建均衡组」这条事件从头到尾不改名 —— 和「新建换班组」同一套口径。
+新建组和掉线恢复都不推「均衡」通知：前者是用户自己刚做过的事，后者是系统把班补回来（事件里能查到全过程，真起不来会走「故障转移」，那条才推送）。恢复本身仍会提醒一次「抢占恢复」，开关是 `notify_on_recovery`。「新建均衡组」这条事件从头到尾不改名 —— 和「新建换班组」同一套口径。
 
 事件概览与换班结算同格式（`当班 X，待机 N 台，DDNS 状态`），「为什么切」和通知结果写进详情进度。故障转移单独挂 `notify_on_failover`：关掉「流量均衡完成」不该把故障转移一起静音。
 
-通知正文**以 v1.6.8 的换班报告为基准，只多一行流量**：块仍是 `running_block` / `stopped_block`，字段和顺序不动。均衡报告用同一对块，**只有标题（均衡组）和概览那行不同**：均衡完成 = 一块 `当班账号` + 每台 `待机账号`；故障转移 = `当班账号` + `超限账号`（起不来时写 `离线账号`）+ 其余 `待机账号`。台账用角色而不是运行/停止 —— 均衡组的待机成员可以设「下班后保持运行」，真在跑的那台写成「停止账号」会和状态行打架。
+通知正文统一使用「墨池 · Claude」编辑风模板（`running_block` / `stopped_block`），全部角色统一以「实例」命名：换班完成为 `当班实例` + `停机实例`，均衡完成为 `当班实例` + `待机实例`，故障转移为 `接替实例 / 当班实例` + `超限实例 / 离线实例` + 其余实例。
 
-图标只说一件事：`🟢` 留给当班那台，非当班成员在跑用 `🔵`（在跑，但不在这一班），停着用 `⚪`。状态文字仍是回读的真实值（`Running` / `Stopped (StopCharging)`）：蓝球不改状态含义，只让「谁在承载流量」不看标签也能认出来。换班组的待机块没有「保持运行」这个选项，仍是 `⚪ 停止账号`。
-
-每块在状态行上面带一行 `📈 流量：x GB`（只写已用量，不带套餐额度），收报告的人据此能直接看出整组流量分布和下一次会切给谁。这一行同时取代了旧版只有超限账号才有的 `📈 已用：x GB`，位置没变；额度、剩余和使用率在每日报告里看。抢占恢复只列一台，用的是同一行、同一个位置（地域之后、状态之前），三种范围（单机保活 / 换班组 / 均衡组）一致。
-
-这行只留一个数，**不写配额也不写阈值**：报告一行一台已经够长，配额是每台自己的套餐数，对「谁快超限、下一次切给谁」没有增量信息；阈值是组里调出来的判据，「为什么切」靠正文那句原因和事件详情说清，不在每个账号块里重复。只有超限停机 / 全局熔断这类「已经超了」的报告才写成 `📈 已用：x GB（阈值 y GB）` —— 那里没有阈值就读不懂「190 GB 为什么算超」。
+图标只承担一眼辨识当班状态的职责：`🟢` 留给当班运行中的实例，非当班成员保持运行时用 `🔵`，已停机用 `⚪`；状态文字统一采用与 WebUI 一致的中文口径（`运行中` / `已停机（节省停机）` / `已停机（普通停机）`）。每个实例块在状态行上方固定展示 `流量  x.xx GB`（未采集时写 `—`）；仅超限停机 / 全局熔断 / 流量预警块展示 `已用  x.xx GB（阈值 y GB）`，方便第一时间判断超限幅度。
 
 ### 运行窗口（单机保活）
 
@@ -344,8 +343,15 @@ idle → starting（已下发开机、等 Running）
 
 `master.key` 丢失等于所有凭据无法解密，所以 README 里反复强调要跟 db 一起备份。
 
-## 为什么是 Python 不是 Go
+## 通知、运维与在线热升级（v2.x 演进）
 
-交付这台机器上没有 Go 工具链，无法编译验证。Python 能本地把「初始化 → 建机器 → 建组 → 对账 → 结算 → 通知文案」整条链路跑通再交付，风险更可控。运行时是 `uvicorn + SQLite`，单容器无外部依赖，镜像基于 `python:3.13-slim`。
+- **统一通知与并发派发（`app/messages.py` + `app/notify.py`）**：文案采用「墨池 · Claude」极简编辑风，统一写入结构化 `fields`（`tone / badge / summary / body_html / body_text`），分别渲染为 Telegram HTML、Bark iOS 锁屏精简正文（紧急告警自动升级 `timeSensitive`）、暖宣纸 HTML 邮件卡片与 Webhook JSON；多渠道通过线程池并发派发并共享 `requests.Session` 连接池。
+- **历史采样聚合与 ETA（`app/repo.py`）**：复用 `traffic_samples` 7 天明细表，提供全盘 24h 去重趋势（`traffic_trend`）与单实例 24h / 7 天分桶聚合及阈值触达时间估算（`server_traffic_history`，自动处理跨月清零与边界线性插值）。
+- **无 `docker.sock` 在线热升级（`app/updater.py` + `docker-entrypoint.py`）**：CI 随 Release 发布 `cdt-management-bundle.tar.gz` 与 `.sha256`；在线升级经 SHA-256 校验、防目录穿越解压、Python 依赖核验后落盘至 `/data/updates/releases/vX.Y.Z`，通过 `uvicorn` 优雅退出 + `os.execv` 原地替换进程保持容器 PID 1 不掉线；若连续 2 次未完成健康启动自动回滚，若基础镜像升级到 ≥ 热更版本则自动清理过期热更目录。
+- **运维与可观测（`app/ops.py`）**：提供 `PBKDF2-SHA256 + AES-256-GCM` 跨机加密备份/恢复、`readonly` / `admin` 分权 API Token（SHA-256 哈希落库）与标准 Prometheus `/metrics` 指标输出。
 
-`CDT_DRY_RUN=1` 会在内存里模拟实例状态流转（停止 → 启动中 → 运行），配合 `scripts/smoke_test.py` 可以完整验证换班流程而不碰真实阿里云。
+## 运行环境与本地调试
+
+运行时基于 `python:3.13-slim` + `uvicorn + SQLite`，单容器零外部依赖，支持 `linux/amd64` 与 `linux/arm64`。
+
+`CDT_DRY_RUN=1` 可在内存中完整模拟阿里云 ECS 状态流转与 CDT 流量读数，配合 `scripts/smoke_test.py` 与 `scripts/test_*.py`（30 套测试套件）可离线端到端验证全部核心流程。

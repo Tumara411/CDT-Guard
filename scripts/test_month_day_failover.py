@@ -319,8 +319,8 @@ class MonthDayFailover(_Base):
         again = [m for m in self.sent if m.kind == "shift_failover"]
         self.assertTrue(again, "第二天应再发一条故障转移通知，不能被去重吞掉")
         self.assertEqual(again[-1].title, first[-1].title, "标题不变")
-        self.assertIn("当班实例疑被抢占，保活超时", again[-1].text)
-        self.assertIn("已启用备用实例", again[-1].text)
+        self.assertIn("当班实例疑被抢占且保活超时", again[-1].text)
+        self.assertIn("已平滑切换至备用实例", again[-1].text)
 
     def test_next_day_events_are_closed(self):
         """跨日复位新建的那条换班事件要被收尾，不能在列表里永远转圈。"""

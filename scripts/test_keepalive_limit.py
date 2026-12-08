@@ -91,7 +91,7 @@ class KeepaliveLimit(unittest.TestCase):
 
         # 打标记 + 记事件 + 推「超限停机报告（单机保活）」
         self.assertTrue(repo.get_flag(f"limit_stop:{messages.SCOPE_KEEPALIVE}:{sid}"))
-        self.assertEqual(self.sent, ["CDT 超限停机报告（单机保活）"], self.sent)
+        self.assertEqual(self.sent, ["CDT 超限停机 · 单机保活"], self.sent)
 
     def test_limit_stop_event_waits_for_stopped(self):
         """超限停机事件不能「下发指令即完成」：要等确认 Stopped 才收尾。"""
@@ -173,7 +173,7 @@ class IdleLimit(unittest.TestCase):
         # 停稳后状态应该是 Stopped
         state = aliyun._mock(server)
         self.assertEqual(state["status"], "Stopped")
-        self.assertEqual(self.sent, ["CDT 超限停机报告（闲散手动）"], self.sent)
+        self.assertEqual(self.sent, ["CDT 超限停机 · 闲散手动"], self.sent)
 
 
 def _now_dt():

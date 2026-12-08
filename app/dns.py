@@ -655,9 +655,9 @@ def bind(record: str, kind: str, target_id: int, config: dict[str, str] | None =
         return {"record": record, "target": None}
 
     if kind not in (TARGET_SERVER, TARGET_GROUP, TARGET_BALANCE):
-        raise ValueError("只能绑定到服务器、换班组或均衡组")
+        raise ValueError("只能绑定到实例、换班组或均衡组")
     if kind == TARGET_SERVER and repo.get_server(int(target_id)) is None:
-        raise ValueError("服务器不存在")
+        raise ValueError("实例不存在")
     if kind == TARGET_GROUP and repo.get_group(int(target_id)) is None:
         raise ValueError("换班组不存在")
     if kind == TARGET_BALANCE and repo.get_balance_group(int(target_id)) is None:

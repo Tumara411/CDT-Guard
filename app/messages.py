@@ -1,29 +1,15 @@
-"""通知文案：与用户自用脚本 cdt.py 逐字对齐。
+"""通知文案与事件标题：统一「墨池 · Claude」极简编辑风排版。
 
-文案是用户长期打磨的，措辞、emoji、分隔线、字段顺序一律照抄，不做「优化」。
-唯一改动过的地方，都是「成员多于两台时脚本的两块结构装不下」：
-  · 换班完成：停止账号按成员数逐个列出（脚本只有两台，写死一块）
-  · 当前班次：两台用 AM / PM（脚本原样）；三台以上一律写成「机名（起–止）」，
-    因为三台轮班时每台都可能落在 AM 段，只写 AM / PM 根本看不出是谁
-  · 故障转移：三台以上在「超限账号」之后再补「停止账号」
-  · 全局熔断：两台说「双实例」，三台以上说「N 台实例」；单台（超限无处可换）
-    沿用同一个标题，正文保留 ＩＰ 行
+设计原则（与 WebUI 保持 100% 术语与视觉一致）：
+  1. 术语统一：面向用户一律称「实例」（当班实例 / 停机实例 / 接替实例 / 超限实例 / 离线实例 / 待机实例），
+     状态统一译为中文（运行中 / 已停机（节省停机） / 已停机（普通停机））。
+  2. 克制留白：告别逐行堆砌 emoji 与粗重横线，标题仅保留一枚语义标记（● 正常 / ▲ 预警 / ■ 紧急 / ◆ 简报），
+     正文采用细线分隔（───────────────）与双字对齐键值行，实例 ID 与公网地址使用 <code> 等宽呈现。
+  3. 视觉锚点：保留最关键的一眼辨识图标——🟢 当班运行中、🔵 非当班保持运行、⚪ 已停机。
+  4. 多端适配：同步写入结构化 fields（tone / badge / summary / body_lines），供 Telegram HTML、
+     Bark iOS 锁屏精简正文、暖宣纸 HTML 邮件卡片与 Webhook JSON 各自渲染最佳形态。
 
-停机状态一律读实例真实返回的 StoppedMode（StopCharging 节省停机 / KeepCharging 普通停机），
-不按脚本写死「Stopped (StopCharging)」——普通停机照常收规格费，写错会误导。
-
-唯一在脚本之外统一加的一行是「📍 地域」：取 ECS DescribeInstances 返回的真实 RegionId
-（如 cn-hongkong），和每日报告字段顺序一致。位置在 ＩＰ 行下面；块里带 DDNS 行时
-DDNS 紧贴 ＩＰ（这两行说的都是同一台机器对外的那个地址），地域排在 DDNS 之后。
-
-账号块（换班 / 流量均衡 / 抢占恢复）在「状态」上面还有一行 `📈 流量：x GB`：
-前两类报告要列出整组，没有流量行就没法一眼比出「谁快超限、下一次会切给谁」；
-抢占恢复只列一台，但「刚拉起来的那台用了多少」同样是看报告时的第一个问题。
-这一行只写已用量，不带套餐额度——额度在每日报告里看（那里还有剩余和使用率），
-通知里一行一台已经够长；阈值也不写进这一行，要解释「为什么切」靠概览那句和事件详情，
-不在每个账号块里重复。除这一行之外，换班报告的每个字段、顺序、图标都保持 v1.6.8 原样。
-
-本模块只做拼装，不查库、不调接口，方便和脚本对着看。
+本模块只做纯文案拼装，不查库、不调接口。
 """
 
 from __future__ import annotations
@@ -34,10 +20,9 @@ from typing import Any
 
 from . import aliyun, notify
 
-SEP = "━━━━━━━━━━━━━━━"
+SEP = "───────────────"
 
-# 阿里云 StoppedMode 的取值，面板与通知统一用这套说法。
-# Not-applicable = 本实例不支持停机不收费，停机后照常收费，语义等同普通停机。
+# 阿里云 StoppedMode 统一中文口径（Not-applicable 表示实例不支持节省停机，语义等同普通停机）
 MODE_LABELS = {
     "StopCharging": "节省停机",
     "KeepCharging": "普通停机",
@@ -45,26 +30,6 @@ MODE_LABELS = {
     "Not-applicable": "普通停机",
 }
 
-_TAG_RE = re.compile(r"<[^>]+>")
-
-
-def mode_label(mode: str | None) -> str:
-    """StopCharging → 节省停机；KeepCharging → 普通停机；空值返回空串。"""
-    mode = str(mode or "").strip()
-    return MODE_LABELS.get(mode, mode) if mode else ""
-
-
-def stop_phrase(mode: str | None, prefix: str = "已") -> str:
-    """「已节省停机 / 已普通停机」，模式读不到就退成「已停机」。
-
-    有规格不支持节省停机，`stop_instance` 会 fallback 成普通停机（照常收规格费）。
-    文案跟着**实际生效**的模式走，否则通知里说「已节省停机」而账单照扣，是骗人。
-    """
-    label = mode_label(mode)
-    return f"{prefix}{label}" if label else f"{prefix}停机"
-
-
-# 实例状态的中文说法，事件进度文案用（Running 到位 = 运行中；停机到位 = 真实停机模式）。
 STATUS_LABELS = {
     "Running": "运行中",
     "Stopped": "已停机",
@@ -73,15 +38,32 @@ STATUS_LABELS = {
     "Pending": "等待中",
 }
 
+_TAG_RE = re.compile(r"<[^>]+>")
+_DDNS_PREFIX_RE = re.compile(r"^[✅⏸❌⚠️🔄🟢⚪\s]+")
+
+# 语义级别 → 标题前缀符号（克制几何符号，与墨池编辑风一致）
+TONE_MARK = {
+    "ok": "●",
+    "warn": "▲",
+    "danger": "■",
+    "info": "◆",
+}
+
+
+def mode_label(mode: str | None) -> str:
+    """StopCharging → 节省停机；KeepCharging / Not-applicable → 普通停机；空值返回空串。"""
+    mode = str(mode or "").strip()
+    return MODE_LABELS.get(mode, mode) if mode else ""
+
+
+def stop_phrase(mode: str | None, prefix: str = "已") -> str:
+    """「已节省停机 / 已普通停机」，模式未知时退回「已停机」。"""
+    label = mode_label(mode)
+    return f"{prefix}{label}" if label else f"{prefix}停机"
+
 
 def status_suffix(status: str | None, stopped_mode: str | None) -> str:
-    """给「已确认 / 当前」后面的状态一个括号后缀。
-
-    - Running → （运行中），不带停机模式（运行时 StoppedMode 可能是上次停机的残留值，
-      硬拼「普通停机」是误导）
-    - Stopped → （节省停机 / 普通停机 / 已停机），按真实 StoppedMode
-    - 中间态 → （启动中 / 停止中 …）
-    """
+    """事件进度文案括号后缀：Running → （运行中），Stopped → （节省停机 / 普通停机）。"""
     status = str(status or "").strip()
     if not status:
         return ""
@@ -95,15 +77,7 @@ def status_suffix(status: str | None, stopped_mode: str | None) -> str:
 
 
 def result_label(status: str | None, stopped_mode: str | None) -> str:
-    """事件概览首段的「结果」短语：只讲最后落在什么状态，不带过程。
-
-    - Running → 运行中
-    - Stopped → 已停止（节省停机 / 普通停机），无模式时「已停止」
-    - 其他 → 通用状态中文（启动中 / 停止中 …），未知值原样返回
-
-    和 status_suffix 的区别：后缀是给「已确认 Running（运行中）」这种过程句用的，
-    这里是概览摘要的主语，读起来要能独立成句。
-    """
+    """事件概览首段的结果短语。"""
     status = str(status or "").strip()
     if not status:
         return "已完成"
@@ -116,11 +90,8 @@ def result_label(status: str | None, stopped_mode: str | None) -> str:
 
 
 def stop_tail(servers: list[dict[str, Any]]) -> str:
-    """一句话说明这批机器到底是怎么停的，按实例返回的真实 StoppedMode。"""
+    """一句话说明整批实例的真实停机模式。"""
     modes = {_mode(s) for s in servers}
-    # _mode 读不到模式时给的是「-」而不是空串，不排掉就会写出「均已-」这种车祸。
-    # 有机器模式读不到就不猜，退成「均已停机」——说「均已节省停机」而实际照扣
-    # 规格费比含糊更糟。
     if "-" in modes or "" in modes:
         return "均已停机"
     if modes == {"StopCharging"}:
@@ -143,50 +114,35 @@ def _instance(server: dict[str, Any]) -> str:
 
 
 def _ip(server: dict[str, Any]) -> str:
-    # 脚本里 get_ecs_info 取不到 IP 时给的就是这个字符串
-    return str(server.get("public_ip") or "N/A")
+    ip = str(server.get("public_ip") or "").strip()
+    return html_lib.escape(ip) if ip else "—"
 
 
 def _mode(server: dict[str, Any]) -> str:
-    # Not-applicable = 本实例不支持停机不收费，停机后照常收费，语义等同普通停机
-    # （KeepCharging）。归一化后再走 mode_label / _status，避免漏成英文。
     mode = str(server.get("stopped_mode") or "-")
     return "KeepCharging" if mode == "Not-applicable" else mode
 
 
 def _status(server: dict[str, Any]) -> str:
-    """脚本里的 disp：Running 时不带括号，其它状态带上停机模式。
-
-    模式还没读到（刚下发指令、实例还在 Stopping）时只写状态，不补空括号。
-    脚本里模式名是英文原值（StopCharging / KeepCharging），保持一致；唯独
-    Not-applicable 是「不支持节省停机」的说明性值，映射成「普通停机」以免漏英文。
-    """
-    status = str(server.get("instance_status") or "Unknown")
+    """通知正文里的中文实例状态：与 WebUI 口径完全一致。"""
+    status = str(server.get("instance_status") or "").strip()
+    if not status:
+        return "未知"
     if status == "Running":
-        return status
-    mode = _mode(server)
-    return f"{status} ({mode})" if mode and mode != "-" else status
+        return "运行中"
+    if status == "Stopped":
+        label = mode_label(_mode(server))
+        return f"已停机（{label}）" if label and label != "-" else "已停机"
+    return STATUS_LABELS.get(status, status)
 
 
 def _state_icon(server: dict[str, Any]) -> str:
-    """状态行图标：运行中 🟢，其余（停机 / 中间态）⚪。
-
-    换班异常报告里当班「应当运行」却超时未就绪，停机的那台该 ⚪；
-    应当停止的那台若还赖在 Running，该 🟢。写死 🚧 会让图标和状态文字打架。
-
-    均衡组里非当班的成员走 `standby_icon`：它们即便在跑也不该和当班同色。
-    """
+    """运行中 🟢，其余 ⚪。"""
     return "🟢" if str(server.get("instance_status") or "") == "Running" else "⚪"
 
 
 def standby_icon(server: dict[str, Any]) -> str:
-    """非当班成员的状态图标：真在跑用蓝球 🔵，其余同 `_state_icon`（⚪）。
-
-    绿色只留给当班那台（此刻在服务的实例）。待机成员即便设了「下班后保持运行」
-    确实开着，也不该和当班共用一个绿球：扫一眼报告时绿球应当只有一个，
-    「谁在承载流量」不用读标签就能看出来。状态文字仍是真实的 Running，
-    蓝球表达的是「在跑，但不在这班」，不是另一种状态。
-    """
+    """非当班成员：保持运行用 🔵，停机用 ⚪，确保 🟢 永远只属于当班实例。"""
     return "🔵" if str(server.get("instance_status") or "") == "Running" else "⚪"
 
 
@@ -194,12 +150,13 @@ def _used(server: dict[str, Any]) -> float:
     return float(server.get("traffic_used") or 0)
 
 
-def _threshold_text(server: dict[str, Any]) -> str:
-    """阈值取这台机器自己在服务器设置里填的 threshold_gb，不是组里共用的那个。
+def _clean_ddns(ddns_status: str) -> str:
+    raw = str(ddns_status or "").strip()
+    cleaned = _DDNS_PREFIX_RE.sub("", raw).strip()
+    return html_lib.escape(cleaned or raw or "—")
 
-    每台机器的套餐和阈值可以不一样，用组阈值会张冠李戴。
-    没填（0 或缺失）时返回空串，调用方就别写括号 —— 「阈值 0 GB」比不写更糟。
-    """
+
+def _threshold_text(server: dict[str, Any]) -> str:
     try:
         value = float(server.get("threshold_gb") or 0)
     except (TypeError, ValueError):
@@ -210,23 +167,14 @@ def _threshold_text(server: dict[str, Any]) -> str:
 
 
 def _used_line(server: dict[str, Any]) -> str:
-    """「已用」行带上这台机器自己的阈值，一眼能看出超了多少。"""
-    line = f"┃ 📈 已用：{_used(server):.2f} GB"
+    """超限 / 熔断块里的用量行：附带该实例自己的停机阈值。"""
+    line = f"  已用  {_used(server):.2f} GB"
     threshold = _threshold_text(server)
     return f"{line}（阈值 {threshold} GB）" if threshold else line
 
 
 def traffic_line(server: dict[str, Any]) -> str:
-    """账号块里的流量行：`┃ 📈 流量：31.20 GB`，固定排在「状态」上面一行。
-
-    只写「用了多少」，不带套餐额度：账号块要列全部组员，一行一台已经够长，而额度
-    对「谁快超限、下一次切给谁」没有增量信息（判据是阈值，阈值同样不写进这一行）。
-    额度去每日报告看，那里有剩余和使用率。口径和每日报告的流量行一致。
-    抢占恢复也带这一行：那台刚被拉起，用户下一个问题就是「它现在用了多少」，
-    少这一行，报告里只剩地址和状态，跟换班、均衡的报告对不上。
-    流量还没查过（traffic_used 为 None）时写「—」，不写 0.00 GB —— 那会被读成
-    「这台一点流量都没用」。
-    """
+    """常规实例块里的流量行，固定位于「状态」上一行；未采集时显示「—」。"""
     raw = server.get("traffic_used")
     if raw is None or raw == "":
         used = "—"
@@ -235,17 +183,13 @@ def traffic_line(server: dict[str, Any]) -> str:
             used = f"{float(raw):.2f} GB"
         except (TypeError, ValueError):
             used = "—"
-    return f"┃ 📈 流量：{used}"
+    return f"  流量  {used}"
 
 
 # --------------------------------------------------------------------------
-# 标题：CDT {事件}报告（{范围}）
+# 标题：CDT {事件} · {范围}
 # --------------------------------------------------------------------------
-# 三种托管范围，标题末尾永远带一个全角括号说明「这条报告属于谁」：
-#   换班组   → （换班组：港新联合保活）
-#   单机保活 → （单机保活）
-#   闲散手动 → （闲散手动）
-# 统一之后，推送列表里一眼能认出事件归属，不用去点开正文。
+
 SCOPE_GROUP = "换班组"
 SCOPE_BALANCE = "均衡组"
 SCOPE_KEEPALIVE = "单机保活"
@@ -253,16 +197,12 @@ SCOPE_IDLE = "闲散手动"
 
 
 def scope_tag(group_name: str = "", scope: str = SCOPE_GROUP, note: str = "") -> str:
-    """标题末尾的范围括号。
-
-    note 是给同一事件补的修饰（目前只有「延迟恢复」），跟在范围后面共用
-    一个括号：`（换班组：X，延迟恢复）`。排两个括号看着像两件事。
-    """
+    """标题后缀范围标注，精炼易扫读（适合 iOS Bark 锁屏与 Telegram 列表）。"""
     label = SCOPE_GROUP if scope in ("", SCOPE_KEEPALIVE, SCOPE_IDLE) else scope
     inner = f"{label}：{group_name}" if group_name else (scope or SCOPE_GROUP)
     if note:
-        inner = f"{inner}，{note}"
-    return f"（{inner}）"
+        inner = f"{inner} · {note}"
+    return inner
 
 
 def title_of(
@@ -271,24 +211,19 @@ def title_of(
     scope: str = SCOPE_GROUP,
     note: str = "",
 ) -> str:
-    """统一拼标题。event 不带「报告」二字，例如「换班完成」「全局熔断」。"""
-    return f"CDT {event}报告{scope_tag(group_name, scope, note)}"
+    return f"CDT {event} · {scope_tag(group_name, scope, note)}"
 
 
 # --------------------------------------------------------------------------
 # 事件标题：{结论}（{对象}）
 # --------------------------------------------------------------------------
-# 与通知标题同构 —— 结论在前、对象进括号，扫列表时先看「发生了什么」，
-# 需要再确认「是谁」。结论里不再重复对象名，也不再用「对象：结论」的写法：
-# 以前「别名：保活拉起完成」和「别名 状态巡检已恢复」两种写法混在一起，
-# 名字长短一变，结论就没法对齐，列表看着很乱。
+
 def ev(conclusion: str, obj: str = "") -> str:
-    """事件标题。obj 为空时按系统级事件处理，写成「（系统）」。"""
+    """事件标题。obj 为空时归入「（系统）」。"""
     return f"{conclusion}（{obj or '系统'}）"
 
 
 def obj_server(label: str) -> str:
-    """单台服务器：裸别名。换班组才带前缀，避免与同名实例混淆。"""
     return str(label or "—")
 
 
@@ -301,7 +236,6 @@ def obj_balance(name: str) -> str:
 
 
 def obj_duty(name: str, label: str) -> str:
-    """换班组里的当班机：点名到具体实例，一眼看出是谁出问题。"""
     return f"{SCOPE_GROUP}：{name or '—'}，当班 {label or '—'}"
 
 
@@ -310,7 +244,6 @@ def obj_member(name: str, label: str) -> str:
 
 
 def obj_balance_duty(name: str, label: str) -> str:
-    """均衡组里跟具体某台有关的事件：和换班一样点名到实例。"""
     return f"{SCOPE_BALANCE}：{name or '—'}，当班 {label or '—'}"
 
 
@@ -318,18 +251,36 @@ def obj_balance_member(name: str, label: str) -> str:
     return f"{SCOPE_BALANCE}：{name or '—'}，成员 {label or '—'}"
 
 
-def _message(kind: str, title_html: str, title: str, body: str) -> notify.Message:
-    raw = f"{title_html}\n\n{body}"
-    return notify.Message(kind=kind, title=title, html=raw, text=_TAG_RE.sub("", raw))
-
-
-def _titled(kind: str, emoji: str, title: str, body: str) -> notify.Message:
-    """标题只写一份：html 版加 emoji 与 <b>，text 版用纯文本，省得两处改漏。"""
-    return _message(kind, f"{emoji} <b>{title}</b>", title, body)
+def _build_message(
+    kind: str,
+    tone: str,
+    title: str,
+    body_html: str,
+    summary: str = "",
+    badge: str = "",
+) -> notify.Message:
+    mark = TONE_MARK.get(tone, "◆")
+    title_html = f"{mark} <b>{html_lib.escape(title)}</b>"
+    full_html = f"{title_html}\n\n{body_html}"
+    plain_body = _TAG_RE.sub("", body_html)
+    plain_full = f"{mark} {title}\n\n{plain_body}"
+    return notify.Message(
+        kind=kind,
+        title=title,
+        html=full_html,
+        text=plain_full,
+        fields={
+            "tone": tone,
+            "badge": badge or title.split(" · ", 1)[0].replace("CDT ", ""),
+            "summary": _TAG_RE.sub("", summary).strip(),
+            "body_html": body_html,
+            "body_text": plain_body,
+        },
+    )
 
 
 # --------------------------------------------------------------------------
-# 块
+# 地域中文映射（与前端 web/src/regions.ts 同步）
 # --------------------------------------------------------------------------
 
 REGION_LABELS = {
@@ -377,43 +328,34 @@ REGION_LABELS = {
 
 
 def _region(server: dict[str, Any]) -> str:
-    """地域：ECS DescribeInstances 返回的 RegionId 翻成中文名，没读到给「-」。
-
-    RegionId 本身是 API 原值（cn-hongkong / ap-northeast-1 这种代码），
-    直接摆进通知用户看不懂，这里翻译成人话，清单外的代码原样返回、不猜。
-    表里是阿里云全局地域（含已关停的本地地域，仅用于翻译老旧机器）；
-    创建服务器时的可选列表是 web/src/regions.ts，那边只管能买到的地域。
-    """
     raw = str(server.get("region_id") or "").strip()
     if not raw:
-        return "-"
+        return "—"
     return REGION_LABELS.get(raw, raw)
 
+
+# --------------------------------------------------------------------------
+# 实例信息块（统一字段顺序：实例 → 地址 → [解析] → 地域 → 流量/已用 → 状态）
+# --------------------------------------------------------------------------
 
 def running_block(
     heading: str,
     server: dict[str, Any],
     ddns_status: str,
-    status_text: str = "Running",
+    status_text: str | None = None,
     icon: str = "🟢",
 ) -> str:
-    """线上运行的那台。脚本里叫「运行账号 / 接替账号」。
-
-    与 v1.6.8 逐字一致，只在「状态」行上面多一行流量（`📈 流量：x GB`）。
-    DDNS 行跟在 ＩＰ 后面：一个是机器当前的地址，一个是域名指到哪儿，读的时候
-    本来就该连在一起看；地域是背景信息，往后排。
-    status_text / icon 只给均衡报告用：它还要求状态是回读的真值，不能写死 Running。
-    """
+    """当班 / 接替实例块。解析行紧贴地址行下方，流量行位于状态行上方。"""
+    st = status_text if status_text is not None else "运行中"
     return "\n".join(
         [
-            f"{icon} <b>{heading} </b>",
-            f"┃ 🏷 别名：{_label(server)}",
-            f"┃ 📦 实例：<code>{_instance(server)}</code>",
-            f"┃ 🌐 ＩＰ：{_ip(server)}",
-            f"┃ ☁️ DDNS：{ddns_status}",
-            f"┃ 📍 地域：{_region(server)}",
+            f"{icon} <b>{heading}</b>  {_label(server)}",
+            f"  实例  <code>{_instance(server)}</code>",
+            f"  地址  <code>{_ip(server)}</code>",
+            f"  解析  {_clean_ddns(ddns_status)}",
+            f"  地域  {_region(server)}",
             traffic_line(server),
-            f"┃ {icon} 状态：{status_text}",
+            f"  状态  {st}",
         ]
     )
 
@@ -421,33 +363,39 @@ def running_block(
 def stopped_block(
     heading: str, server: dict[str, Any], status_text: str, icon: str = "⚪"
 ) -> str:
-    """停机的那台。脚本里「停止账号 / 超限账号 / 离线账号」都用这一块。
-
-    同样是 v1.6.8 原样，只把原来超限账号才有的 `┃ 📈 已用：x GB` 换成
-    所有块统一的一行 `📈 流量：x GB`（位置不变：状态行上面）。
-
-    icon 让均衡组的「待机账号」能跟着真实状态走：设了「下班后保持运行」的成员
-    确实在跑，那块就该是 🟢 + Running，不能因为排在待机里就刷成 ⚪。
-    """
+    """停机 / 待机 / 超限 / 离线实例块。"""
     return "\n".join(
         [
-            f"{icon} <b>{heading} </b>",
-            f"┃ 🏷 别名：{_label(server)}",
-            f"┃ 📦 实例：<code>{_instance(server)}</code>",
-            f"┃ 🌐 ＩＰ：{_ip(server)}",
-            f"┃ 📍 地域：{_region(server)}",
+            f"{icon} <b>{heading}</b>  {_label(server)}",
+            f"  实例  <code>{_instance(server)}</code>",
+            f"  地址  <code>{_ip(server)}</code>",
+            f"  地域  {_region(server)}",
             traffic_line(server),
-            f"┃ {icon} 状态：{status_text}",
+            f"  状态  {status_text}",
+        ]
+    )
+
+
+def _breaker_block(server: dict[str, Any]) -> str:
+    """超限 / 熔断实例块：流量行展示该实例专属阈值。"""
+    return "\n".join(
+        [
+            f"{_state_icon(server)} <b>{_label(server)}</b>",
+            f"  实例  <code>{_instance(server)}</code>",
+            f"  地址  <code>{_ip(server)}</code>",
+            f"  地域  {_region(server)}",
+            _used_line(server),
+            f"  状态  {_status(server)}",
         ]
     )
 
 
 def _join_blocks(parts: list[str]) -> str:
-    return f"\n{SEP}\n".join(parts) + f"\n{SEP}"
+    return f"\n{SEP}\n".join(parts)
 
 
 # --------------------------------------------------------------------------
-# 各类报告
+# 各类通知报告
 # --------------------------------------------------------------------------
 
 def shift_done(
@@ -459,25 +407,17 @@ def shift_done(
     delayed: bool = False,
     manual: bool = False,
 ) -> notify.Message:
-    """✅ 换班完成 / 换班成功（延迟恢复）/ 手动换班完成。
-
-    手动换班走完整流程（确认成员状态 → DDNS → 结算），报告照发，事件名改成
-    「手动换班完成」而不是加后缀 —— 标题统一为 `CDT {事件}报告（范围）` 之后，
-    后缀那一串只能塞进范围括号里，读起来像范围本身有毛病。
-    """
-    body = f"🕒 <b>当前班次</b>：{period}\n{SEP}\n" + _join_blocks(
-        [running_block("运行账号", duty, ddns_status)]
-        + [stopped_block("停止账号", s, _status(s)) for s in stopped]
-    )
+    """● 换班完成 / 手动换班完成 / 换班成功（延迟恢复）。"""
+    lead = f"当前班次  <b>{html_lib.escape(period)}</b>"
+    blocks = [running_block("当班实例", duty, ddns_status)] + [
+        stopped_block("停机实例", s, _status(s)) for s in stopped
+    ]
+    body = f"{lead}\n{SEP}\n{_join_blocks(blocks)}"
     if delayed:
-        return _titled(
-            "shift_done",
-            "✅",
-            title_of("换班成功", group_name, note="延迟恢复"),
-            body,
-        )
-    event = "手动换班完成" if manual else "换班完成"
-    return _titled("shift_done", "✅", title_of(event, group_name), body)
+        title = title_of("换班成功", group_name, note="延迟恢复")
+    else:
+        title = title_of("手动换班完成" if manual else "换班完成", group_name)
+    return _build_message("shift_done", "ok", title, body, summary=lead, badge="联合换班")
 
 
 def shift_failover(
@@ -488,38 +428,21 @@ def shift_failover(
     group_name: str = "",
     reason: str = "traffic",
 ) -> notify.Message:
-    """⚠️ 故障转移（原「临时换班」）。两块是脚本原样，三台以上才补「停止账号」。
-
-    reason 决定「为什么换人」：
-      - traffic（默认）：当班流量到阈值，换一台没超的；
-      - stall：当班被抢占后拉不起来、或启动卡住，换一台顶这一班。
-
-    两者共用同一个状态机和同一条事件类型，只是原因和「被接管账号」的叫法不同：
-    起不来的机器谈不上「超限」，还写「超限账号」会把人往流量方向带偏。
-    """
+    """▲ 故障转移（流量超限或疑被抢占）。"""
     stall = reason == "stall"
-    # 起不来的原因不可穷举（库存不足、竞价失败、被回收没及时回来都长得一样），
-    # 所以写「疑被抢占」而不是断言「被抢占」——把话留一点，别让通知替阿里云下结论。
-    cause = "当班实例疑被抢占，保活超时" if stall else "当班实例流量超限"
-    taken_label = "离线账号" if stall else "超限账号"
-    parts = [running_block("接替账号", duty, ddns_status)]
+    cause = "当班实例疑被抢占且保活超时" if stall else "当班实例流量已达停机阈值"
+    taken_label = "离线实例" if stall else "超限实例"
+    lead = f"{cause}，已平滑切换至备用实例。"
+    parts = [running_block("接替实例", duty, ddns_status)]
     parts += [stopped_block(taken_label, s, _status(s)) for s in over]
-    parts += [stopped_block("停止账号", s, _status(s)) for s in standby]
-    return _titled(
-        "shift_failover",
-        "⚠️",
-        title_of("故障转移", group_name),
-        f"📢 <b>故障转移</b>：{cause}，已启用备用实例。\n{SEP}\n" + _join_blocks(parts),
+    parts += [stopped_block("停机实例", s, _status(s)) for s in standby]
+    body = f"{lead}\n{SEP}\n{_join_blocks(parts)}"
+    return _build_message(
+        "shift_failover", "warn", title_of("故障转移", group_name), body, summary=lead, badge="故障转移"
     )
 
 
 def _member_id(server: dict[str, Any]) -> int:
-    """成员去重用的服务器 id。
-
-    换班那边的成员 dict 是 servers 行（`id`），均衡组是 balance_members 联表
-    （成员行是 `id`，服务器是 `server_id`）—— 这里统一取服务器 id，别拿成员行 id
-    去和服务器 id 比，否则去重永远失效、同一台会列两遍。
-    """
     for key in ("server_id", "id"):
         try:
             value = int(server.get(key) or 0)
@@ -539,24 +462,8 @@ def balance_switch(
     manual: bool = False,
     reason: str = "",
 ) -> notify.Message:
-    """✅ 流量均衡完成：域名从用得多的那台换到用得最少的那台。
-
-    **正文照换班完成报告写**（`shift_done`）：只有标题（均衡组）和概览那行不同，
-    下面同样是「当班账号」+ 其余每台一块「待机账号」。以前这里自造了「接替账号 /
-    交班账号 / 待机账号」三套标签，同一件事在两份报告里叫法不一样，读通知的人得
-    先在脑子里对一遍哪个对哪个；统一之后，只有概览那句在说「为什么切」。
-
-    台账用「当班 / 待机」而不是「运行 / 停止」：均衡组的待机成员可以设「下班后
-    保持运行」，真在跑的那台要是写成「停止账号」，标签和状态行当场打架。
-
-    members 是组内全部成员（含当班那台），按服务器 id 去重。prev 是交班那台的
-    停机后副本（可能已停机、也可能按「下班保持运行」还开着），用它替换 members
-    里的旧快照，报告才写得出交班后的真实状态。
-
-    reason 只影响概览那句原因：首次指派不是「用量领先」，把它写成领先会让人
-    以为系统刚做了一次流量判断。
-    """
-    parts = [running_block("当班账号", duty, ddns_status, _status(duty), _state_icon(duty))]
+    """● 流量均衡完成 / 手动均衡完成。"""
+    parts = [running_block("当班实例", duty, ddns_status, _status(duty), _state_icon(duty))]
     seen = {_member_id(duty)}
     prev_id = _member_id(prev) if prev else 0
     for member in members:
@@ -565,22 +472,18 @@ def balance_switch(
             continue
         seen.add(member_id)
         row = prev if prev_id and member_id == prev_id else member
-        # 均衡组的非当班成员可以设「下班后保持运行」，真在跑就写 🔵 Running：
-        # 绿球只留给当班那台。写成「待机账号 ⚪ 状态：Running」既自相矛盾，
-        # 也和当班撞色，一眼看不出谁在承载流量。
-        parts.append(stopped_block("待机账号", row, _status(row), icon=standby_icon(row)))
+        parts.append(stopped_block("待机实例", row, _status(row), icon=standby_icon(row)))
+
     if manual:
-        cause = "手动触发，已切到当前累计流量最少的成员"
+        lead = "已按手动指令切换至当前累计用量最少的实例。"
     elif reason in ("first", "new"):
-        cause = "首次指派，已指向累计用量最少的成员"
+        lead = "首次指派完成，已指向累计用量最少的实例。"
     else:
-        cause = "当班成员累计用量领先，已切到流量最少的成员"
-    return _titled(
-        "balance_switch",
-        "✅",
-        title_of("手动均衡完成" if manual else "均衡完成", group_name, scope=SCOPE_BALANCE),
-        f"📊 <b>流量均衡</b>：{cause}。\n{SEP}\n" + _join_blocks(parts),
-    )
+        lead = "当班实例累计用量领先，已切换至用量最少的实例。"
+
+    body = f"{lead}\n{SEP}\n{_join_blocks(parts)}"
+    title = title_of("手动均衡完成" if manual else "均衡完成", group_name, scope=SCOPE_BALANCE)
+    return _build_message("balance_switch", "ok", title, body, summary=lead, badge="流量均衡")
 
 
 def balance_failover(
@@ -591,41 +494,35 @@ def balance_failover(
     group_name: str = "",
     reason: str = "traffic",
 ) -> notify.Message:
-    """⚠️ 故障转移（均衡组）：当班超限，或起不来，换成流量最少的成员。
-
-    **正文照故障转移报告写**（`shift_failover`）：当班账号 → 超限账号（起不来时写
-    离线账号）→ 其余每台「待机账号」，只有标题和概览那行不同。
-    """
+    """▲ 均衡组故障转移。"""
     stall = reason == "stall"
-    # 起因措辞与换班的故障转移逐字对齐：同一类事故在两份报告里该说同一句话，
-    # 只有「已交给谁」不同（均衡组没有时刻表，交的是用量最少的成员）。
-    cause = "当班实例疑被抢占，多次拉起未成功" if stall else "当班实例流量超限"
-    taken_label = "离线账号" if stall else "超限账号"
-    parts = [running_block("当班账号", duty, ddns_status, _status(duty), _state_icon(duty))]
+    cause = "当班实例疑被抢占且多次拉起未果" if stall else "当班实例流量已达停机阈值"
+    taken_label = "离线实例" if stall else "超限实例"
+    lead = f"{cause}，已交由当前用量最少的实例接替。"
+
+    parts = [running_block("当班实例", duty, ddns_status, _status(duty), _state_icon(duty))]
     seen = {_member_id(duty)}
     for server in over:
         server_id = _member_id(server)
         if server_id in seen:
             continue
         seen.add(server_id)
-        # 超限 / 离线那台也不算当班：还赖在 Running 时用蓝球，别和当班撞色。
-        parts.append(
-            stopped_block(taken_label, server, _status(server), icon=standby_icon(server))
-        )
+        parts.append(stopped_block(taken_label, server, _status(server), icon=standby_icon(server)))
     for member in members:
         member_id = _member_id(member)
         if member_id in seen:
             continue
         seen.add(member_id)
-        parts.append(stopped_block("待机账号", member, _status(member), icon=standby_icon(member)))
-    return _titled(
+        parts.append(stopped_block("待机实例", member, _status(member), icon=standby_icon(member)))
+
+    body = f"{lead}\n{SEP}\n{_join_blocks(parts)}"
+    return _build_message(
         "balance_failover",
-        "⚠️",
-        # 标题跟换班的故障转移同名：同一类事在两份报告里该叫同一个名字，
-        # 由范围括号（换班组 / 均衡组）区分归属，别再造一个「均衡转移」的新词。
+        "warn",
         title_of("故障转移", group_name, scope=SCOPE_BALANCE),
-        f"📢 <b>故障转移</b>：{cause}，已交给当前用量最少的成员。\n{SEP}\n"
-        + _join_blocks(parts),
+        body,
+        summary=lead,
+        badge="故障转移",
     )
 
 
@@ -635,74 +532,47 @@ def balance_error(
     group_name: str = "",
     reason: str = "",
 ) -> notify.Message:
-    """⚠️ 均衡异常：切换超过预期时间还没就绪。
-
-    与换班异常同一个口径 —— 只报「该在跑的那台现在什么样」和卡了多久，
-    不再罗列全部成员：异常时用户要的是「现在谁在线」，不是整张表。
-    """
-    header = f"⏳ <b>均衡超时：切换指令已执行 {minutes} 分钟，但状态未就绪。</b>"
+    """▲ 均衡异常（超时未就绪）。"""
+    lead = f"均衡切换已执行 {minutes} 分钟仍未就绪。"
+    header = f"<b>{lead}</b>"
     if reason:
-        header += f"\n原因：{reason}"
+        header += f"\n原因：{html_lib.escape(reason)}"
     parts: list[str] = []
     if duty is not None:
         parts.append(
             "\n".join(
                 [
-                    "🚩 <b>应当运行账号 </b>",
-                    f"┃ 🏷 别名：{_label(duty)}",
-                    f"┃ 📦 实例：<code>{_instance(duty)}</code>",
-                    f"┃ 🌐 ＩＰ：{_ip(duty)}",
-                    f"┃ 📍 地域：{_region(duty)}",
+                    f"{_state_icon(duty)} <b>应运行实例</b>  {_label(duty)}",
+                    f"  实例  <code>{_instance(duty)}</code>",
+                    f"  地址  <code>{_ip(duty)}</code>",
+                    f"  地域  {_region(duty)}",
                     traffic_line(duty),
-                    f"┃ {_state_icon(duty)} 状态：{_status(duty)}",
+                    f"  状态  {_status(duty)}",
                 ]
             )
         )
-    body = header + ("\n\n" + _join_blocks(parts) if parts else "")
-    return _titled("balance_error", "⚠️", title_of("均衡异常", group_name, scope=SCOPE_BALANCE), body)
-
-
-def _breaker_block(server: dict[str, Any]) -> str:
-    """熔断报告里的一台机器。换班的「全局熔断」和均衡组的「全局熔断」共用这一块。
-
-    以前均衡那份自己写了一套（少地域、少阈值、多一行不带阈值的流量），同一件事
-    在两份报告里字段不一样，对照着看要来回换口径。字段顺序与账号块保持一致：
-    别名 → 实例 → IP → 地域 → 流量 → 状态。
-    """
-    return "\n".join(
-        [
-            f"🖥 {_label(server)}",
-            f"┃ 📦 实例：<code>{_instance(server)}</code>",
-            f"┃ 🌐 ＩＰ：{_ip(server)}",
-            f"┃ 📍 地域：{_region(server)}",
-            _used_line(server),
-            f"┃ {_state_icon(server)} 状态：{_status(server)}",
-        ]
+    body = f"{header}\n{SEP}\n{_join_blocks(parts)}" if parts else header
+    return _build_message(
+        "balance_error",
+        "warn",
+        title_of("均衡异常", group_name, scope=SCOPE_BALANCE),
+        body,
+        summary=lead,
+        badge="均衡异常",
     )
 
 
 def stop_claim(server: dict[str, Any], mode: str | None = None, prefix: str = "已") -> str:
-    """「停机」这件事该怎么写：只有真读回来是 Stopped 才敢说「已节省停机」。
-
-    下发成功只代表阿里云接受了指令，实例还在 Stopping。这时候写「已停机」，
-    用户去控制台一看还在转圈，报告就失去了可信度。还在停的路上就如实写
-    「已下发停机指令（节省停机）」，等确认器读到真实状态再改成结论。
-    """
+    """仅在真实读回 Stopped 时声称已停机；过渡态如实写「已下发停机指令」。"""
     mode = mode if mode is not None else server.get("stopped_mode")
     if str(server.get("instance_status") or "") == "Stopped":
-        # 停稳了就以实例回读的 StoppedMode 为准：包年包月 / 本地盘不支持节省停机，
-        # 下发的是 StopCharging、实际按 KeepCharging 执行，这里不能照抄请求值。
         return stop_phrase(server.get("stopped_mode") or mode, prefix)
     label = mode_label(mode)
     return f"已下发{label}指令" if label else "已下发停机指令"
 
 
 def stop_summary(servers: list[dict[str, Any]]) -> str:
-    """一批机器停成什么样：全部真实 Stopped 才敢说「均已节省停机」。
-
-    中间的 Stopping / Pending 写「停机中」，指令失败（还是 Running）写「未停机」——
-    两件事都叫「没停完」，但用户该做的处理不一样。
-    """
+    """汇总整批实例的真实停机落位情况。"""
     if not servers:
         return "已下发停机指令"
     done = [s for s in servers if str(s.get("instance_status") or "") == "Stopped"]
@@ -721,46 +591,39 @@ def stop_summary(servers: list[dict[str, Any]]) -> str:
 def balance_exhausted(
     servers: list[dict[str, Any]], group_name: str = "", note: str = ""
 ) -> notify.Message:
-    """🚨 均衡组全员到阈值：没有可以接班的成员，全部停机。"""
+    """■ 均衡组全局熔断。"""
     count = "双实例" if len(servers) == 2 else f"{len(servers)} 台实例"
     tail = stop_summary(servers)
-    warn = (
-        f"当班流量已到阈值，{note}，按“全局熔断”处理，{tail}。"
+    lead = (
+        f"当班实例流量已达停机阈值，{note}，已触发全局熔断，{tail}。"
         if note
-        else f"{count}流量均已到达到阈值，“全局熔断”，{tail}。"
+        else f"{count}流量均已达停机阈值，已触发全局熔断，{tail}。"
     )
-    blocks = [_breaker_block(s) for s in servers]
-    return _titled(
+    body = f"<b>{html_lib.escape(lead)}</b>\n{SEP}\n{_join_blocks([_breaker_block(s) for s in servers])}"
+    return _build_message(
         "balance_breaker",
-        "🚨",
+        "danger",
         title_of("全局熔断", group_name, scope=SCOPE_BALANCE),
-        f"📢 <b>全局熔断</b>：{warn}\n{SEP}\n" + _join_blocks(blocks),
+        body,
+        summary=lead,
+        badge="全局熔断",
     )
 
 
 def breaker(
     servers: list[dict[str, Any]], group_name: str = "", note: str = ""
 ) -> notify.Message:
-    """🚨 全局熔断。脚本原文含「到达到阈值」「“全局熔断”」，保持原样。
-
-    尾巴按真实停机模式写：脚本默认全是节省停机，但有的规格不支持，
-    会退化成普通停机（照常收规格费），这时候还说「均已节省停机」就是骗人。
-
-    note 非空表示「不是因为全员超限、而是找不到替班」（其他成员状态读不到）：
-    此时我们并不知道别人用了多少流量，不能照抄「N 台流量均已到达到阈值」。
-    """
+    """■ 换班组全局熔断。"""
     count = "双实例" if len(servers) == 2 else f"{len(servers)} 台实例"
     tail = stop_summary(servers)
-    if note:
-        warn = f"当班流量已到达到阈值，{note}，按“全局熔断”处理，{tail}。"
-    else:
-        warn = f"{count}流量均已到达到阈值，“全局熔断”，{tail}。"
-    blocks = [_breaker_block(s) for s in servers]
-    return _titled(
-        "breaker",
-        "🚨",
-        title_of("全局熔断", group_name),
-        f"⚠ <b>警告：{warn}</b>\n\n" + _join_blocks(blocks),
+    lead = (
+        f"当班实例流量已达停机阈值，{note}，已触发全局熔断，{tail}。"
+        if note
+        else f"{count}流量均已达停机阈值，已触发全局熔断，{tail}。"
+    )
+    body = f"<b>{html_lib.escape(lead)}</b>\n{SEP}\n{_join_blocks([_breaker_block(s) for s in servers])}"
+    return _build_message(
+        "breaker", "danger", title_of("全局熔断", group_name), body, summary=lead, badge="全局熔断"
     )
 
 
@@ -770,76 +633,38 @@ def limit_stop(
     mode: str | None = None,
     scope: str = SCOPE_GROUP,
 ) -> notify.Message:
-    """🚨 全局熔断（单台场景）：当班超限，这台机器只停它自己。
-
-    两种情况：组里关掉了「允许流量故障转移」，或当班自身状态都读不到、无从判断。
-    和 breaker() 共用同一个标题「全局熔断报告」——两者都是「流量到阈值被迫停机」，
-    只是范围不同（单台 / 全组），分两个标题在推送里只会让人以为是两件事。
-    正文保留 ＩＰ 行，与其它通知的实例块字段顺序一致。
-
-    换班组和均衡组共用这一份：同一件事（当班超限 + 组里关了故障转移）该用同一套
-    话说，只有组名和「点哪个按钮」不同。以前均衡组走的是 over_limit()，标题成了
-    「超限停机报告」，正文也没提「没有启用故障转移」，读起来像两回事。
-
-    停机措辞：已经读到 Stopped 的，以实例回读的 StoppedMode 为准（不支持节省停机的
-    规格会 fallback 成普通停机，照常收规格费）；还在停的路上就写「已下发…指令」，
-    结论等确认器读到真实状态再补。
-    """
+    """■ 全局熔断（单台停机：组内未启用故障转移）。"""
     stopped = stop_claim(server, mode, "已强制")
     balance = scope == SCOPE_BALANCE
     who = "该均衡组" if balance else "该换班组"
     action = "立即均衡" if balance else "立即换班"
-    return _titled(
+    lead = f"当班实例流量已达停机阈值，{who}未开启故障转移，{stopped}。"
+    hint = f"如需继续服务，请开启故障转移或在面板手动点击「{action}」。"
+    body = f"{lead}\n{hint}\n{SEP}\n{_breaker_block(server)}"
+    return _build_message(
         "limit_stop",
-        "🚨",
+        "danger",
         title_of("全局熔断", group_name, scope=scope),
-        "\n".join(
-            [
-                f"当班实例流量超限，{who}没有启用故障转移，{stopped}。",
-                f"如有需要，请开启故障转移或者去管理后台手动点击“{action}”。",
-                "",
-                f"🖥 {_label(server)}",
-                f"┃ 📦 实例：<code>{_instance(server)}</code>",
-                f"┃ 🌐 ＩＰ：{_ip(server)}",
-                f"┃ 📍 地域：{_region(server)}",
-                _used_line(server),
-                f"┃ {_state_icon(server)} 状态：{_status(server)}",
-                SEP,
-            ]
-        ),
+        body,
+        summary=lead,
+        badge="超限熔断",
     )
 
 
 def over_limit(server: dict[str, Any], scope: str, mode: str | None = None) -> notify.Message:
-    """🚨 超限停机：单机保活 / 闲散手动的机器到阈值，被迫停机。
-
-    标题不叫「全局熔断」——那套说的是换班组里「没得换所以全停」，单机场景
-    底下没有「全局」可言，混用会让人以为换班组出了事。范围括号标明是谁被停了。
-
-    停机措辞同样按实际生效的模式走（见 limit_stop）。
-    """
-    # 单机保活除了停机还要暂停保活，但停机模式同样必须写出来：只写「已暂停保活」，
-    # 用户看不出这台是省钱停了还是照常计费，和事件标题「流量超限，已节省停机」也对不上。
+    """■ 超限停机（单机保活 / 闲散手动）。"""
     stopped = stop_claim(server, mode)
-    paused = f"{stopped}，并暂停保活" if scope == SCOPE_KEEPALIVE else stopped
-    return _titled(
+    paused = f"{stopped}并暂停保活" if scope == SCOPE_KEEPALIVE else stopped
+    lead = f"流量已达停机阈值，{paused}，不再自动开机。"
+    hint = "跨月流量包重置或调高阈值后将自动恢复。"
+    body = f"{lead}\n{hint}\n{SEP}\n{_breaker_block(server)}"
+    return _build_message(
         "limit_stop",
-        "🚨",
+        "danger",
         title_of("超限停机", scope=scope),
-        "\n".join(
-            [
-                f"流量已到阈值，{paused}，不再自动开机。",
-                "流量回落到阈值以下（流量包重置或调高阈值）后自动恢复。",
-                "",
-                f"🖥 {_label(server)}",
-                f"┃ 📦 实例：<code>{_instance(server)}</code>",
-                f"┃ 🌐 ＩＰ：{_ip(server)}",
-                f"┃ 📍 地域：{_region(server)}",
-                _used_line(server),
-                f"┃ {_state_icon(server)} 状态：{_status(server)}",
-                SEP,
-            ]
-        ),
+        body,
+        summary=lead,
+        badge="超限停机",
     )
 
 
@@ -851,29 +676,24 @@ def recovery(
     group_name: str = "",
     scope: str = SCOPE_GROUP,
 ) -> notify.Message:
-    """🟢 抢占恢复。单机保活拉起也用这套版式（脚本里没有单独的保活通知）。
-
-    范围靠标题括号区分：单机保活「（单机保活）」、换班组「（换班组：组名）」、
-    均衡组「（均衡组：组名）」。三个入口（scheduler / shift / balance）都传完整的
-    机器记录，所以流量行直接取 `traffic_used`；刚开机还没查过流量时写「—」。
-    """
+    """● 抢占恢复（单机保活 / 换班组 / 均衡组共用同一版式）。"""
     if kind == "keepalive":
         title = title_of("抢占恢复", scope=SCOPE_KEEPALIVE)
     else:
         title = title_of("抢占恢复", group_name, scope)
-    lines = [
-        headline,
-        "",
-        f"🖥 {_label(server)}",
-        f"┃ 📦 实例：<code>{_instance(server)}</code>",
-        f"┃ 🌐 ＩＰ：{_ip(server)}",
-        f"┃ ☁️ DDNS：{ddns_status}",
-        f"┃ 📍 地域：{_region(server)}",
-        traffic_line(server),
-        "┃ 🟢 状态：Running",
-        SEP,
-    ]
-    return _titled(kind, "🟢", title, "\n".join(lines))
+    block = "\n".join(
+        [
+            f"🟢 <b>{_label(server)}</b>",
+            f"  实例  <code>{_instance(server)}</code>",
+            f"  地址  <code>{_ip(server)}</code>",
+            f"  解析  {_clean_ddns(ddns_status)}",
+            f"  地域  {_region(server)}",
+            traffic_line(server),
+            "  状态  运行中",
+        ]
+    )
+    body = f"{html_lib.escape(headline)}\n{SEP}\n{block}"
+    return _build_message(kind, "ok", title, body, summary=headline, badge="抢占恢复")
 
 
 def shift_error(
@@ -883,44 +703,36 @@ def shift_error(
     group_name: str = "",
     ddns_status: str = "",
 ) -> notify.Message:
-    """⚠️ 换班异常（超时未就绪）。
-
-    ddns_status 与其它换班报告取同一套文案（`✅ 已同步` / `❌ 更新失败`），
-    只挂在「应当运行账号」那台上 —— 域名本来就该指向它。异常时这一行尤其有用：
-    用户不用切到 DNS 页就知道解析此刻有没有跟着走。
-    """
+    """▲ 换班异常（超时未就绪）。"""
+    lead = f"换班指令已执行 {minutes} 分钟仍未就绪，请检查实例状态。"
     duty_lines = [
-        "🚩 <b>应当运行账号 </b>",
-        f"┃ 🏷 别名：{_label(duty)}",
-        f"┃ 📦 实例：<code>{_instance(duty)}</code>",
-        f"┃ 🌐 ＩＰ：{_ip(duty)}",
+        f"{_state_icon(duty)} <b>应运行实例</b>  {_label(duty)}",
+        f"  实例  <code>{_instance(duty)}</code>",
+        f"  地址  <code>{_ip(duty)}</code>",
     ]
     if ddns_status:
-        duty_lines.append(f"┃ ☁️ DDNS：{ddns_status}")
-    duty_lines.append(f"┃ 📍 地域：{_region(duty)}")
+        duty_lines.append(f"  解析  {_clean_ddns(ddns_status)}")
+    duty_lines.append(f"  地域  {_region(duty)}")
     duty_lines.append(traffic_line(duty))
-    duty_lines.append(f"┃ {_state_icon(duty)} 状态：{_status(duty)}")
+    duty_lines.append(f"  状态  {_status(duty)}")
     parts = ["\n".join(duty_lines)]
+
     for server in stopped:
         parts.append(
             "\n".join(
                 [
-                    "🚩 <b>应当停止账号 </b>",
-                    f"┃ 🏷 别名：{_label(server)}",
-                    f"┃ 📦 实例：<code>{_instance(server)}</code>",
-                    f"┃ 🌐 ＩＰ：{_ip(server)}",
-                    f"┃ 📍 地域：{_region(server)}",
+                    f"{_state_icon(server)} <b>应停机实例</b>  {_label(server)}",
+                    f"  实例  <code>{_instance(server)}</code>",
+                    f"  地址  <code>{_ip(server)}</code>",
+                    f"  地域  {_region(server)}",
                     traffic_line(server),
-                    f"┃ {_state_icon(server)} 状态：{_status(server)}",
+                    f"  状态  {_status(server)}",
                 ]
             )
         )
-    return _titled(
-        "shift_error",
-        "⚠️",
-        title_of("换班异常", group_name),
-        f"⏳ <b>换班超时：换班指令已执行 {minutes} 分钟，但状态未就绪。</b>\n\n"
-        + _join_blocks(parts),
+    body = f"<b>{lead}</b>\n{SEP}\n{_join_blocks(parts)}"
+    return _build_message(
+        "shift_error", "warn", title_of("换班异常", group_name), body, summary=lead, badge="换班异常"
     )
 
 
@@ -935,13 +747,11 @@ CURRENCY_SIGNS = {
 
 
 def _currency_sign(currency: str | None) -> str:
-    """货币代码 → 符号。清单外的原样带空格（如「SGD 12.34」）。"""
     currency = str(currency or "").strip().upper()
     return CURRENCY_SIGNS.get(currency, f"{currency} " if currency else "")
 
 
 def _money(value: Any, currency: str | None) -> str:
-    """金额 → `¥12.34`；查不到给「—」。"""
     if value is None:
         return "—"
     try:
@@ -952,114 +762,100 @@ def _money(value: Any, currency: str | None) -> str:
 
 
 def _balance_text(server: dict[str, Any]) -> str:
-    """余额：直接显示 BSS 返回的 AvailableAmount。
-
-    国际站后付费账号恒为 0（显示 $0.00），代理商注册的预付费账号有真实余额，
-    按站点一刀切写「后付费」会把预付费的真实余额也抹掉，所以统一显示真值。
-    """
     return _money(server.get("balance_amount"), server.get("billing_currency"))
 
 
 def report_block(server: dict[str, Any]) -> str:
-    """脚本里的 build_report_block。额度取每台自己的配额，没填（坏数据）才按地域的默认额度兜底。"""
+    """每日简报里的单实例卡片块。"""
     used = _used(server)
     quota = float(server.get("quota_gb") or 0) or aliyun.pool_quota_gb(server.get("region_id"))
-    remain = quota - used
+    remain = max(0.0, quota - used)
     percent = used / quota * 100 if quota > 0 else 0.0
-    color = "🟢 正常" if percent < 60 else ("🟡 注意" if percent < 90 else "🔴 危险")
+    level = "正常" if percent < 60 else ("注意" if percent < 90 else "临近阈值")
+    dot = "🟢" if percent < 60 else ("🟡" if percent < 90 else "🔴")
     return "\n".join(
         [
-            f"🖥 {_label(server)}",
-            f"┃ 📦 实例：<code>{_instance(server)}</code>",
-            f"┃ 🌐 ＩＰ：{_ip(server)}",
-            f"┃ 📍 地域：{_region(server)}",
-            f"┃ 💰 费用：{_money(server.get('monthly_cost'), server.get('billing_currency'))}",
-            f"┃ 💳 余额：{_balance_text(server)}",
-            f"┃ 📈 流量：{used:.2f} GB",
-            f"┃ 💾 剩余：{remain:.2f} GB",
-            f"┃ 🔥 使用率：{percent:.2f}%  {color}",
+            f"{_state_icon(server)} <b>{_label(server)}</b>",
+            f"  实例  <code>{_instance(server)}</code>",
+            f"  地址  <code>{_ip(server)}</code>",
+            f"  地域  {_region(server)}",
+            f"  账单  {_money(server.get('monthly_cost'), server.get('billing_currency'))}  ·  余额 {_balance_text(server)}",
+            f"  流量  {used:.2f} / {quota:g} GB（余 {remain:.2f} GB）",
+            f"  占比  {percent:.1f}%  {dot} {level}",
         ]
     )
 
 
 def daily_report(servers: list[dict[str, Any]], timestamp: str) -> notify.Message:
-    """📊 每日报告。"""
-    return _message(
-        "daily_report",
-        "📊 <b>CDT-Management 每日报告</b>",
-        "CDT-Management 每日报告",
-        "\n\n".join(report_block(s) for s in servers) + f"\n\n⏰ 更新时间：{timestamp}",
+    """◆ 每日运行简报。"""
+    running = sum(1 for s in servers if str(s.get("instance_status") or "") == "Running")
+    lead = f"共纳管 {len(servers)} 台实例（{running} 台运行中） · {timestamp}"
+    blocks = _join_blocks([report_block(s) for s in servers])
+    body = f"{lead}\n{SEP}\n{blocks}"
+    return _build_message(
+        "daily_report", "info", "CDT-Management 每日运行简报", body, summary=lead, badge="每日简报"
     )
 
 
 def traffic_warn(server: dict[str, Any], warn_pct: float) -> notify.Message:
-    """⚠️ 流量预警：用量已达到超限阈值的 warn_pct%，尚未触发停机。"""
+    """▲ 流量提前预警。"""
     used = _used(server)
     threshold = float(server.get("threshold_gb") or 0)
     pct_now = (used / threshold * 100.0) if threshold > 0 else 0.0
-    return _titled(
-        "traffic_warn",
-        "⚠️",
-        f"CDT 流量预警报告（{_label(server)}）",
-        "\n".join(
-            [
-                f"当月流量已达停机阈值的 <b>{pct_now:.1f}%</b>（预警线 {warn_pct:g}%），请注意余量。",
-                "",
-                f"🖥 {_label(server)}",
-                f"┃ 📦 实例：<code>{_instance(server)}</code>",
-                f"┃ 🌐 ＩＰ：{_ip(server)}",
-                f"┃ 📍 地域：{_region(server)}",
-                f"┃ 📈 已用：{used:.2f} GB（停机阈值 {threshold:g} GB）",
-                f"┃ {_state_icon(server)} 状态：{_status(server)}",
-                SEP,
-            ]
-        ),
+    lead = f"当月用量已达停机阈值的 {pct_now:.1f}%（预警线 {warn_pct:g}%），请关注余量。"
+    block = "\n".join(
+        [
+            f"{_state_icon(server)} <b>{_label(server)}</b>",
+            f"  实例  <code>{_instance(server)}</code>",
+            f"  地址  <code>{_ip(server)}</code>",
+            f"  地域  {_region(server)}",
+            f"  已用  {used:.2f} GB（停机阈值 {threshold:g} GB）",
+            f"  状态  {_status(server)}",
+        ]
+    )
+    body = f"{lead}\n{SEP}\n{block}"
+    return _build_message(
+        "traffic_warn", "warn", f"CDT 流量预警 · {_label(server)}", body, summary=lead, badge="流量预警"
     )
 
 
 def balance_warn(
     server: dict[str, Any], balance: float, currency: str, threshold: float
 ) -> notify.Message:
-    """⚠️ 低余额预警。"""
-    return _titled(
-        "balance_warn",
-        "⚠️",
-        f"CDT 低余额预警报告（{_label(server)}）",
-        "\n".join(
-            [
-                f"账号可用余额已低于预警线（当前 {_money(balance, currency)} &lt; {_money(threshold, currency)}），请及时充值以免实例欠费停机。",
-                "",
-                f"🖥 {_label(server)}",
-                f"┃ 📦 实例：<code>{_instance(server)}</code>",
-                f"┃ 📍 地域：{_region(server)}",
-                f"┃ 💳 余额：{_money(balance, currency)}",
-                f"┃ 💰 本月费用：{_money(server.get('monthly_cost'), currency)}",
-                SEP,
-            ]
-        ),
+    """▲ 账户低余额预警。"""
+    lead = f"账户可用余额 {_money(balance, currency)} 低于预警线 {_money(threshold, currency)}，请及时充值。"
+    block = "\n".join(
+        [
+            f"{_state_icon(server)} <b>{_label(server)}</b>",
+            f"  实例  <code>{_instance(server)}</code>",
+            f"  地域  {_region(server)}",
+            f"  余额  {_money(balance, currency)}",
+            f"  账单  {_money(server.get('monthly_cost'), currency)}",
+        ]
+    )
+    body = f"{lead}\n{SEP}\n{block}"
+    return _build_message(
+        "balance_warn", "warn", f"CDT 低余额预警 · {_label(server)}", body, summary=lead, badge="低余额预警"
     )
 
 
 def cost_warn(
     server: dict[str, Any], cost: float, currency: str, threshold: float, cycle: str
 ) -> notify.Message:
-    """⚠️ 月账单预算预警。"""
-    return _titled(
-        "cost_warn",
-        "⚠️",
-        f"CDT 账单预算预警报告（{_label(server)}）",
-        "\n".join(
-            [
-                f"账期 {cycle} 实例费用已达到预算预警线（当前 {_money(cost, currency)} ≥ {_money(threshold, currency)}）。",
-                "",
-                f"🖥 {_label(server)}",
-                f"┃ 📦 实例：<code>{_instance(server)}</code>",
-                f"┃ 📍 地域：{_region(server)}",
-                f"┃ 💰 本月费用：{_money(cost, currency)}",
-                f"┃ 💳 余额：{_money(server.get('balance_amount'), currency)}",
-                SEP,
-            ]
-        ),
+    """▲ 月账单预算预警。"""
+    lead = f"账期 {cycle} 实例消费 {_money(cost, currency)} 已触及预算预警线 {_money(threshold, currency)}。"
+    block = "\n".join(
+        [
+            f"{_state_icon(server)} <b>{_label(server)}</b>",
+            f"  实例  <code>{_instance(server)}</code>",
+            f"  地域  {_region(server)}",
+            f"  账单  {_money(cost, currency)}",
+            f"  余额  {_money(server.get('balance_amount'), currency)}",
+        ]
+    )
+    body = f"{lead}\n{SEP}\n{block}"
+    return _build_message(
+        "cost_warn", "warn", f"CDT 预算预警 · {_label(server)}", body, summary=lead, badge="预算预警"
     )
 
 
@@ -1068,12 +864,7 @@ def shift_period(
     start: str,
     end: str,
 ) -> str:
-    """当前班次：班次名称（起–止）。
-
-    起止是 HH:MM 字符串（时刻表模式直接从成员字段拿）；没有名称时退回只写时间段。
-    结束 00:00 显示成 24:00（当天到午夜），不写「次日」—— 排班就是在一天
-    0–24 点之内切分，真正的跨天班次保存时会被拒绝。
-    """
+    """班次时段文案：班次名称（HH:MM–HH:MM），结束 00:00 展示为 24:00。"""
     slot_name = (slot_name or "").strip()
     start = (start or "").strip()
     end = (end or "").strip()
@@ -1081,8 +872,6 @@ def shift_period(
         return slot_name or "—"
     if not end:
         return f"{slot_name}（{start}）" if slot_name else start
-    # 结束 00:00 就是「当天到午夜」，写成 24:00 才不会读成第二天凌晨。
-    # 时刻表按一天 0–24 点切分，真正的跨天班次在保存时已被拒绝。
     if end == "00:00" and start != "00:00":
         end = "24:00"
     span = f"{start}–{end}"

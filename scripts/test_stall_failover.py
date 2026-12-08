@@ -295,10 +295,10 @@ class StallEscalates(_Base):
         failover_msgs = [m for m in self.sent if m.kind == "shift_failover"]
         self.assertTrue(failover_msgs, [m.kind for m in self.sent])
         msg = failover_msgs[-1]
-        self.assertIn("当班实例疑被抢占，保活超时", msg.text)
-        self.assertNotIn("流量超限", msg.text)
-        self.assertIn("离线账号", msg.text)
-        self.assertNotIn("超限账号", msg.text)
+        self.assertIn("当班实例疑被抢占且保活超时", msg.text)
+        self.assertNotIn("流量已达停机阈值", msg.text)
+        self.assertIn("离线实例", msg.text)
+        self.assertNotIn("超限实例", msg.text)
         # 事件标题能区分是哪一种转移
         self.assertTrue(
             any("当班未就绪，故障转移" in t for t in self._titles()), self._titles()
@@ -846,16 +846,16 @@ class MessageMapping(unittest.TestCase):
     def test_traffic_reason_keeps_original_wording(self):
         server = {"label": "A", "instance_id": "i-a", "instance_status": "Stopped"}
         msg = messages.shift_failover(server, [server], [], "✅ 已同步", "组", reason="traffic")
-        self.assertIn("当班实例流量超限", msg.text)
-        self.assertIn("超限账号", msg.text)
+        self.assertIn("当班实例流量已达停机阈值", msg.text)
+        self.assertIn("超限实例", msg.text)
         self.assertNotIn("保活超时", msg.text)
 
     def test_stall_reason_switches_wording(self):
         server = {"label": "A", "instance_id": "i-a", "instance_status": "Stopped"}
         msg = messages.shift_failover(server, [server], [], "✅ 已同步", "组", reason="stall")
-        self.assertIn("当班实例疑被抢占，保活超时", msg.text)
-        self.assertIn("离线账号", msg.text)
-        self.assertNotIn("流量超限", msg.text)
+        self.assertIn("当班实例疑被抢占且保活超时", msg.text)
+        self.assertIn("离线实例", msg.text)
+        self.assertNotIn("流量已达停机阈值", msg.text)
 
 
 if __name__ == "__main__":

@@ -98,7 +98,7 @@ type NavEntry = {
 const NAV_PAGES: NavEntry[] = [
   { key: 'dashboard', label: '运行概览', hint: '运行状态与事件', icon: Gauge },
   { key: 'servers', label: '实例管理', hint: '全部实例与流量', icon: ServerIcon },
-  { key: 'dns', label: 'DNS解析', hint: '解析记录与绑定', icon: Globe2 },
+  { key: 'dns', label: 'DNS 解析', hint: '解析记录与绑定', icon: Globe2 },
 ]
 
 const NAV_MODES: NavEntry[] = [
@@ -1019,7 +1019,7 @@ export default function App() {
             onClick={() => goTo('settings')}
           >
             <SettingsIcon size={15} />
-            <span className="nav-text">设置</span>
+            <span className="nav-text">系统设置</span>
           </button>
           <button className="nav-item" title="退出登录" onClick={logout}>
             <LogOut size={15} />
