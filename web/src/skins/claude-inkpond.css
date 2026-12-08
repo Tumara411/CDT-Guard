@@ -548,11 +548,11 @@ h4 {
   margin-left: calc(50% - 50vw);
   overflow: hidden;
   border-bottom: 1px solid var(--line);
-  margin-bottom: 24px;
+  margin-bottom: 14px;
 }
 
 .ink-hero-bleed.is-wraith {
-  min-height: 410px;
+  min-height: 296px;
 }
 
 /* 浅色幽灵模式下为左侧文字加一层轻柔雾纱，避免重暗角压字 */
@@ -606,10 +606,10 @@ h4 {
   z-index: 1;
   max-width: 1320px;
   margin-inline: auto;
-  padding: 22px 24px 28px;
+  padding: 14px 24px 16px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 310px;
-  gap: 28px 44px;
+  grid-template-columns: minmax(0, 1fr) 264px;
+  gap: 16px 36px;
   align-items: center;
 }
 
@@ -625,7 +625,36 @@ h4 {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 12px;
+}
+
+/* 状态栏与双主 KPI 共用同一套两列垂线网格，彻底消除左缘错位 */
+.ink-hero-head-grid {
+  display: grid;
+  grid-template-columns: minmax(176px, max-content) minmax(176px, max-content) minmax(0, 1fr);
+  column-gap: 40px;
+  row-gap: 10px;
+  align-items: center;
+}
+
+.ink-hero-head-grid .ink-kpi-item {
+  align-self: end;
+}
+
+.ink-hero-head-grid .ink-hero-switch {
+  justify-self: end;
+  margin-left: 0;
+}
+
+@media (max-width: 720px) {
+  .ink-hero-head-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    column-gap: 20px;
+  }
+  .ink-hero-head-grid .ink-hero-switch {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
 }
 
 .ink-status-bar {
@@ -638,16 +667,18 @@ h4 {
 .ink-live-pill {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  height: 29px;
-  padding: 0 12px;
+  gap: 7px;
+  height: 27px;
+  padding: 0 11px;
   border-radius: 999px;
   border: 1px solid var(--line-strong);
-  background: color-mix(in srgb, var(--panel-solid) 84%, transparent);
+  background: color-mix(in srgb, var(--panel-solid) 86%, transparent);
   box-shadow: var(--shadow-1);
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--ink);
   cursor: pointer;
+  justify-self: start;
+  white-space: nowrap;
   transition: border-color 150ms ease;
 }
 
@@ -680,13 +711,15 @@ h4 {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--muted);
   background: transparent;
   border: 0;
   padding: 2px 0;
   cursor: pointer;
   font-family: inherit;
+  justify-self: start;
+  white-space: nowrap;
 }
 
 .ink-top-highlight strong {
@@ -709,15 +742,15 @@ h4 {
 .ink-kpi-item {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
 }
 
 .ink-kpi-label {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  font-size: 12.5px;
+  gap: 4px;
+  font-size: 12px;
   color: var(--muted);
 }
 
@@ -730,11 +763,12 @@ h4 {
 }
 
 .ink-kpi-value {
-  font-size: clamp(32px, 4.1vw, 46px);
-  font-weight: 500;
+  font-size: clamp(28px, 3.2vw, 38px);
+  font-weight: 520;
   line-height: 1;
   letter-spacing: -0.03em;
   color: var(--ink);
+  white-space: nowrap;
 }
 
 .ink-kpi-value small {
@@ -745,16 +779,16 @@ h4 {
   letter-spacing: 0;
 }
 
-/* 双线面积图（实线岩板蓝 + 虚线陶土橙，完全复刻 Inkpond 曲线神韵） */
+/* 双线面积图（实线岩板蓝 + 虚线陶土橙） */
 .ink-spark-wrap {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
 }
 
 .ink-spark-svg {
   width: 100%;
-  height: 54px;
+  height: 38px;
   display: block;
   overflow: visible;
 }
@@ -795,30 +829,30 @@ h4 {
 /* 四列细竖线分割汇总 <dl>（对齐 Inkpond 今日流量 / 月均支出 / 剩余价值 / 最近到期） */
 .ink-summary {
   margin: 0;
-  padding-top: 18px;
+  padding-top: 11px;
   border-top: 1px solid var(--line);
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 14px 0;
+  gap: 10px 0;
 }
 
 .ink-summary-cell {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding-right: 16px;
+  gap: 2px;
+  padding: 0 14px 0 0;
   background: transparent;
   border: 0;
   text-align: left;
   font-family: inherit;
   cursor: pointer;
-  border-radius: 8px;
+  border-radius: 6px;
   transition: opacity 150ms ease;
 }
 
 .ink-summary-cell + .ink-summary-cell {
   border-left: 1px solid var(--line);
-  padding-left: 18px;
+  padding-left: 16px;
 }
 
 .ink-summary-cell:hover dt {
@@ -826,7 +860,7 @@ h4 {
 }
 
 .ink-summary-cell dt {
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--muted);
   display: flex;
   align-items: center;
@@ -836,15 +870,15 @@ h4 {
 
 .ink-summary-cell dd {
   margin: 0;
-  font-size: 18px;
-  font-weight: 550;
+  font-size: 16px;
+  font-weight: 560;
   line-height: 1.25;
   color: var(--ink);
   letter-spacing: -0.015em;
 }
 
 .ink-summary-sub {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--muted-soft);
   white-space: nowrap;
   overflow: hidden;
@@ -869,20 +903,20 @@ h4 {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
 }
 
 .ink-globe-stage {
   position: relative;
-  width: 248px;
-  height: 248px;
+  width: 196px;
+  height: 196px;
   display: grid;
   place-items: center;
 }
 
 .ink-globe-canvas {
-  width: 248px;
-  height: 248px;
+  width: 196px;
+  height: 196px;
   cursor: grab;
   touch-action: pan-y;
   user-select: none;

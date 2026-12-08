@@ -23,7 +23,7 @@ from typing import Any
 
 from . import aliyun, messages, notify, repo, settings
 
-log = logging.getLogger("cdt-management.billing")
+log = logging.getLogger("cdt-guard.billing")
 
 # 本月账单刷新间隔的默认值（秒）。实际间隔从设置 billing_interval 读，
 # 用户可在「设置-常规」里调；默认 10 分钟。

@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import api, db, dns, repo, scheduler, security, settings, updater
 
-log = logging.getLogger("cdt-management")
+log = logging.getLogger("cdt-guard")
 _uvicorn_server: Any = None
 _restart_requested = False
 

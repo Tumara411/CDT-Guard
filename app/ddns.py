@@ -23,7 +23,7 @@ import requests
 
 from . import settings
 
-log = logging.getLogger("cdt-management.ddns")
+log = logging.getLogger("cdt-guard.ddns")
 
 API = "https://api.cloudflare.com/client/v4"
 ALIDNS_DOMAIN = "alidns.aliyuncs.com"

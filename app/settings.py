@@ -5,11 +5,14 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-APP_NAME = "cdt-management"
+APP_NAME = "cdt-guard"
 VERSION = "3.0.0"
 
 DATA_DIR = Path(os.environ.get("CDT_DATA_DIR", "./data")).resolve()
-DB_PATH = DATA_DIR / "cdt-management.db"
+_LEGACY_DB_PATH = DATA_DIR / "cdt-management.db"
+_DEFAULT_DB_PATH = DATA_DIR / "cdt-guard.db"
+# 兼容旧版数据目录：若仅存在 cdt-management.db 则无缝沿用，新部署统一使用 cdt-guard.db
+DB_PATH = _LEGACY_DB_PATH if (_LEGACY_DB_PATH.exists() and not _DEFAULT_DB_PATH.exists()) else _DEFAULT_DB_PATH
 MASTER_KEY_PATH = DATA_DIR / "master.key"
 LOG_DIR = DATA_DIR / "logs"
 
@@ -23,7 +26,7 @@ BOOTSTRAP_PASSWORD = os.environ.get("CDT_ADMIN_PASSWORD", "").strip()
 BRAND = os.environ.get("CDT_BRAND", "CDT Guard")
 
 # 「关于」里检查更新用的仓库
-REPO = os.environ.get("CDT_REPO", "Tumara411/cdt-management")
+REPO = os.environ.get("CDT_REPO", "Tumara411/CDT-Guard")
 
 # 对账间隔（秒）。低于 30 秒会打爆阿里云 API 配额。
 RECONCILE_INTERVAL = max(30, int(os.environ.get("CDT_RECONCILE_INTERVAL", "60")))

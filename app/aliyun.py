@@ -19,7 +19,7 @@ from typing import Any, Iterator
 
 from . import settings
 
-log = logging.getLogger("cdt-management.aliyun")
+log = logging.getLogger("cdt-guard.aliyun")
 
 try:  # pragma: no cover - 依赖是否装好由运行环境决定
     import requests.packages.urllib3.util.connection as urllib3_conn

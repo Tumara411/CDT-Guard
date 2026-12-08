@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useRef, useState } from 'react'
 import {
   Activity,
   ArrowUpCircle,
   BellRing,
   Check,
+  ChevronDown,
+  ChevronUp,
   Cloud,
   Copy,
   DatabaseBackup,
@@ -41,17 +43,43 @@ import type {
 import { Badge, Segmented, Switch } from './ui'
 import Time24Input from './Time24Input'
 
+export type SettingsTab =
+  | 'general'
+  | 'account'
+  | 'security'
+  | 'notify'
+  | 'ddns'
+  | 'probe'
+  | 'ops'
+  | 'backup'
+  | 'about'
+
 type Props = {
   settings: Settings
   scene: SceneMode
+  initialTab?: SettingsTab
   onSelectScene: (next: SceneMode) => void
   onSaved: (message: string) => void
   /** 有没有未保存的改动：父层据此在切页 / 退出登录前拦一下，别让草稿静默丢掉 */
   onDirtyChange?: (dirty: boolean) => void
 }
 
-type Tab = 'general' | 'ddns' | 'notify' | 'probe' | 'security' | 'ops' | 'about'
-type NotifyTab = 'channel' | 'category' | 'preview'
+type Tab = SettingsTab
+
+const MONITOR_COMPOSE_SNIPPET = `services:
+  monitor:
+    image: ghcr.io/monitor-probe/monitor
+    container_name: monitor
+    restart: unless-stopped
+    ports:
+      - "28080:28080"   # 公网建议改为 127.0.0.1:28080:28080 并前置 HTTPS 反代
+    environment:
+      TZ: Asia/Shanghai
+    volumes:
+      - monitor-data:/data
+
+volumes:
+  monitor-data:`
 
 const TIMEZONES = [
   'Asia/Shanghai',
@@ -62,14 +90,23 @@ const TIMEZONES = [
   'UTC',
 ]
 
-const TABS: { key: Tab; label: string; icon: typeof SlidersHorizontal }[] = [
-  { key: 'general', label: '常规设置', icon: SlidersHorizontal },
-  { key: 'ddns', label: 'DDNS', icon: Cloud },
-  { key: 'notify', label: '通知', icon: BellRing },
-  { key: 'probe', label: '探针集成', icon: Activity },
-  { key: 'security', label: '账号与安全', icon: ShieldCheck },
-  { key: 'ops', label: '运维与备份', icon: DatabaseBackup },
-  { key: 'about', label: '关于', icon: Info },
+/** 统一 2 字视觉等宽、按「基础 / 集成 / 维护」3×3 分组排布 */
+const TAB_GROUPS: { key: Tab; label: string; icon: typeof SlidersHorizontal }[][] = [
+  [
+    { key: 'general', label: '常规', icon: SlidersHorizontal },
+    { key: 'account', label: '账号', icon: UserRound },
+    { key: 'security', label: '安全', icon: ShieldCheck },
+  ],
+  [
+    { key: 'notify', label: '通知', icon: BellRing },
+    { key: 'ddns', label: 'DDNS', icon: Cloud },
+    { key: 'probe', label: '探针', icon: Activity },
+  ],
+  [
+    { key: 'ops', label: '运维', icon: Sparkles },
+    { key: 'backup', label: '备份', icon: DatabaseBackup },
+    { key: 'about', label: '关于', icon: Info },
+  ],
 ]
 
 const DEFAULT_PROBE: ProbeSettings = {
@@ -155,12 +192,21 @@ function fingerprint(value: unknown): string {
 export default function SettingsView({
   settings,
   scene,
+  initialTab,
   onSelectScene,
   onSaved,
   onDirtyChange,
 }: Props) {
-  const [tab, setTab] = useState<Tab>('general')
-  const [notifyTab, setNotifyTab] = useState<NotifyTab>('channel')
+  const [tab, setTab] = useState<Tab>(initialTab ?? 'general')
+  const [showNotifyPreview, setShowNotifyPreview] = useState(false)
+  const [guideOpen, setGuideOpen] = useState(
+    () => !(settings.probe?.enabled || settings.probe?.url?.trim()),
+  )
+  const [guideCopied, setGuideCopied] = useState(false)
+
+  useEffect(() => {
+    if (initialTab) setTab(initialTab)
+  }, [initialTab])
   const [form, setForm] = useState(() => makeDraft(settings))
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -399,30 +445,35 @@ export default function SettingsView({
       <div className="page-head">
         <div>
           <h1>系统设置</h1>
-          <p>
-            巡检节奏、防超额预警、DDNS 动态解析、多渠道通知、账号安全与运维备份均在此管理。
-          </p>
         </div>
       </div>
 
       <div className="settings-layout">
         <nav className="settings-nav" role="tablist" aria-label="设置分类">
-          {TABS.map((item) => {
-            const Icon = item.icon
-            return (
-              <button
-                key={item.key}
-                type="button"
-                role="tab"
-                aria-selected={tab === item.key}
-                className={tab === item.key ? 'on' : ''}
-                onClick={() => setTab(item.key)}
-              >
-                <Icon size={14} />
-                {item.label}
-              </button>
-            )
-          })}
+          {TAB_GROUPS.map((group, gi) => (
+            <Fragment key={gi}>
+              {gi > 0 && <div className="settings-nav-sep" role="separator" />}
+              {group.map((item) => {
+                const Icon = item.icon
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === item.key}
+                    className={tab === item.key ? 'on' : ''}
+                    onClick={() => {
+                      setTab(item.key)
+                      setTestResult('')
+                    }}
+                  >
+                    <Icon size={14} />
+                    {item.label}
+                  </button>
+                )
+              })}
+            </Fragment>
+          ))}
         </nav>
 
         <div className="settings-main">
@@ -911,35 +962,23 @@ export default function SettingsView({
             )}
 
             {tab === 'notify' && (
-              <>
-                <div className="sub-tabs">
-                  <button
-                    className={notifyTab === 'channel' ? 'on' : ''}
-                    onClick={() => setNotifyTab('channel')}
-                  >
-                    通知渠道
-                  </button>
-                  <button
-                    className={notifyTab === 'category' ? 'on' : ''}
-                    onClick={() => setNotifyTab('category')}
-                  >
-                    通知类别
-                  </button>
-                  <button
-                    className={notifyTab === 'preview' ? 'on' : ''}
-                    onClick={() => setNotifyTab('preview')}
-                  >
-                    推送样式预览
-                  </button>
-                </div>
-
-                {notifyTab === 'channel' && (
-                  <>
-                    <div className="section-head" style={{ marginBottom: 2 }}>
-                      <h2>
-                        <BellRing size={13} /> Telegram
-                      </h2>
+              <div className="notify-flat-stack">
+                <>
+                  <div className="section-head" style={{ marginBottom: 2 }}>
+                    <h2>
+                      <BellRing size={13} /> Telegram
+                    </h2>
+                    <div className="section-actions">
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        onClick={() => setShowNotifyPreview((v) => !v)}
+                      >
+                        {showNotifyPreview ? '收起样式预览' : '预览推送样式'}
+                      </button>
                     </div>
+                  </div>
+                  {showNotifyPreview && <NotificationPreview />}
                     <Switch
                       label="启用 Telegram"
                       checked={form.telegram.enabled}
@@ -1339,16 +1378,14 @@ export default function SettingsView({
                       </button>
                     </div>
                   </>
-                )}
 
-                {notifyTab === 'category' && (
-                  <>
-                    <div className="section-head notify-cat-head">
-                      <h2>
-                        <BellRing size={13} /> 推送哪些事件
-                      </h2>
-                      <span className="section-sub">勾选后，对应事件会通过已启用的渠道推送</span>
-                    </div>
+                <hr className="ops-divider" />
+
+                <div className="section-head notify-cat-head">
+                  <h2>
+                    <BellRing size={13} /> 推送事件
+                  </h2>
+                </div>
                     <div className="switch-group">
                       <span className="switch-group-label">流程完成</span>
                       <Switch
@@ -1415,36 +1452,86 @@ export default function SettingsView({
                       />
                       <Switch
                         label="流量 / 低余额 / 账单预算预警"
-                        hint="在「常规设置 → 防烧钱保护与预警」配置预警阈值后，达到预警线时推送提醒"
+                        hint="在「常规」配置阈值后，触达预警线时推送"
                         checked={Boolean(form.notify_on_warn)}
                         onChange={(value) => patch((draft) => (draft.notify_on_warn = value))}
                       />
                     </div>
-                  </>
-                )}
-
-                {notifyTab === 'preview' && <NotificationPreview />}
-              </>
+              </div>
             )}
 
             {tab === 'probe' && (
               <div className="ops-stack">
+                <div className="probe-guide">
+                  <button
+                    type="button"
+                    className="probe-guide-toggle"
+                    aria-expanded={guideOpen}
+                    onClick={() => setGuideOpen((v) => !v)}
+                  >
+                    <span>
+                      首次接入？3 分钟部署 Monitor 探针
+                      <em>完全可选 · 不接入也能正常护盾与排班</em>
+                    </span>
+                    {guideOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                  </button>
+                  {guideOpen && (
+                    <div className="probe-guide-body">
+                      <ol className="probe-guide-steps">
+                        <li>
+                          <strong>部署 Monitor Hub（管理端）</strong>：在管理机新建{' '}
+                          <code>docker-compose.yml</code> 后执行 <code>docker compose up -d</code>
+                          （首次访问 <code>http://&lt;地址&gt;:28080</code> 完成初始化）：
+                          <div className="probe-guide-code">
+                            <button
+                              type="button"
+                              className="btn ghost sm probe-guide-copy"
+                              onClick={() => {
+                                void navigator.clipboard?.writeText(MONITOR_COMPOSE_SNIPPET)
+                                setGuideCopied(true)
+                                window.setTimeout(() => setGuideCopied(false), 1800)
+                              }}
+                            >
+                              {guideCopied ? <Check size={12} /> : <Copy size={12} />}
+                              {guideCopied ? '已复制' : '复制'}
+                            </button>
+                            <pre>{MONITOR_COMPOSE_SNIPPET}</pre>
+                          </div>
+                        </li>
+                        <li>
+                          <strong>在 ECS 安装 Agent（被控端）</strong>：Agent 需直接运行在 Linux
+                          宿主机（支持 <code>systemd / OpenRC</code>，不提供 Docker
+                          镜像）。登录 Monitor Hub →「节点」→ 添加节点 →
+                          复制专属安装命令，在对应 ECS 上以 <code>root</code>{' '}
+                          执行即可；如需三网延迟图，在 Hub 中添加电信 / 联通 / 移动 Ping 探测任务。
+                        </li>
+                        <li>
+                          <strong>回填 Hub 地址并测试</strong>：在下方粘贴 Hub 地址并点击「测试连接并预览匹配」。若
+                          CDT Guard 与 Monitor 同机 Docker 部署，请勿填{' '}
+                          <code>127.0.0.1</code>，改填反代 HTTPS 域名、宿主机局域网 IP 或{' '}
+                          <code>http://host.docker.internal:28080</code>。
+                        </li>
+                      </ol>
+                      <div className="probe-guide-foot">
+                        <span>自动按公网 IP / 别名匹配，亦可在「实例管理 → 编辑」中手动指定。</span>
+                        <a
+                          href="https://github.com/monitor-probe/monitor"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          monitor-probe/monitor 文档
+                          <ExternalLink size={11} />
+                        </a>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 <div className="ops-card">
                   <div className="section-head">
                     <h2>
                       <Activity size={13} /> Monitor 探针连接
                     </h2>
-                    <span className="section-desc">
-                      对接{' '}
-                      <a
-                        href="https://github.com/monitor-probe/monitor"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        monitor-probe/monitor
-                      </a>{' '}
-                      获取实时网速、CPU/内存/硬盘与三网延迟丢包
-                    </span>
                   </div>
 
                   <Switch
@@ -1799,8 +1886,9 @@ export default function SettingsView({
               </div>
             )}
 
-            {tab === 'security' && (
+            {(tab === 'account' || tab === 'security') && (
               <SecurityPanel
+                section={tab}
                 newUsername={newUsername}
                 newPassword={newPassword}
                 onUsernameChange={setNewUsername}
@@ -1808,7 +1896,9 @@ export default function SettingsView({
               />
             )}
 
-            {tab === 'ops' && <BackupOpsPanel onRestored={onSaved} />}
+            {(tab === 'ops' || tab === 'backup') && (
+              <BackupOpsPanel section={tab} onRestored={onSaved} />
+            )}
 
             {tab === 'about' && (
               <AboutPanel
@@ -1838,13 +1928,9 @@ export default function SettingsView({
             )}
           </div>
 
-          {tab !== 'about' && tab !== 'ops' && (
+          {tab !== 'about' && tab !== 'ops' && tab !== 'backup' && tab !== 'security' && (
             <div className="settings-actions">
-              <span className="foot-note">
-                {tab === 'security'
-                  ? '用户名与密码修改在点「保存」后生效；API Token 操作立即生效'
-                  : '所有改动都在点「保存」后生效'}
-              </span>
+              <span className="foot-note">改动在点「保存」后生效</span>
               <span className="spacer" />
               <button className="btn primary" onClick={save} disabled={busy}>
                 {busy ? <LoaderCircle size={14} className="spin" /> : <Save size={14} />}
@@ -2059,11 +2145,13 @@ function NotificationPreview() {
 }
 
 function SecurityPanel({
+  section,
   newUsername,
   newPassword,
   onUsernameChange,
   onPasswordChange,
 }: {
+  section: 'account' | 'security'
   newUsername: string
   newPassword: string
   onUsernameChange: (v: string) => void
@@ -2137,12 +2225,13 @@ function SecurityPanel({
 
   return (
     <div className="ops-stack">
+      {section === 'account' && (
       <div>
         <div className="section-head">
           <h2>
             <UserRound size={14} /> 管理员登录凭证
           </h2>
-          <span className="section-sub">修改后其它已登录的浏览器将自动退出</span>
+          <span className="section-sub">修改后其它已登录设备将退出</span>
         </div>
         <div className="account-card ops-card">
           <div className="grid-2">
@@ -2175,13 +2264,15 @@ function SecurityPanel({
           </div>
         </div>
       </div>
+      )}
 
+      {section === 'security' && (
       <div>
         <div className="section-head">
           <h2>
             <KeyRound size={14} /> 外部 API Token
           </h2>
-          <span className="section-sub">供 Prometheus / Grafana / 外部脚本调用，即时生效</span>
+          <span className="section-sub">即时生效 · 数据库仅存 SHA-256 哈希</span>
         </div>
 
         <div className="account-card ops-card">
@@ -2263,6 +2354,7 @@ function SecurityPanel({
           )}
         </div>
       </div>
+      )}
 
       {msg && (
         <div
@@ -2282,7 +2374,13 @@ function SecurityPanel({
   )
 }
 
-function BackupOpsPanel({ onRestored }: { onRestored: (message: string) => void }) {
+function BackupOpsPanel({
+  section,
+  onRestored,
+}: {
+  section: 'ops' | 'backup'
+  onRestored: (message: string) => void
+}) {
   const [exportPass, setExportPass] = useState('')
   const [importPass, setImportPass] = useState('')
   const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge')
@@ -2365,12 +2463,13 @@ function BackupOpsPanel({ onRestored }: { onRestored: (message: string) => void 
 
   return (
     <div className="ops-stack">
+      {section === 'backup' && (
       <div>
         <div className="section-head">
           <h2>
-            <DatabaseBackup size={14} /> 加密配置备份与跨机恢复
+            <DatabaseBackup size={14} /> 加密配置备份与恢复
           </h2>
-          <span className="section-sub">PBKDF2-SHA256 + AES-256-GCM，独立于本机 master.key</span>
+          <span className="section-sub">PBKDF2-SHA256 + AES-256-GCM</span>
         </div>
 
         <div className="account-card ops-card">
@@ -2457,13 +2556,14 @@ function BackupOpsPanel({ onRestored }: { onRestored: (message: string) => void 
           </div>
         </div>
       </div>
+      )}
 
+      {section === 'ops' && (
       <div>
         <div className="section-head">
           <h2>
             <Activity size={14} /> 监控指标与运维端点
           </h2>
-          <span className="section-sub">Prometheus 指标暴露、健康探活与采样留存策略</span>
         </div>
 
         <div className="account-card ops-card">
@@ -2472,7 +2572,7 @@ function BackupOpsPanel({ onRestored }: { onRestored: (message: string) => void 
               <span className="ops-endpoint-label">Prometheus 指标端点</span>
               <code className="mono">GET /metrics</code>
               <span className="hint" style={{ margin: 0 }}>
-                暴露各实例当月用量、配额、阈值、运行状态、账单与余额；请在「账号与安全」签发只读 API Token。
+                暴露各实例当月用量、配额、阈值、运行状态、账单与余额；请在「安全」签发只读 API Token。
               </span>
             </div>
             <div className="ops-endpoint-item">
@@ -2499,6 +2599,7 @@ function BackupOpsPanel({ onRestored }: { onRestored: (message: string) => void 
           </div>
         </div>
       </div>
+      )}
 
       {msg && (
         <div
@@ -2699,7 +2800,7 @@ function AboutPanel({
   const repoUrl = repo ? `https://github.com/${repo}` : ''
   const dockerCmd =
     info?.docker_upgrade_cmd ||
-    `curl -fsSL https://raw.githubusercontent.com/${repo || 'Tumara411/cdt-management'}/main/install.sh | sudo bash`
+    `curl -fsSL https://raw.githubusercontent.com/${repo || 'Tumara411/CDT-Guard'}/main/install.sh | sudo bash`
   const composeCmd = info?.compose_upgrade_cmd || 'docker compose pull && docker compose up -d'
 
   return (

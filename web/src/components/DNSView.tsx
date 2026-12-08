@@ -348,10 +348,7 @@ export default function DNSView({
       <div className="page-head">
         <div>
           <h1>DNS 解析</h1>
-          <p>
-            一条记录仅绑定一个目标（单台实例、换班组或均衡组），单个目标可同时挂载多条 A / AAAA 记录。
-            未绑定的记录一律不动；目标开机或切班就绪后自动同步公网地址，避免多台实例争抢同一域名。
-          </p>
+          <p>A / AAAA 记录单目标绑定，就绪后自动同步</p>
         </div>
         <div className="page-actions">
           <button

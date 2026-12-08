@@ -15,7 +15,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from . import db, ddns, repo, settings
 
-BACKUP_FORMAT = "cdt-management-backup"
+BACKUP_FORMAT = "cdt-guard-backup"
+_ACCEPTED_BACKUP_FORMATS = frozenset({BACKUP_FORMAT, "cdt-management-backup"})
 BACKUP_VERSION = 1
 BACKUP_KDF_ROUNDS = 260_000
 
@@ -160,7 +161,8 @@ def export_backup(passphrase: str) -> dict[str, Any]:
 
 def import_backup(envelope: dict[str, Any], passphrase: str, mode: str = "merge") -> dict[str, Any]:
     """解密并导入加密备份。mode='merge'（追加合并）或 'replace'（先清空再恢复）。"""
-    if not isinstance(envelope, dict) or envelope.get("format") != BACKUP_FORMAT:
+    fmt = envelope.get("format") if isinstance(envelope, dict) else None
+    if not isinstance(envelope, dict) or fmt not in _ACCEPTED_BACKUP_FORMATS:
         raise ValueError("备份文件格式无效")
     pwd = str(passphrase or "")
     if not pwd:
@@ -176,7 +178,7 @@ def import_backup(envelope: dict[str, Any], passphrase: str, mode: str = "merge"
         nonce = base64.b64decode(str(envelope["nonce"]))
         ct = base64.b64decode(str(envelope["ciphertext"]))
         key = _derive_key(pwd, salt, rounds)
-        raw = AESGCM(key).decrypt(nonce, ct, BACKUP_FORMAT.encode("utf-8"))
+        raw = AESGCM(key).decrypt(nonce, ct, str(fmt).encode("utf-8"))
         data = json.loads(raw.decode("utf-8"))
     except ValueError:
         raise

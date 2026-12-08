@@ -222,7 +222,7 @@ class ErrorRedaction(unittest.TestCase):
 
         notify.send = boom
         try:
-            with self.assertLogs("cdt-management.notify", level="WARNING") as logs:
+            with self.assertLogs("cdt-guard.notify", level="WARNING") as logs:
                 results = notify.send_all(config, notify.Message("test", "标题", "<p>x</p>", "x"))
         finally:
             notify.send = original

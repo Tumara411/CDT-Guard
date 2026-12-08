@@ -17,7 +17,7 @@ from typing import Any
 
 from . import aliyun, db as dbmod, ddns, dns, messages, notify, repo, settings
 
-log = logging.getLogger("cdt-management.engine")
+log = logging.getLogger("cdt-guard.engine")
 
 PHASE_PENDING = "pending"
 PHASE_SWITCHING = "switching"

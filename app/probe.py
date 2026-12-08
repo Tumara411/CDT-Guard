@@ -25,7 +25,7 @@ from urllib.parse import urlparse
 
 import requests
 
-log = logging.getLogger("cdt-management.probe")
+log = logging.getLogger("cdt-guard.probe")
 
 SPEED_WINDOW_SEC = 600  # 首屏 10 分钟实时双线网速波纹窗口
 HISTORY_CACHE_TTL = 45.0  # 节点历史指标 / 延迟缓存秒数
@@ -41,7 +41,7 @@ _lock = threading.RLock()
 _http = requests.Session()
 _http.headers.update(
     {
-        "User-Agent": "CDT-Guard/3.0 (+https://github.com/Tumara411/cdt-management)",
+        "User-Agent": "CDT-Guard/3.0 (+https://github.com/Tumara411/CDT-Guard)",
         "Accept": "application/json",
     }
 )

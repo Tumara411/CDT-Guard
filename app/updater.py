@@ -1,7 +1,7 @@
 """在线自升级引擎：检查 GitHub Release、下载校验更新包、依赖兼容性检查、原子切换与自动回滚。
 
 工作原理（无需挂载 docker.sock，兼容所有 Docker / Compose / NAS / 裸机部署）：
-  1. 每次 GitHub Release 会附带轻量的 `cdt-management-bundle.tar.gz`（含 app/ + 编译后的
+  1. 每次 GitHub Release 会附带轻量的 `cdt-guard-bundle.tar.gz`（含 app/ + 编译后的
      app/static/ + requirements.txt + manifest.json）及 `.sha256` 校验文件（约 300 KB）。
   2. 管理员在 WebUI「设置 → 关于」点击「立即在线升级」后，后端在后台线程完成：
      下载 → 强制 SHA-256 校验 → 安全防穿越解压 → Python 依赖兼容性校验 → 写入
@@ -34,10 +34,10 @@ import requests
 
 from . import settings
 
-log = logging.getLogger("cdt-management.updater")
+log = logging.getLogger("cdt-guard.updater")
 
-BUNDLE_NAME = "cdt-management-bundle.tar.gz"
-CHECKSUM_NAME = "cdt-management-bundle.tar.gz.sha256"
+BUNDLE_NAME = "cdt-guard-bundle.tar.gz"
+CHECKSUM_NAME = "cdt-guard-bundle.tar.gz.sha256"
 MAX_BUNDLE_BYTES = 25 * 1024 * 1024  # 25 MB 硬上限，防异常大文件打满磁盘
 CHECK_CACHE_SECONDS = 30
 KEEP_RELEASES = 2
@@ -256,7 +256,7 @@ def _fetch_latest_release_json(repo_slug: str, proxy: str = "") -> dict[str, Any
     api_url = f"https://api.github.com/repos/{repo_slug}/releases/latest"
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": f"cdt-management/{settings.VERSION}",
+        "User-Agent": f"cdt-guard/{settings.VERSION}",
     }
     urls = [api_url]
     if proxy:
@@ -359,7 +359,7 @@ def _download_bytes(url: str, proxy: str, max_bytes: int, on_progress: Callable[
     if proxy:
         candidates.append(url)
 
-    headers = {"User-Agent": f"cdt-management/{settings.VERSION}"}
+    headers = {"User-Agent": f"cdt-guard/{settings.VERSION}"}
     last_err: Exception | None = None
     for target in candidates:
         try:

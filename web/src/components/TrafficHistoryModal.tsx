@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   Activity,
@@ -6,8 +6,6 @@ import {
   BarChart3,
   Clock,
   Gauge,
-  LoaderCircle,
-  MapPin,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -22,7 +20,6 @@ import type {
   ServerSamplesResponse,
   ServerTrafficSummary,
 } from '../types'
-import { formatGb } from '../lib/format'
 import { regionLabel } from '../regions'
 import { clockText, dateText, monthDayTimeText } from '../time'
 import { Badge, Segmented, statusLabel, statusTone } from './ui'
@@ -32,20 +29,30 @@ type RangeKey = '24h' | '7d' | 'month' | '30d' | '90d'
 export type DrawerTab = 'cdt' | 'probe'
 
 const RANGE_OPTIONS: { value: RangeKey; label: string }[] = [
-  { value: '24h', label: '24 小时' },
-  { value: '7d', label: '7 天' },
-  { value: 'month', label: '本月账期' },
-  { value: '30d', label: '30 天' },
-  { value: '90d', label: '90 天' },
+  { value: '24h', label: '24h' },
+  { value: '7d', label: '7天' },
+  { value: 'month', label: '本月' },
+  { value: '30d', label: '30天' },
+  { value: '90d', label: '90天' },
+]
+
+const PING_WINDOWS: { value: string; label: string }[] = [
+  { value: '1', label: '1h' },
+  { value: '6', label: '6h' },
+  { value: '24', label: '24h' },
 ]
 
 const RANGE_TITLES: Record<RangeKey, string> = {
-  '24h': '近 24 小时累计流量走势',
-  '7d': '近 7 天累计流量走势',
-  month: '本月 CDT 账期累计走势与月底预测',
-  '30d': '近 30 天累计流量走势（覆盖月轮班周期）',
-  '90d': '近 90 天跨月账期流量走势',
+  '24h': '近 24 小时累计走势',
+  '7d': '近 7 天累计走势',
+  month: '本月累计走势与预测',
+  '30d': '近 30 天累计走势',
+  '90d': '近 90 天跨月走势',
 }
+
+/** 历史缓存 TTL（毫秒），与后端 45 秒 TTL 对齐 */
+const CACHE_TTL_MS = 40_000
+const PROBE_BG_REFRESH_MS = 45_000
 
 function smoothPath(points: { x: number; y: number }[]): string {
   if (points.length === 0) return ''
@@ -67,12 +74,12 @@ function smoothPath(points: { x: number; y: number }[]): string {
 
 function formatEtaDuration(hours: number): string {
   if (hours <= 0) return '已触达'
-  if (hours < 1) return `约 ${Math.max(1, Math.round(hours * 60))} 分钟后`
-  if (hours < 24) return `约 ${hours.toFixed(1)} 小时后`
+  if (hours < 1) return `约 ${Math.max(1, Math.round(hours * 60))} 分钟`
+  if (hours < 24) return `约 ${hours.toFixed(1)} 小时`
   const days = Math.floor(hours / 24)
   const remH = Math.round(hours % 24)
-  if (days >= 90) return `约 ${days} 天后`
-  return remH > 0 ? `约 ${days} 天 ${remH} 小时后` : `约 ${days} 天后`
+  if (days >= 90) return `约 ${days} 天`
+  return remH > 0 ? `约 ${days} 天 ${remH}h` : `约 ${days} 天`
 }
 
 export default function TrafficHistoryModal({
@@ -80,6 +87,8 @@ export default function TrafficHistoryModal({
   servers,
   initialTab = 'cdt',
   defaultPingHours = 6,
+  probeEnabled = false,
+  onOpenProbeSettings,
   onSelectServer,
   onClose,
 }: {
@@ -87,16 +96,22 @@ export default function TrafficHistoryModal({
   servers?: Server[]
   initialTab?: DrawerTab
   defaultPingHours?: number
+  probeEnabled?: boolean
+  onOpenProbeSettings?: () => void
   onSelectServer?: (srv: Server) => void
   onClose: () => void
 }) {
+  // 用原始值而不是 server.probe 对象引用作为 effect 依赖，彻底消除每 5 秒轮询导致的清空闪白
+  const serverId = server.id
   const hasProbe = Boolean(server.probe)
+  const probeNodeId = server.probe?.node_id ?? 0
+
   const [activeTab, setActiveTab] = useState<DrawerTab>(() =>
-    initialTab === 'probe' && server.probe ? 'probe' : 'cdt',
+    initialTab === 'probe' && hasProbe ? 'probe' : 'cdt',
   )
-  // 默认聚焦「本月账期」，直接对齐阿里云 CDT 自然月 1 日清零周期
   const [range, setRange] = useState<RangeKey>('month')
   const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState('')
   const [summary, setSummary] = useState<ServerTrafficSummary | null>(null)
   const [liveProbe, setLiveProbe] = useState<ServerProbe | null>(server.probe ?? null)
@@ -107,16 +122,25 @@ export default function TrafficHistoryModal({
   const [pingHours, setPingHours] = useState<number>(() =>
     [1, 6, 24].includes(defaultPingHours) ? defaultPingHours : 6,
   )
+  const [trimPeaks, setTrimPeaks] = useState(false)
   const [probeLoading, setProbeLoading] = useState(false)
+  const [probeRefreshing, setProbeRefreshing] = useState(false)
   const [probeError, setProbeError] = useState('')
   const [probeHistory, setProbeHistory] = useState<ProbeHistoryResponse | null>(null)
 
+  // 会话内内存缓存 + 请求序号防竞态：切窗口/切 Tab 零闪白，后台静默更新
+  const cdtCacheRef = useRef<Map<string, { data: ServerTrafficSummary; ts: number }>>(new Map())
+  const probeCacheRef = useRef<Map<string, { data: ProbeHistoryResponse; ts: number }>>(new Map())
+  const cdtReqRef = useRef(0)
+  const probeReqRef = useRef(0)
+  const prevCdtServerRef = useRef(serverId)
+  const prevProbeServerRef = useRef(serverId)
+
+  // 仅平滑更新实时 CPU / 内存 / 硬盘 / 网速快照，不触发任何历史重拉
   useEffect(() => {
-    setLiveProbe(server.probe ?? null)
-    if (!server.probe && activeTab === 'probe') {
-      setActiveTab('cdt')
-    }
-  }, [server.id, server.probe, activeTab])
+    if (server.probe) setLiveProbe(server.probe)
+    else setLiveProbe(null)
+  }, [server.probe])
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -132,44 +156,110 @@ export default function TrafficHistoryModal({
   }, [onClose])
 
   const fetchHistory = useCallback(
-    async (r: RangeKey) => {
-      setLoading(true)
+    async (r: RangeKey, opts?: { force?: boolean; silent?: boolean }) => {
+      const key = `${serverId}:${r}`
+      const cached = cdtCacheRef.current.get(key)
+      const now = Date.now()
+      const switchedServer = prevCdtServerRef.current !== serverId
+      prevCdtServerRef.current = serverId
+
+      if (cached) {
+        setSummary(cached.data)
+        if (!opts?.force && now - cached.ts < CACHE_TTL_MS) {
+          setLoading(false)
+          setError('')
+          return
+        }
+      } else if (switchedServer) {
+        setSummary(null)
+      }
+
+      const seq = ++cdtReqRef.current
+      if (opts?.silent) {
+        setRefreshing(true)
+      } else {
+        setLoading(true)
+        setRefreshing(true)
+      }
       setError('')
-      setHoverIdx(null)
-      setHoverBarIdx(null)
+      if (!opts?.silent) {
+        setHoverIdx(null)
+        setHoverBarIdx(null)
+      }
       try {
         const res = await api<ServerSamplesResponse>(
-          `/api/v1/servers/${server.id}/samples?range=${r}`,
+          `/api/v1/servers/${serverId}/samples?range=${r}`,
         )
+        if (seq !== cdtReqRef.current) return
+        if (res.summary) {
+          cdtCacheRef.current.set(key, { data: res.summary, ts: Date.now() })
+        }
         setSummary(res.summary)
-        if (res.probe !== undefined) setLiveProbe(res.probe ?? null)
+        if (res.probe !== undefined && res.probe) setLiveProbe(res.probe)
       } catch (err) {
+        if (seq !== cdtReqRef.current) return
         setError(err instanceof Error ? err.message : '加载历史流量失败')
       } finally {
-        setLoading(false)
+        if (seq === cdtReqRef.current) {
+          setLoading(false)
+          setRefreshing(false)
+        }
       }
     },
-    [server.id],
+    [serverId],
   )
 
   const fetchProbeHistory = useCallback(
-    async (hrs: number) => {
-      if (!server.probe) return
-      setProbeLoading(true)
+    async (hrs: number, opts?: { force?: boolean; silent?: boolean }) => {
+      if (!hasProbe) {
+        setProbeHistory(null)
+        setProbeLoading(false)
+        return
+      }
+      const key = `${serverId}:${probeNodeId}:${hrs}`
+      const cached = probeCacheRef.current.get(key)
+      const now = Date.now()
+      const switchedServer = prevProbeServerRef.current !== serverId
+      prevProbeServerRef.current = serverId
+
+      if (cached) {
+        setProbeHistory(cached.data)
+        if (!opts?.force && now - cached.ts < CACHE_TTL_MS) {
+          setProbeLoading(false)
+          setProbeError('')
+          return
+        }
+      } else if (switchedServer) {
+        setProbeHistory(null)
+      }
+
+      const seq = ++probeReqRef.current
+      if (opts?.silent) {
+        setProbeRefreshing(true)
+      } else {
+        setProbeLoading(true)
+        setProbeRefreshing(true)
+      }
       setProbeError('')
       try {
         const res = await api<ProbeHistoryResponse>(
-          `/api/v1/servers/${server.id}/probe-history?hours=${hrs}`,
+          `/api/v1/servers/${serverId}/probe-history?hours=${hrs}`,
         )
+        if (seq !== probeReqRef.current) return
+        probeCacheRef.current.set(key, { data: res, ts: Date.now() })
         setProbeHistory(res)
         if (res.probe) setLiveProbe(res.probe)
       } catch (err) {
+        if (seq !== probeReqRef.current) return
         setProbeError(err instanceof Error ? err.message : '拉取探针历史失败')
       } finally {
-        setProbeLoading(false)
+        if (seq === probeReqRef.current) {
+          setProbeLoading(false)
+          setProbeRefreshing(false)
+        }
       }
     },
-    [server.id, server.probe],
+    [serverId, hasProbe, probeNodeId],
   )
 
   useEffect(() => {
@@ -177,20 +267,30 @@ export default function TrafficHistoryModal({
   }, [fetchHistory, range])
 
   useEffect(() => {
-    setProbeHistory(null)
-    if (activeTab === 'probe' && server.probe) {
+    if (activeTab === 'probe' && hasProbe) {
       void fetchProbeHistory(pingHours)
     }
-  }, [activeTab, server.id, pingHours, fetchProbeHistory, server.probe])
+  }, [activeTab, hasProbe, pingHours, fetchProbeHistory])
+
+  // 停留在探针 Tab 时按 45s 静默更新延迟/资源曲线（stale-while-revalidate，零闪白）
+  useEffect(() => {
+    if (activeTab !== 'probe' || !hasProbe) return
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        void fetchProbeHistory(pingHours, { force: true, silent: true })
+      }
+    }, PROBE_BG_REFRESH_MS)
+    return () => window.clearInterval(timer)
+  }, [activeTab, hasProbe, pingHours, fetchProbeHistory])
 
   const chart = useMemo(() => {
     if (!summary || summary.points.length < 2) return null
-    const W = 640
-    const H = 204
-    const padL = 44
+    const W = 820
+    const H = 222
+    const padL = 46
     const padR = 14
     const padT = 18
-    const padB = 28
+    const padB = 26
     const innerW = W - padL - padR
     const innerH = H - padT - padB
     const baseY = padT + innerH
@@ -206,7 +306,6 @@ export default function TrafficHistoryModal({
 
     const yFor = (gb: number) => padT + innerH * (1 - Math.min(maxY, Math.max(0, gb)) / maxY)
 
-    // 在「本月账期」且还有剩余天数时，留出右侧一小段区域绘制虚线月底外推趋势
     const showProjection =
       range === 'month' &&
       (summary.days_left_in_month ?? 0) > 0.3 &&
@@ -227,7 +326,6 @@ export default function TrafficHistoryModal({
       pt,
     }))
 
-    // 识别「运行中」连续时段背景色带（清晰可视化 24h / 48h / 按月轮班节奏）
     const activeBands: { x: number; w: number }[] = []
     let bandStart: number | null = null
     const stepX = actualW / Math.max(1, pts.length - 1)
@@ -249,29 +347,36 @@ export default function TrafficHistoryModal({
     const linePath = smoothPath(coords)
     const areaPath = `${linePath} L ${coords[coords.length - 1].x.toFixed(1)} ${baseY.toFixed(1)} L ${coords[0].x.toFixed(1)} ${baseY.toFixed(1)} Z`
     const thrY = yFor(summary.threshold_gb)
-    const barW = Math.max(2.5, Math.min(9, actualW / pts.length - 2))
+    const barW = Math.max(2.5, Math.min(10, actualW / pts.length - 2))
 
     const bars = coords.map((c) => {
       const h = c.pt.delta_gb > 0 ? Math.max(2, (c.pt.delta_gb / maxDelta) * (innerH * 0.25)) : 0
       return { x: c.x - barW / 2, y: baseY - h, w: barW, h }
     })
 
-    // 月底外推虚线段（从当前末点指向月底或停机阈值交点）
-    let projection: { x1: number; y1: number; x2: number; y2: number; label: string; hitsThreshold: boolean } | null = null
+    let projection: {
+      x1: number
+      y1: number
+      x2: number
+      y2: number
+      label: string
+      hitsThreshold: boolean
+    } | null = null
     if (showProjection && summary.projected_month_end_gb !== undefined) {
       const last = coords[coords.length - 1]
       const endX = padL + innerW
       const endGb = summary.projected_month_end_gb
       const hitsThreshold = endGb >= summary.threshold_gb && summary.threshold_gb > last.pt.used_gb
       if (hitsThreshold) {
-        const ratio = (summary.threshold_gb - last.pt.used_gb) / Math.max(0.01, endGb - last.pt.used_gb)
+        const ratio =
+          (summary.threshold_gb - last.pt.used_gb) / Math.max(0.01, endGb - last.pt.used_gb)
         const hitX = last.x + (endX - last.x) * Math.max(0.08, Math.min(1, ratio))
         projection = {
           x1: last.x,
           y1: last.y,
           x2: hitX,
           y2: thrY,
-          label: summary.eta_ts ? `预计 ${monthDayTimeText(summary.eta_ts).slice(0, 5)} 触达` : '预计本月触达',
+          label: summary.eta_ts ? `${monthDayTimeText(summary.eta_ts).slice(0, 5)} 触达` : '预计触达',
           hitsThreshold: true,
         }
       } else {
@@ -349,72 +454,75 @@ export default function TrafficHistoryModal({
         return {
           tone: 'danger',
           icon: ShieldAlert,
-          title: `已触达停机阈值（${summary.current_gb.toFixed(1)} / ${summary.threshold_gb.toFixed(0)} GB）`,
-          detail: `当前已受超限保护，距次月 1 日 CDT 流量池清零还有 ${daysLeft} 天。`,
+          title: '已触达停机阈值',
+          meta: `距次月清零 ${daysLeft} 天`,
         }
       case 'will_exceed':
         return {
           tone: 'warn',
           icon: AlertTriangle,
-          title: `预计本月将提前触达阈值（${summary.eta_hours !== null ? formatEtaDuration(summary.eta_hours) : '即将触达'}）`,
-          detail: `${summary.eta_ts ? `按当前排班节奏预计 ${monthDayTimeText(summary.eta_ts)} 触达 ${summary.threshold_gb.toFixed(0)} GB，` : ''}早于次月 1 日清零（剩余 ${daysLeft} 天），建议关注突发跑量或缩短单班时长。`,
+          title: `预计提前触达阈值（${summary.eta_hours !== null ? formatEtaDuration(summary.eta_hours) : '即将'}）`,
+          meta: `距清零 ${daysLeft} 天`,
         }
       case 'tight':
         return {
           tone: 'warn',
           icon: Gauge,
-          title: `本月余量偏紧（月底预计 ${proj.toFixed(1)} / ${summary.threshold_gb.toFixed(0)} GB）`,
-          detail: `预计月底将使用停机阈值的 ${((proj / Math.max(1, summary.threshold_gb)) * 100).toFixed(0)}%，剩余安全缓冲约 ${buffer.toFixed(1)} GB，距清零还有 ${daysLeft} 天。`,
+          title: `本月余量偏紧 · 月底预计 ${proj.toFixed(1)} GB`,
+          meta: `余量 ${buffer.toFixed(1)} GB`,
         }
       case 'safe':
         return {
           tone: 'ok',
           icon: ShieldCheck,
-          title: `预计可安全过月（月底预计约 ${proj.toFixed(1)} GB）`,
-          detail: `按当前节奏月底仍有约 ${buffer.toFixed(1)} GB 阈值余量，距次月 1 日 CDT 清零还有 ${daysLeft} 天。`,
+          title: `预计安全过月 · 月底约 ${proj.toFixed(1)} GB`,
+          meta: `余量 ${buffer.toFixed(1)} GB`,
         }
       default:
         return {
           tone: 'info',
           icon: Activity,
-          title: '正在积累历史采样数据',
-          detail: `后台巡检自动记录流量与在线状态，最多保留 ${summary.retain_days ?? 90} 天（近 3 个账期），累计 2 条以上采样后自动生成速率与过月预测。`,
+          title: '正在积累历史采样',
+          meta: `保留 ${summary.retain_days ?? 90} 天`,
         }
     }
   }, [summary])
 
   const breakdownTitle =
     breakdown?.mode === 'hourly'
-      ? '近 24 小时分段消耗分布（每 2 小时）'
+      ? '每 2 小时增量'
       : breakdown?.mode === 'monthly'
-        ? '近 3 个自然月账期消耗对比'
+        ? '近 3 月账期对比'
         : range === 'month'
-          ? '本月每日新增流量节奏'
+          ? '本月每日新增'
           : range === '30d'
-            ? '近 30 日每日新增流量节奏'
-            : '近 7 日每日新增流量'
+            ? '近 30 日新增'
+            : '近 7 日新增'
+
+  const isSpinning = activeTab === 'probe' ? probeRefreshing : refreshing
+  const unbilledGb = liveProbe?.unbilled_tx_gb ?? 0
 
   const drawer = (
     <div
       className="drawer-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label={`${server.label} 流量分析抽屉`}
+      aria-label={`${server.label} 流量分析`}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose()
       }}
     >
       <div className="drawer-panel">
-        {/* 粘性顶栏：实例切换器 + 5 档时间窗口 */}
+        {/* 精简两行粘性顶栏：行① 实例 + 状态/地域 + 刷新/关闭；行② Tab + 窗口切换 */}
         <div className="drawer-head">
           <div className="drawer-title-row">
             <div className="drawer-title-left">
-              <BarChart3 size={16} style={{ color: 'var(--accent)' }} />
-              <h2>流量分析与账期预测</h2>
+              <BarChart3 size={15} style={{ color: 'var(--accent)', flexShrink: 0 }} />
               {servers && servers.length > 1 && onSelectServer ? (
                 <select
                   className="select drawer-server-select"
                   aria-label="切换分析实例"
+                  title={server.instance_id}
                   value={server.id}
                   onChange={(event) => {
                     const next = servers.find((s) => s.id === Number(event.target.value))
@@ -423,30 +531,35 @@ export default function TrafficHistoryModal({
                 >
                   {servers.map((item) => (
                     <option key={item.id} value={item.id}>
-                      {item.label}（{(item.traffic_used ?? 0).toFixed(1)} / {item.quota_gb} GB）
+                      {item.label}
                     </option>
                   ))}
                 </select>
               ) : (
-                <span className="drawer-server-name">{server.label}</span>
+                <h2 title={server.instance_id}>{server.label}</h2>
               )}
+              <Badge
+                tone={statusTone(server.instance_status)}
+                pulse={server.instance_status === 'Running'}
+              >
+                {statusLabel(server.instance_status, server.stopped_mode)}
+              </Badge>
+              <span className="drawer-region" title={`${server.region_id} · ${server.instance_id}`}>
+                {regionLabel(server.region_id)}
+              </span>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <div className="drawer-head-actions">
               <button
                 type="button"
                 className="btn ghost icon sm"
-                title="重新拉取分析数据"
-                disabled={activeTab === 'probe' ? probeLoading : loading}
+                title="立即刷新"
                 onClick={() =>
                   activeTab === 'probe'
-                    ? void fetchProbeHistory(pingHours)
-                    : void fetchHistory(range)
+                    ? void fetchProbeHistory(pingHours, { force: true, silent: Boolean(probeHistory) })
+                    : void fetchHistory(range, { force: true, silent: Boolean(summary) })
                 }
               >
-                <RefreshCw
-                  size={13}
-                  className={(activeTab === 'probe' ? probeLoading : loading) ? 'spin' : ''}
-                />
+                <RefreshCw size={13} className={isSpinning ? 'spin' : ''} />
               </button>
               <button
                 type="button"
@@ -459,8 +572,8 @@ export default function TrafficHistoryModal({
             </div>
           </div>
 
-          {hasProbe && (
-            <div className="drawer-tabs" role="tablist" aria-label="分析维度切换">
+          <div className="drawer-nav-row">
+            <div className="drawer-tabs" role="tablist" aria-label="分析维度">
               <button
                 type="button"
                 role="tab"
@@ -468,53 +581,68 @@ export default function TrafficHistoryModal({
                 className={`drawer-tab${activeTab === 'cdt' ? ' is-active' : ''}`}
                 onClick={() => setActiveTab('cdt')}
               >
-                CDT 账期与预测
+                CDT 账期
               </button>
               <button
                 type="button"
                 role="tab"
                 aria-selected={activeTab === 'probe'}
                 className={`drawer-tab${activeTab === 'probe' ? ' is-active' : ''}`}
+                title={liveProbe?.node_name ? `关联节点：${liveProbe.node_name}` : undefined}
                 onClick={() => setActiveTab('probe')}
               >
-                实时探针与延迟
+                实时探针
               </button>
             </div>
-          )}
 
-          <div className="th-head-bar">
-            <div className="th-meta-pills">
-              <Badge
-                tone={statusTone(server.instance_status)}
-                pulse={server.instance_status === 'Running'}
-              >
-                {statusLabel(server.instance_status, server.stopped_mode)}
-              </Badge>
-              <span className="th-meta-chip">
-                <MapPin size={11} /> {regionLabel(server.region_id)}
-              </span>
-              <code className="th-meta-chip">{server.instance_id}</code>
+            <div className="drawer-nav-controls">
+              {activeTab === 'cdt' ? (
+                <Segmented
+                  value={range}
+                  onChange={(val) => setRange(val as RangeKey)}
+                  options={RANGE_OPTIONS}
+                />
+              ) : hasProbe ? (
+                <>
+                  <button
+                    type="button"
+                    className={`pr-trim-btn${trimPeaks ? ' on' : ''}`}
+                    onClick={() => setTrimPeaks((v) => !v)}
+                    title="平方根纵轴缩放，压低偶发毛刺"
+                  >
+                    <i />
+                    削峰
+                  </button>
+                  <Segmented
+                    value={String(pingHours)}
+                    onChange={(v) => setPingHours(Number(v))}
+                    options={PING_WINDOWS}
+                  />
+                </>
+              ) : null}
             </div>
-            {activeTab === 'cdt' && (
-              <Segmented
-                value={range}
-                onChange={(val) => setRange(val as RangeKey)}
-                options={RANGE_OPTIONS}
-              />
-            )}
           </div>
         </div>
 
-        {/* 主体可滚动分析区 */}
+        {/* 主体可滚动区：scrollbar-gutter: stable 锁定横向宽度零漂移 */}
         <div className="drawer-body">
-          {activeTab === 'probe' && hasProbe ? (
+          {activeTab === 'probe' ? (
             <ProbeLatencyPanel
               probe={liveProbe}
               history={probeHistory}
               hours={pingHours}
+              trimPeaks={trimPeaks}
               loading={probeLoading}
               error={probeError}
-              onChangeHours={setPingHours}
+              probeEnabled={probeEnabled || hasProbe}
+              onOpenProbeSettings={
+                onOpenProbeSettings
+                  ? () => {
+                      onClose()
+                      onOpenProbeSettings()
+                    }
+                  : undefined
+              }
             />
           ) : (
             <>
@@ -526,436 +654,405 @@ export default function TrafficHistoryModal({
               )}
 
               {loading && !summary ? (
-                <div className="th-loading">
-                  <LoaderCircle size={18} className="spin" />
-                  <span>正在聚合历史采样与计算账期预测…</span>
+                <div className="pr-skeleton-stack" aria-busy="true" aria-label="正在加载历史流量">
+                  <div className="pr-skeleton" style={{ height: 42 }} />
+                  <div className="pr-skeleton" style={{ height: 74 }} />
+                  <div className="pr-skeleton" style={{ height: 240 }} />
                 </div>
               ) : summary ? (
-                <>
-                  {/* 1) 月底过月健康结论横幅 */}
+                <div className={`pr-history-stack${loading ? ' is-fetching' : ''}`}>
+                  {/* 1) 单行过月结论 */}
                   {verdictInfo && (
-                    <div className={`th-verdict tone-${verdictInfo.tone}`}>
-                      <verdictInfo.icon size={15} className="th-verdict-icon" />
-                      <div className="th-verdict-text">
-                        <strong>{verdictInfo.title}</strong>
-                        <span>{verdictInfo.detail}</span>
+                    <div className={`th-verdict is-compact tone-${verdictInfo.tone}`}>
+                      <verdictInfo.icon size={14} className="th-verdict-icon" />
+                      <strong>{verdictInfo.title}</strong>
+                      <span className="th-verdict-meta tnum">{verdictInfo.meta}</span>
+                    </div>
+                  )}
+
+                  {/* 2) 账期进度 vs 阈值进度 */}
+                  <div className="th-pacing-card">
+                    <div className="th-pacing-row">
+                      <span className="th-pacing-label">时间进度</span>
+                      <div className="th-pacing-track">
+                        <div
+                          className="th-pacing-fill is-time"
+                          style={{ width: `${Math.min(100, summary.month_elapsed_pct ?? 0)}%` }}
+                        />
+                      </div>
+                      <span className="th-pacing-num tnum">
+                        {(summary.month_elapsed_pct ?? 0).toFixed(0)}% · 剩{' '}
+                        {summary.days_left_in_month ?? 0} 天
+                      </span>
+                    </div>
+                    <div className="th-pacing-row">
+                      <span className="th-pacing-label">阈值已用</span>
+                      <div className="th-pacing-track">
+                        <div
+                          className={`th-pacing-fill ${
+                            (summary.threshold_used_pct ?? 0) >= 100
+                              ? 'is-danger'
+                              : (summary.threshold_used_pct ?? 0) >
+                                  (summary.month_elapsed_pct ?? 0) + 15
+                                ? 'is-warn'
+                                : 'is-ok'
+                          }`}
+                          style={{ width: `${Math.min(100, summary.threshold_used_pct ?? 0)}%` }}
+                        />
+                      </div>
+                      <span className="th-pacing-num tnum">
+                        {summary.current_gb.toFixed(1)}
+                        {unbilledGb >= 0.01 ? (
+                          <em className="meter-est" title="探针估算未入账出向增量">
+                            {' '}
+                            +{unbilledGb.toFixed(1)}
+                          </em>
+                        ) : null}{' '}
+                        / {summary.threshold_gb.toFixed(0)} GB（
+                        {(summary.threshold_used_pct ?? 0).toFixed(0)}%）
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* 3) 4 格精炼指标 */}
+                  <div className="th-kpis">
+                    <div className="th-kpi">
+                      <span className="th-kpi-label">窗口新增</span>
+                      <strong className="th-kpi-val tnum">+{summary.delta_gb.toFixed(2)} GB</strong>
+                      <span className="th-kpi-sub tnum">
+                        {breakdown?.peak
+                          ? `峰值 ${breakdown.peak.label} +${breakdown.peak.delta_gb.toFixed(1)}G`
+                          : `余量 ${summary.remaining_gb.toFixed(1)} GB`}
+                      </span>
+                    </div>
+
+                    <div className="th-kpi">
+                      <span className="th-kpi-label">自然日均</span>
+                      <strong className="th-kpi-val tnum">
+                        {summary.burn_rate_day.toFixed(1)}
+                        <small> GB/天</small>
+                      </strong>
+                      <span className="th-kpi-sub tnum">
+                        {summary.burn_rate_gbh.toFixed(2)} GB/h · 含停机
+                      </span>
+                    </div>
+
+                    <div className="th-kpi">
+                      <span className="th-kpi-label">在线实速</span>
+                      <strong className="th-kpi-val tnum">
+                        {(summary.active_rate_gbh ?? summary.burn_rate_gbh).toFixed(2)}
+                        <small> GB/h</small>
+                      </strong>
+                      <span className="th-kpi-sub tnum">
+                        在线占比 {(summary.duty_ratio_pct ?? 0).toFixed(0)}%
+                      </span>
+                    </div>
+
+                    <div
+                      className={`th-kpi ${
+                        summary.eta_state === 'reached' || summary.eta_state === 'critical'
+                          ? 'is-danger'
+                          : summary.eta_state === 'warn'
+                            ? 'is-warn'
+                            : summary.eta_state === 'ok'
+                              ? 'is-ok'
+                              : ''
+                      }`}
+                    >
+                      <span className="th-kpi-label">
+                        <Clock size={11} /> 预计触达
+                      </span>
+                      <strong className="th-kpi-val tnum">
+                        {summary.eta_state === 'reached'
+                          ? '已达阈值'
+                          : summary.eta_hours !== null
+                            ? formatEtaDuration(summary.eta_hours)
+                            : summary.eta_state === 'insufficient'
+                              ? '待积累'
+                              : '消耗极低'}
+                      </strong>
+                      <span className="th-kpi-sub tnum">
+                        {summary.eta_ts && summary.eta_state !== 'reached'
+                          ? monthDayTimeText(summary.eta_ts)
+                          : `在线 ${(summary.active_hours ?? 0).toFixed(1)}h`}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* 4) 主走势图 */}
+                  <div className="th-chart-card">
+                    <div className="th-chart-head">
+                      <span className="th-chart-title">
+                        <TrendingUp size={12} />
+                        {activePoint ? (
+                          <span className="tnum">
+                            {monthDayTimeText(activePoint.pt.ts)} ·{' '}
+                            <b>{activePoint.pt.used_gb.toFixed(2)} GB</b>
+                            {activePoint.pt.delta_gb > 0 &&
+                              ` (+${activePoint.pt.delta_gb.toFixed(2)})`}
+                          </span>
+                        ) : (
+                          <span>{RANGE_TITLES[range]}</span>
+                        )}
+                      </span>
+                      <span className="ink-spark-legend">
+                        <span className="ink-legend-item">
+                          <i className="th-band-swatch" /> 在线
+                        </span>
+                        <span className="ink-legend-item">
+                          <i className="ink-legend-line" /> 累计
+                        </span>
+                        <span className="ink-legend-item">
+                          <i className="ink-legend-line dashed" /> 阈值
+                        </span>
+                      </span>
+                    </div>
+
+                    {chart ? (
+                      <svg
+                        className="th-svg"
+                        viewBox={`0 0 ${chart.W} ${chart.H}`}
+                        onMouseLeave={() => setHoverIdx(null)}
+                        onMouseMove={(event) => {
+                          const rect = event.currentTarget.getBoundingClientRect()
+                          const relX = ((event.clientX - rect.left) / rect.width) * chart.W
+                          const ratio = Math.max(0, Math.min(1, (relX - chart.padL) / chart.actualW))
+                          const idx = Math.round(ratio * (chart.coords.length - 1))
+                          setHoverIdx(idx)
+                        }}
+                      >
+                        <defs>
+                          <linearGradient id="thAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="0%" stopColor="var(--blue)" stopOpacity="0.24" />
+                            <stop offset="100%" stopColor="var(--blue)" stopOpacity="0.02" />
+                          </linearGradient>
+                        </defs>
+
+                        {chart.activeBands.map((band, idx) => (
+                          <rect
+                            key={idx}
+                            x={band.x}
+                            y={chart.padT}
+                            width={band.w}
+                            height={chart.baseY - chart.padT}
+                            fill="var(--green)"
+                            opacity="0.07"
+                          />
+                        ))}
+
+                        {chart.ticksY.map((t) => (
+                          <g key={t.label}>
+                            <line
+                              x1={chart.padL}
+                              y1={t.y}
+                              x2={chart.W - chart.padR}
+                              y2={t.y}
+                              stroke="var(--line)"
+                              strokeWidth="1"
+                            />
+                            <text
+                              x={chart.padL - 7}
+                              y={t.y + 3.5}
+                              textAnchor="end"
+                              className="th-axis-text"
+                            >
+                              {t.label}
+                            </text>
+                          </g>
+                        ))}
+
+                        {chart.bars.map((bar, idx) =>
+                          bar.h > 0 ? (
+                            <rect
+                              key={idx}
+                              x={bar.x}
+                              y={bar.y}
+                              width={bar.w}
+                              height={bar.h}
+                              rx="1.5"
+                              fill="var(--accent)"
+                              opacity={hoverIdx === idx ? 0.62 : 0.22}
+                            />
+                          ) : null,
+                        )}
+
+                        <path d={chart.areaPath} fill="url(#thAreaGrad)" />
+                        <path
+                          d={chart.linePath}
+                          fill="none"
+                          stroke="var(--blue)"
+                          strokeWidth="1.9"
+                          strokeLinecap="round"
+                        />
+
+                        {chart.projection && (
+                          <g>
+                            <line
+                              x1={chart.projection.x1}
+                              y1={chart.projection.y1}
+                              x2={chart.projection.x2}
+                              y2={chart.projection.y2}
+                              stroke={
+                                chart.projection.hitsThreshold ? 'var(--accent)' : 'var(--blue)'
+                              }
+                              strokeWidth="1.5"
+                              strokeDasharray="4 4"
+                              opacity="0.85"
+                            />
+                            <circle
+                              cx={chart.projection.x2}
+                              cy={chart.projection.y2}
+                              r="3.2"
+                              fill={
+                                chart.projection.hitsThreshold ? 'var(--accent)' : 'var(--blue)'
+                              }
+                            />
+                            <text
+                              x={Math.min(chart.W - chart.padR - 2, chart.projection.x2)}
+                              y={Math.max(chart.padT + 12, chart.projection.y2 - 7)}
+                              textAnchor="end"
+                              className="th-proj-label"
+                            >
+                              {chart.projection.label}
+                            </text>
+                          </g>
+                        )}
+
+                        <line
+                          x1={chart.padL}
+                          y1={chart.thrY}
+                          x2={chart.W - chart.padR}
+                          y2={chart.thrY}
+                          stroke="var(--accent)"
+                          strokeWidth="1.25"
+                          strokeDasharray="4 4"
+                          opacity="0.84"
+                        />
+                        <text
+                          x={chart.padL + 5}
+                          y={Math.max(chart.padT + 10, chart.thrY - 5)}
+                          textAnchor="start"
+                          className="th-thr-label"
+                        >
+                          阈值 {summary.threshold_gb.toFixed(0)} GB
+                        </text>
+
+                        {chart.ticksX.map((t, idx) => (
+                          <text
+                            key={`${t.label}-${idx}`}
+                            x={t.x}
+                            y={chart.H - 6}
+                            textAnchor={
+                              idx === 0
+                                ? 'start'
+                                : idx === chart.ticksX.length - 1
+                                  ? 'end'
+                                  : 'middle'
+                            }
+                            className="th-axis-text"
+                          >
+                            {t.label}
+                          </text>
+                        ))}
+
+                        {activePoint && (
+                          <g>
+                            <line
+                              x1={activePoint.x}
+                              y1={chart.padT}
+                              x2={activePoint.x}
+                              y2={chart.baseY}
+                              stroke="var(--muted)"
+                              strokeWidth="1"
+                              strokeDasharray="2 2"
+                              opacity="0.7"
+                            />
+                            <circle
+                              cx={activePoint.x}
+                              cy={activePoint.y}
+                              r="3.8"
+                              fill="var(--blue)"
+                              stroke="var(--panel-solid)"
+                              strokeWidth="2"
+                            />
+                          </g>
+                        )}
+                      </svg>
+                    ) : (
+                      <div className="th-empty">
+                        <Activity size={17} />
+                        <span>
+                          当前窗口样本不足（{summary.sample_count} 条），巡检积累后自动生成走势。
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 5) 分段 / 按日 / 跨月柱状图 */}
+                  {breakdown && breakdown.items.length > 0 && (
+                    <div className="th-daily-card">
+                      <div className="th-chart-head">
+                        <span className="th-chart-title">
+                          {hoveredBar ? (
+                            <span className="tnum">
+                              <b>{hoveredBar.label}</b> · +{hoveredBar.delta_gb.toFixed(2)} GB
+                            </span>
+                          ) : (
+                            breakdownTitle
+                          )}
+                        </span>
+                        <span className="hint tnum" style={{ margin: 0 }}>
+                          {breakdown.avg_gb > 0 ? `均值 ${breakdown.avg_gb.toFixed(1)} GB` : 'GB'}
+                        </span>
+                      </div>
+
+                      <div
+                        className={`th-bd-grid mode-${breakdown.mode}`}
+                        style={{
+                          gridTemplateColumns: `repeat(${breakdown.items.length}, minmax(0, 1fr))`,
+                        }}
+                        onMouseLeave={() => setHoverBarIdx(null)}
+                      >
+                        {breakdown.items.map((item, idx) => {
+                          const pct = Math.min(100, Math.round((item.delta_gb / bdMax) * 100))
+                          const dense = breakdown.items.length > 14
+                          const showLabel =
+                            !dense ||
+                            idx === 0 ||
+                            idx === breakdown.items.length - 1 ||
+                            idx % Math.ceil(breakdown.items.length / 7) === 0 ||
+                            item.is_peak
+                          return (
+                            <div
+                              className={`th-daily-col${item.is_peak ? ' is-peak' : ''}${hoverBarIdx === idx ? ' is-hover' : ''}`}
+                              key={item.key}
+                              onMouseEnter={() => setHoverBarIdx(idx)}
+                              title={`${item.label}：+${item.delta_gb.toFixed(2)} GB`}
+                            >
+                              {!dense && (
+                                <span className="th-daily-val tnum">
+                                  {item.delta_gb > 0 ? `+${item.delta_gb.toFixed(1)}` : '0'}
+                                </span>
+                              )}
+                              <div className="th-daily-bar-track">
+                                <div
+                                  className="th-daily-bar-fill"
+                                  style={{ height: `${item.delta_gb > 0 ? Math.max(8, pct) : 2}%` }}
+                                />
+                              </div>
+                              <span className="th-daily-day tnum">
+                                {showLabel ? item.label : ''}
+                              </span>
+                            </div>
+                          )
+                        })}
                       </div>
                     </div>
                   )}
-
-                  {/* 1b) 双轨口径对照条（仅在关联 Monitor 探针时显示） */}
-                  {liveProbe && (
-                    <div className="th-reconcile-bar tnum">
-                      <span>
-                        <strong>官方 CDT</strong> {summary.current_gb.toFixed(2)} GB
-                      </span>
-                      <span className="th-rec-sep">·</span>
-                      <span>
-                        <strong>未入账估算</strong>{' '}
-                        {liveProbe.unbilled_tx_gb >= 0.01
-                          ? `+${liveProbe.unbilled_tx_gb.toFixed(2)} GB`
-                          : '0.00 GB'}
-                      </span>
-                      <span className="th-rec-sep">·</span>
-                      <span>
-                        <strong>探针本月</strong> ↑{formatGb(liveProbe.month_tx_gb)} ↓
-                        {formatGb(liveProbe.month_rx_gb)}
-                      </span>
-                      <button
-                        type="button"
-                        className="th-rec-link"
-                        onClick={() => setActiveTab('probe')}
-                      >
-                        查看三网延迟 →
-                      </button>
-                    </div>
-                  )}
-
-              {/* 2) 账期时间进度 vs 额度消耗进度对照条 */}
-              <div className="th-pacing-card">
-                <div className="th-pacing-row">
-                  <span className="th-pacing-label">本月时间进度</span>
-                  <div className="th-pacing-track">
-                    <div
-                      className="th-pacing-fill is-time"
-                      style={{ width: `${Math.min(100, summary.month_elapsed_pct ?? 0)}%` }}
-                    />
-                  </div>
-                  <span className="th-pacing-num tnum">
-                    {(summary.month_elapsed_pct ?? 0).toFixed(0)}% · 剩 {summary.days_left_in_month ?? 0} 天
-                  </span>
                 </div>
-                <div className="th-pacing-row">
-                  <span className="th-pacing-label">停机阈值已用</span>
-                  <div className="th-pacing-track">
-                    <div
-                      className={`th-pacing-fill ${
-                        (summary.threshold_used_pct ?? 0) >= 100
-                          ? 'is-danger'
-                          : (summary.threshold_used_pct ?? 0) > (summary.month_elapsed_pct ?? 0) + 15
-                            ? 'is-warn'
-                            : 'is-ok'
-                      }`}
-                      style={{ width: `${Math.min(100, summary.threshold_used_pct ?? 0)}%` }}
-                    />
-                  </div>
-                  <span className="th-pacing-num tnum">
-                    {summary.current_gb.toFixed(1)} / {summary.threshold_gb.toFixed(0)} GB（
-                    {(summary.threshold_used_pct ?? 0).toFixed(0)}%）
-                  </span>
-                </div>
-              </div>
-
-              {/* 3) 4 格科学分析指标（双口径速率 + 峰值 + 在线率 / ETA） */}
-              <div className="th-kpis">
-                <div className="th-kpi">
-                  <span className="th-kpi-label">窗口新增流量</span>
-                  <strong className="th-kpi-val tnum">+{summary.delta_gb.toFixed(2)} GB</strong>
-                  <span className="th-kpi-sub tnum">
-                    {breakdown?.peak
-                      ? `峰值 ${breakdown.peak.label}（+${breakdown.peak.delta_gb.toFixed(1)} GB）`
-                      : `剩余阈值缓冲 ${summary.remaining_gb.toFixed(1)} GB`}
-                  </span>
-                </div>
-
-                <div className="th-kpi">
-                  <span className="th-kpi-label">自然日均（排班口径）</span>
-                  <strong className="th-kpi-val tnum">
-                    {summary.burn_rate_day.toFixed(1)}
-                    <small> GB/天</small>
-                  </strong>
-                  <span className="th-kpi-sub tnum">
-                    折合 {summary.burn_rate_gbh.toFixed(2)} GB/h · 含轮班停机期
-                  </span>
-                </div>
-
-                <div className="th-kpi">
-                  <span className="th-kpi-label">在线实速（负载口径）</span>
-                  <strong className="th-kpi-val tnum">
-                    {(summary.active_rate_gbh ?? summary.burn_rate_gbh).toFixed(2)}
-                    <small> GB/在线h</small>
-                  </strong>
-                  <span className="th-kpi-sub tnum">
-                    满载日耗约 {(summary.active_rate_day ?? summary.burn_rate_day).toFixed(1)} GB · 在线占比{' '}
-                    {(summary.duty_ratio_pct ?? 0).toFixed(0)}%
-                  </span>
-                </div>
-
-                <div
-                  className={`th-kpi ${
-                    summary.eta_state === 'reached' || summary.eta_state === 'critical'
-                      ? 'is-danger'
-                      : summary.eta_state === 'warn'
-                        ? 'is-warn'
-                        : summary.eta_state === 'ok'
-                          ? 'is-ok'
-                          : ''
-                  }`}
-                >
-                  <span className="th-kpi-label">
-                    <Clock size={11} /> 预计触达阈值（ETA）
-                  </span>
-                  <strong className="th-kpi-val tnum">
-                    {summary.eta_state === 'reached'
-                      ? '已达停机阈值'
-                      : summary.eta_hours !== null
-                        ? formatEtaDuration(summary.eta_hours)
-                        : summary.eta_state === 'insufficient'
-                          ? '待积累采样'
-                          : '消耗极低'}
-                  </strong>
-                  <span className="th-kpi-sub tnum">
-                    {summary.eta_ts && summary.eta_state !== 'reached'
-                      ? `预计 ${monthDayTimeText(summary.eta_ts)} · 在线 ${(summary.active_hours ?? 0).toFixed(1)}h`
-                      : `在窗累计在线 ${(summary.active_hours ?? 0).toFixed(1)} 小时`}
-                  </span>
-                </div>
-              </div>
-
-              {/* 4) 多图层交互式主走势图（累计线 + 在线班次背景带 + 增量柱 + 月底虚线预测 + 阈值线） */}
-              <div className="th-chart-card">
-                <div className="th-chart-head">
-                  <span className="th-chart-title">
-                    <TrendingUp size={12} />
-                    {activePoint ? (
-                      <span className="tnum">
-                        {monthDayTimeText(activePoint.pt.ts)} · 累计{' '}
-                        <b>{activePoint.pt.used_gb.toFixed(2)} GB</b>
-                        {activePoint.pt.delta_gb > 0 && ` · 本段 +${activePoint.pt.delta_gb.toFixed(2)} GB`}
-                        {activePoint.pt.status && ` · ${statusLabel(activePoint.pt.status)}`}
-                      </span>
-                    ) : (
-                      <span>{RANGE_TITLES[range]}</span>
-                    )}
-                  </span>
-                  <span className="ink-spark-legend">
-                    <span className="ink-legend-item">
-                      <i className="th-band-swatch" /> 当班在线
-                    </span>
-                    <span className="ink-legend-item">
-                      <i className="ink-legend-line" /> 累计已用
-                    </span>
-                    <span className="ink-legend-item">
-                      <i className="ink-legend-line dashed" /> 停机阈值
-                    </span>
-                  </span>
-                </div>
-
-                {chart ? (
-                  <svg
-                    className="th-svg"
-                    viewBox={`0 0 ${chart.W} ${chart.H}`}
-                    onMouseLeave={() => setHoverIdx(null)}
-                    onMouseMove={(event) => {
-                      const rect = event.currentTarget.getBoundingClientRect()
-                      const relX = ((event.clientX - rect.left) / rect.width) * chart.W
-                      const ratio = Math.max(0, Math.min(1, (relX - chart.padL) / chart.actualW))
-                      const idx = Math.round(ratio * (chart.coords.length - 1))
-                      setHoverIdx(idx)
-                    }}
-                  >
-                    <defs>
-                      <linearGradient id="thAreaGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stopColor="var(--blue)" stopOpacity="0.26" />
-                        <stop offset="100%" stopColor="var(--blue)" stopOpacity="0.02" />
-                      </linearGradient>
-                    </defs>
-
-                    {/* 在线运行班次背景带（直观呈现 24h / 48h / 按月轮班节奏） */}
-                    {chart.activeBands.map((band, idx) => (
-                      <rect
-                        key={idx}
-                        x={band.x}
-                        y={chart.padT}
-                        width={band.w}
-                        height={chart.baseY - chart.padT}
-                        fill="var(--green)"
-                        opacity="0.07"
-                      />
-                    ))}
-
-                    {/* 水平参考网格 */}
-                    {chart.ticksY.map((t) => (
-                      <g key={t.label}>
-                        <line
-                          x1={chart.padL}
-                          y1={t.y}
-                          x2={chart.W - chart.padR}
-                          y2={t.y}
-                          stroke="var(--line)"
-                          strokeWidth="1"
-                        />
-                        <text x={chart.padL - 6} y={t.y + 3.5} textAnchor="end" className="th-axis-text">
-                          {t.label}
-                        </text>
-                      </g>
-                    ))}
-
-                    {/* 底部时段增量柱 */}
-                    {chart.bars.map((bar, idx) =>
-                      bar.h > 0 ? (
-                        <rect
-                          key={idx}
-                          x={bar.x}
-                          y={bar.y}
-                          width={bar.w}
-                          height={bar.h}
-                          rx="1.5"
-                          fill="var(--accent)"
-                          opacity={hoverIdx === idx ? 0.62 : 0.24}
-                        />
-                      ) : null,
-                    )}
-
-                    {/* 累计面积 + 主线 */}
-                    <path d={chart.areaPath} fill="url(#thAreaGrad)" />
-                    <path
-                      d={chart.linePath}
-                      fill="none"
-                      stroke="var(--blue)"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                    />
-
-                    {/* 本月月底外推趋势虚线 */}
-                    {chart.projection && (
-                      <g>
-                        <line
-                          x1={chart.projection.x1}
-                          y1={chart.projection.y1}
-                          x2={chart.projection.x2}
-                          y2={chart.projection.y2}
-                          stroke={chart.projection.hitsThreshold ? 'var(--accent)' : 'var(--blue)'}
-                          strokeWidth="1.6"
-                          strokeDasharray="4 4"
-                          opacity="0.85"
-                        />
-                        <circle
-                          cx={chart.projection.x2}
-                          cy={chart.projection.y2}
-                          r="3.2"
-                          fill={chart.projection.hitsThreshold ? 'var(--accent)' : 'var(--blue)'}
-                        />
-                        <text
-                          x={Math.min(chart.W - chart.padR - 2, chart.projection.x2)}
-                          y={Math.max(chart.padT + 12, chart.projection.y2 - 7)}
-                          textAnchor="end"
-                          className="th-proj-label"
-                        >
-                          {chart.projection.label}
-                        </text>
-                      </g>
-                    )}
-
-                    {/* 停机阈值虚线 */}
-                    <line
-                      x1={chart.padL}
-                      y1={chart.thrY}
-                      x2={chart.W - chart.padR}
-                      y2={chart.thrY}
-                      stroke="var(--accent)"
-                      strokeWidth="1.35"
-                      strokeDasharray="4 4"
-                      opacity="0.86"
-                    />
-                    <text
-                      x={chart.padL + 4}
-                      y={Math.max(chart.padT + 10, chart.thrY - 5)}
-                      textAnchor="start"
-                      className="th-thr-label"
-                    >
-                      停机阈值 {summary.threshold_gb.toFixed(0)} GB
-                    </text>
-
-                    {/* X 轴刻度 */}
-                    {chart.ticksX.map((t, idx) => (
-                      <text
-                        key={`${t.label}-${idx}`}
-                        x={t.x}
-                        y={chart.H - 6}
-                        textAnchor={
-                          idx === 0 ? 'start' : idx === chart.ticksX.length - 1 ? 'end' : 'middle'
-                        }
-                        className="th-axis-text"
-                      >
-                        {t.label}
-                      </text>
-                    ))}
-
-                    {/* 交互准星 */}
-                    {activePoint && (
-                      <g>
-                        <line
-                          x1={activePoint.x}
-                          y1={chart.padT}
-                          x2={activePoint.x}
-                          y2={chart.baseY}
-                          stroke="var(--muted)"
-                          strokeWidth="1"
-                          strokeDasharray="2 2"
-                          opacity="0.7"
-                        />
-                        <circle
-                          cx={activePoint.x}
-                          cy={activePoint.y}
-                          r="4"
-                          fill="var(--blue)"
-                          stroke="var(--panel-solid)"
-                          strokeWidth="2"
-                        />
-                      </g>
-                    )}
-                  </svg>
-                ) : (
-                  <div className="th-empty">
-                    <Activity size={18} />
-                    <span>
-                      该实例在所选窗口内样本不足（当前 {summary.sample_count}{' '}
-                      条）。后台巡检会自动记录流量与在线状态并保留 {summary.retain_days ?? 90}{' '}
-                      天，积累后自动展示完整走势与预测。
-                    </span>
-                  </div>
-                )}
-              </div>
-
-              {/* 5) 自适应时段 / 按日 / 跨月消耗分布柱状图 */}
-              {breakdown && breakdown.items.length > 0 && (
-                <div className="th-daily-card">
-                  <div className="th-chart-head">
-                    <span className="th-chart-title">
-                      {hoveredBar ? (
-                        <span className="tnum">
-                          <b>{hoveredBar.label}</b> · 新增 <b>+{hoveredBar.delta_gb.toFixed(2)} GB</b>
-                          {hoveredBar.is_peak && '（窗口峰值）'}
-                        </span>
-                      ) : (
-                        breakdownTitle
-                      )}
-                    </span>
-                    <span className="hint tnum" style={{ margin: 0 }}>
-                      {breakdown.avg_gb > 0
-                        ? `有量均值 ${breakdown.avg_gb.toFixed(1)} GB · 橙柱标示峰值`
-                        : '单位：GB'}
-                    </span>
-                  </div>
-
-                  <div
-                    className={`th-bd-grid mode-${breakdown.mode}`}
-                    style={{
-                      gridTemplateColumns: `repeat(${breakdown.items.length}, minmax(0, 1fr))`,
-                    }}
-                    onMouseLeave={() => setHoverBarIdx(null)}
-                  >
-                    {breakdown.items.map((item, idx) => {
-                      const pct = Math.min(100, Math.round((item.delta_gb / bdMax) * 100))
-                      const dense = breakdown.items.length > 14
-                      const showLabel =
-                        !dense ||
-                        idx === 0 ||
-                        idx === breakdown.items.length - 1 ||
-                        idx % Math.ceil(breakdown.items.length / 7) === 0 ||
-                        item.is_peak
-                      return (
-                        <div
-                          className={`th-daily-col${item.is_peak ? ' is-peak' : ''}${hoverBarIdx === idx ? ' is-hover' : ''}`}
-                          key={item.key}
-                          onMouseEnter={() => setHoverBarIdx(idx)}
-                          title={`${item.label}：新增 +${item.delta_gb.toFixed(2)} GB`}
-                        >
-                          {!dense && (
-                            <span className="th-daily-val tnum">
-                              {item.delta_gb > 0 ? `+${item.delta_gb.toFixed(1)}` : '0'}
-                            </span>
-                          )}
-                          <div className="th-daily-bar-track">
-                            <div
-                              className="th-daily-bar-fill"
-                              style={{ height: `${item.delta_gb > 0 ? Math.max(8, pct) : 2}%` }}
-                            />
-                          </div>
-                          <span className="th-daily-day tnum">{showLabel ? item.label : ''}</span>
-                        </div>
-                      )
-                    })}
-                  </div>
-                </div>
-              )}
-                </>
               ) : null}
             </>
           )}
-        </div>
-
-        {/* 底部摘要栏 */}
-        <div className="drawer-foot">
-          <span className="foot-note tnum">
-            {activeTab === 'probe'
-              ? '实时数据来自 Monitor Hub（网卡口径含内网与重传）· 自动停机默认以阿里云 CDT 官方 API 为准'
-              : `历史采样库默认保留 ${summary?.retain_days ?? 90} 天（覆盖近 3 个 CDT 自然月）· 零额外阿里云 API 消耗`}
-          </span>
-          <button type="button" className="btn primary sm" onClick={onClose}>
-            完成
-          </button>
         </div>
       </div>
     </div>

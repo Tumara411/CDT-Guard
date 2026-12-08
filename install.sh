@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# CDT-Management 一键安装（内部走 docker run，不需要 docker compose 插件）
+# CDT Guard 一键安装（内部走 docker run，不需要 docker compose 插件）
 #
-#   curl -fsSL https://raw.githubusercontent.com/Tumara411/cdt-management/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/Tumara411/CDT-Guard/main/install.sh | bash
 #
 # 可覆盖的变量：
 #   PORT=18282            宿主机端口，默认 8282
-#   DIR=/srv/cdt          数据目录，默认 /opt/docker/cdt-management
+#   DIR=/srv/cdt          数据目录，默认 /opt/docker/cdt-guard
 #   NO_DOCKER_INSTALL=1   没装 Docker 时不要自动装，直接报错退出
 #   FORCE=1               已是最新版本也强制重建容器
-#   IMAGE=...             自备镜像地址（默认 ghcr.io/tumara411/cdt-management:latest）
+#   IMAGE=...             自备镜像地址（默认 ghcr.io/tumara411/cdt-guard:latest）
 #   UNINSTALL=1           卸载本项目（容器、镜像、数据目录一起删，要确认）
 #   UNINSTALL=docker      连 Docker 一起卸
 #
@@ -16,11 +16,11 @@
 # 非交互环境（没有终端）不询问，直接比对版本升级。
 set -euo pipefail
 
-IMAGE="${IMAGE:-ghcr.io/tumara411/cdt-management:latest}"
-NAME="cdt-management"
+IMAGE="${IMAGE:-ghcr.io/tumara411/cdt-guard:latest}"
+NAME="cdt-guard"
 PORT="${PORT:-8282}"
-DIR="${DIR:-/opt/docker/cdt-management}"
-VER_LABEL="cn.cdt-management.version"
+DIR="${DIR:-/opt/docker/cdt-guard}"
+VER_LABEL="cn.cdt-guard.version"
 
 say() { printf '\033[32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m[!]\033[0m %s\n' "$*"; }
@@ -233,7 +233,7 @@ if ! docker pull "$IMAGE"; then
         IMAGE="$DOCKERHUB_IMAGE"
         docker pull "$IMAGE" || die "镜像拉取失败。可以自行构建（见 README），或用 IMAGE=镜像加速地址 重跑。"
     else
-        die "从 ghcr.io 拉取镜像失败（国内网络可配置 Docker 镜像加速，或用 IMAGE=代理前缀/ghcr.io/tumara411/cdt-management:latest 重跑）。"
+        die "从 ghcr.io 拉取镜像失败（国内网络可配置 Docker 镜像加速，或用 IMAGE=代理前缀/ghcr.io/tumara411/cdt-guard:latest 重跑）。"
     fi
 fi
 LATEST="$(image_version)"

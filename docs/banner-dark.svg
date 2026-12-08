@@ -87,8 +87,8 @@
       <rect x="362" y="0" width="120" height="26" rx="13" fill="#2F2D2A"/>
       <text x="422" y="17" text-anchor="middle" fill="#F2ECE5">Prometheus 监控</text>
 
-      <rect x="492" y="0" width="116" height="26" rx="13" fill="#E08B6E" fill-opacity="0.16" stroke="#E08B6E" stroke-opacity="0.34"/>
-      <text x="550" y="17" text-anchor="middle" fill="#E8906F">墨池 · Claude UI</text>
+      <rect x="492" y="0" width="128" height="26" rx="13" fill="#E08B6E" fill-opacity="0.16" stroke="#E08B6E" stroke-opacity="0.34"/>
+      <text x="556" y="17" text-anchor="middle" fill="#E8906F">Monitor 双轨遥测</text>
     </g>
   </g>
 </svg>

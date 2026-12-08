@@ -71,11 +71,7 @@ export default function ShiftView({
       <div className="page-head">
         <div>
           <h1>联合换班</h1>
-          <p>
-            把多台实例编成一组，支持<strong>按时长轮换（6h / 12h / 24h / 48h / 7 天等自由设定）</strong>、
-            <strong>每日 24 小时固定时刻表</strong>与<strong>按月日期排班</strong>，同一时刻只保留一台在线，其余节省停机；
-            当班流量达标自动故障转移，全组超限全局熔断，DDNS 始终指向当班实例。
-          </p>
+          <p>按时长、时刻表或按月轮值，先启后停无感切换</p>
         </div>
         <div className="page-actions">
           <button className="btn primary" onClick={onAdd} disabled={serverCount < 2}>

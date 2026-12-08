@@ -6,6 +6,7 @@ import {
   BarChart3,
   CheckCircle2,
   ChevronDown,
+  ChevronUp,
   Cloud,
   CloudOff,
   Gauge,
@@ -29,7 +30,7 @@ import type { EventItem, Overview, ProbeSpeedPoint, Server, TrafficTrend } from 
 import { formatGb, formatRate, splitRate, useRoll } from '../lib/format'
 import { clockText, timeAgo } from '../time'
 import { poolOf, regionLabel } from '../regions'
-import { ownerBase, ownerIcon, ownerLabel } from '../owners'
+import { ownerIcon, ownerLabel } from '../owners'
 import { Badge, Empty, Meter, OwnerIcon, money, statusLabel, statusTone } from './ui'
 import KoiPondCanvas, { type SceneMode } from './KoiPondCanvas'
 import RegionGlobe from './RegionGlobe'
@@ -84,12 +85,10 @@ function SpeedWakeChart({
   points,
   rxBps,
   txBps,
-  onAnalyze,
 }: {
   points: ProbeSpeedPoint[]
   rxBps: number
   txBps: number
-  onAnalyze?: () => void
 }) {
   const { rxPath, rxArea, txPath, txArea } = useMemo(() => {
     const W = 600
@@ -173,19 +172,14 @@ function SpeedWakeChart({
             <i className="ink-legend-line dashed" /> 上行
           </span>
           <span>现在</span>
-          {onAnalyze && (
-            <button type="button" className="ink-analyze-btn" onClick={onAnalyze}>
-              <BarChart3 size={11} /> 延迟与流量
-            </button>
-          )}
         </span>
       </div>
     </div>
   )
 }
 
-/** 事件列表默认露这么多条，点一次「显示更多事件」再加这么多（后端最多给 20 条） */
-const RECENT_EVENT_PAGE = 8
+/** 最近事件默认一眼展示 2 条，可一键展开全部或整块收起 */
+const RECENT_EVENT_DEFAULT = 2
 
 function normalizeRegionPrefix(regionId: string): string {
   const raw = (regionId || '').trim()
@@ -216,11 +210,9 @@ function smoothPath(points: { x: number; y: number }[]): string {
 function TrafficSparkline({
   servers,
   trend,
-  onAnalyze,
 }: {
   servers: Server[]
   trend?: TrafficTrend
-  onAnalyze?: () => void
 }) {
   const hasRealTrend = Boolean(trend && trend.points.length >= 2)
   const { usagePath, areaPath, thresholdPath } = useMemo(() => {
@@ -285,13 +277,12 @@ function TrafficSparkline({
     return { usagePath: uPath, areaPath: aPath, thresholdPath: tPath }
   }, [servers, trend])
 
-  const metaLeft = hasRealTrend && trend
-    ? `近 ${trend.hours} 小时走势 · 新增 +${trend.delta_gb.toFixed(1)} GB${
-        trend.burn_rate_gbh > 0 ? `（约 ${trend.burn_rate_gbh.toFixed(2)} GB/h）` : ''
-      }`
-    : servers.length > 0
-      ? `实例流量分布（共 ${servers.length} 台，待积累采样曲线）`
-      : '等待接入实例采样'
+  const metaLeft =
+    hasRealTrend && trend
+      ? `近 ${trend.hours} 小时 · +${trend.delta_gb.toFixed(1)} GB`
+      : servers.length > 0
+        ? `共 ${servers.length} 台 · 待积累采样`
+        : '暂无采样'
 
   return (
     <div className="ink-spark-wrap">
@@ -323,18 +314,12 @@ function TrafficSparkline({
         <span className="tnum">{metaLeft}</span>
         <span className="ink-spark-legend">
           <span className="ink-legend-item">
-            <i className="ink-legend-line" /> 已用占比
+            <i className="ink-legend-line" /> 已用
           </span>
           <span className="ink-legend-item">
-            <i className="ink-legend-line dashed" /> 停机阈值
+            <i className="ink-legend-line dashed" /> 阈值
             {hasRealTrend && trend ? ` ${trend.threshold_pct.toFixed(0)}%` : ''}
           </span>
-          <span>{hasRealTrend ? '实测采样' : '实时'}</span>
-          {onAnalyze && servers.length > 0 && (
-            <button type="button" className="ink-analyze-btn" onClick={onAnalyze}>
-              <BarChart3 size={11} /> 流量分析
-            </button>
-          )}
         </span>
       </div>
     </div>
@@ -345,12 +330,15 @@ export default function DashboardView({
   overview,
   scene,
   onNavigate,
+  onOpenProbeSettings,
 }: {
   overview: Overview
   scene: SceneMode
   onNavigate: (view: 'servers' | 'keepalive' | 'shift' | 'balance' | 'dns' | 'settings') => void
+  onOpenProbeSettings?: () => void
 }) {
-  const [eventCount, setEventCount] = useState(RECENT_EVENT_PAGE)
+  const [eventsExpanded, setEventsExpanded] = useState(false)
+  const [eventsCollapsed, setEventsCollapsed] = useState(false)
   const [selectedRegion, setSelectedRegion] = useState('')
   const [historyState, setHistoryState] = useState<{ server: Server; tab: DrawerTab } | null>(null)
   const [heroMode, setHeroMode] = useState<HeroMode>(() => readHeroMode())
@@ -495,19 +483,28 @@ export default function DashboardView({
     [servers],
   )
 
-  const recentEvents = overview.events.slice(0, eventCount)
-  const hiddenEvents = overview.events.length - recentEvents.length
+  const scheduleBrief = useMemo(() => {
+    const parts: string[] = []
+    if (overview.keepalives.length > 0) parts.push(`保活 ${overview.keepalives.length}`)
+    if (overview.groups.length > 0) parts.push(`换班 ${overview.groups.length}`)
+    if (balanceGroups.length > 0) parts.push(`均衡 ${balanceGroups.length}`)
+    return parts.length > 0 ? parts.join(' · ') : '暂无规则'
+  }, [overview.keepalives.length, overview.groups.length, balanceGroups.length])
+
+  const recentEvents = eventsExpanded
+    ? overview.events
+    : overview.events.slice(0, RECENT_EVENT_DEFAULT)
   const dnsHasError = overview.dns.records.some((item) => item.state === 'error')
 
   return (
     <>
-      {/* 墨池 · 锦鲤 / 幽灵 Hero 遥测带（复刻 Monitor / Inkpond 编辑风首屏，支持点击投食与吸引幽灵） */}
+      {/* Hero 遥测带（状态胶囊与双主指标共用两列垂线网格） */}
       <section className={`ink-hero-bleed${scene === 'wraith' ? ' is-wraith' : ''}`} aria-label="运行总览">
         <KoiPondCanvas scene={scene} />
         <div className="ink-hero-inner">
           <div className="ink-hero-left ink-hero-text" data-pond-dim="" data-sky-dim="">
-            {/* 顶部在线状态胶囊 + 最高用量节点 */}
-            <div className="ink-status-bar">
+            {/* 两列严格垂线对齐：Row1 状态胶囊 / 最高节点 / 指标切换；Row2 双大字主指标 */}
+            <div className="ink-hero-head-grid">
               <button
                 type="button"
                 className="ink-live-pill"
@@ -517,20 +514,20 @@ export default function DashboardView({
                 <i className={`ink-live-dot${overLimit > 0 ? ' has-warn' : ''}`} />
                 <span className="tnum">
                   <strong>{running}</strong>
-                  <span className="ink-live-muted"> / {servers.length} 台运行</span>
+                  <span className="ink-live-muted"> / {servers.length} 运行</span>
                 </span>
                 {overLimit > 0 ? (
-                  <span className="ink-live-hot">· {overLimit} 台超限</span>
+                  <span className="ink-live-hot">· {overLimit} 超限</span>
                 ) : stopped > 0 ? (
-                  <span className="ink-live-muted">· {stopped} 台停机</span>
+                  <span className="ink-live-muted">· {stopped} 停机</span>
                 ) : null}
               </button>
 
-              {hasLiveProbe && probe?.top_cpu ? (
+              {showSpeedHero && probe?.top_cpu ? (
                 <button
                   type="button"
                   className="ink-top-highlight"
-                  title="查看该实例的实时探针与三网延迟"
+                  title="查看实时探针与延迟"
                   onClick={() => {
                     const target = servers.find((s) => s.id === probe.top_cpu?.server_id)
                     if (target) openHistory(target, 'probe')
@@ -538,24 +535,24 @@ export default function DashboardView({
                 >
                   <span>CPU 最高</span>
                   <strong>{probe.top_cpu.label}</strong>
-                  <span className="tnum">{probe.top_cpu.cpu.toFixed(1)} %</span>
+                  <span className="tnum">{probe.top_cpu.cpu.toFixed(1)}%</span>
+                </button>
+              ) : telemetry.topServer ? (
+                <button
+                  type="button"
+                  className="ink-top-highlight"
+                  title="查看流量分析"
+                  onClick={() => openHistory(telemetry.topServer!, 'cdt')}
+                >
+                  <span>流量最高</span>
+                  <strong>{telemetry.topServer.label}</strong>
+                  <span className="tnum">{telemetry.topPct.toFixed(1)}%</span>
                 </button>
               ) : (
-                telemetry.topServer && (
-                  <button
-                    type="button"
-                    className="ink-top-highlight"
-                    title="打开该实例的账期流量分析抽屉"
-                    onClick={() => openHistory(telemetry.topServer!, 'cdt')}
-                  >
-                    <span>流量最高</span>
-                    <strong>{telemetry.topServer.label}</strong>
-                    <span className="tnum">{telemetry.topPct.toFixed(1)}%</span>
-                  </button>
-                )
+                <span />
               )}
 
-              {hasLiveProbe && (
+              {hasLiveProbe ? (
                 <div className="ink-hero-switch" role="group" aria-label="首屏指标切换">
                   <button
                     type="button"
@@ -572,16 +569,15 @@ export default function DashboardView({
                     CDT 额度
                   </button>
                 </div>
+              ) : (
+                <span />
               )}
-            </div>
 
-            {/* 双大字等宽主遥测数字（接入 Monitor 探针后默认展示实时上下行，可一键切回 CDT 额度） */}
-            {showSpeedHero && probe ? (
-              <>
-                <div className="ink-hero-kpis">
+              {showSpeedHero && probe ? (
+                <>
                   <div className="ink-kpi-item">
                     <span className="ink-kpi-label">
-                      <ArrowDown size={13} className="arrow-rx" /> 实时下行
+                      <ArrowDown size={12} className="arrow-rx" /> 实时下行
                     </span>
                     <div className="ink-kpi-value tnum">
                       {rxFmt.num}
@@ -590,34 +586,47 @@ export default function DashboardView({
                   </div>
                   <div className="ink-kpi-item">
                     <span className="ink-kpi-label">
-                      <ArrowUp size={13} className="arrow-tx" /> 实时上行
+                      <ArrowUp size={12} className="arrow-tx" /> 实时上行
                     </span>
                     <div className="ink-kpi-value tnum">
                       {txFmt.num}
                       <small>{txFmt.unit}</small>
                     </div>
                   </div>
-                </div>
+                </>
+              ) : (
+                <>
+                  <div className="ink-kpi-item">
+                    <span className="ink-kpi-label">
+                      <ArrowDown size={12} className="arrow-rx" /> 当月已用
+                    </span>
+                    <div className="ink-kpi-value tnum">
+                      {telemetry.totalUsed.toFixed(1)}
+                      <small>GB</small>
+                    </div>
+                  </div>
+                  <div className="ink-kpi-item">
+                    <span className="ink-kpi-label">
+                      <ArrowUp size={12} className="arrow-tx" /> 剩余安全
+                    </span>
+                    <div className="ink-kpi-value tnum">
+                      {telemetry.remainingSafe.toFixed(1)}
+                      <small>GB</small>
+                    </div>
+                  </div>
+                </>
+              )}
+              <span />
+            </div>
 
+            {showSpeedHero && probe ? (
+              <>
                 <SpeedWakeChart
                   points={probe.speed_points}
                   rxBps={probe.total_rx_bps}
                   txBps={probe.total_tx_bps}
-                  onAnalyze={
-                    servers.length > 0
-                      ? () => {
-                          const firstBound =
-                            servers.find((s) => s.probe && s.instance_status === 'Running') ??
-                            servers.find((s) => s.probe) ??
-                            telemetry.topServer ??
-                            servers[0]
-                          openHistory(firstBound, firstBound.probe ? 'probe' : 'cdt')
-                        }
-                      : undefined
-                  }
                 />
 
-                {/* 四栏汇总：官方 CDT 额度 + 今日探针流量 + 自动化调度 + 本月消费 */}
                 <dl className="ink-summary">
                   <button
                     type="button"
@@ -626,10 +635,10 @@ export default function DashboardView({
                       servers.length > 0 && openHistory(telemetry.topServer ?? servers[0], 'cdt')
                     }
                   >
-                    <dt>当月 CDT 已用</dt>
+                    <dt>CDT 已用</dt>
                     <dd className="tnum">{telemetry.totalUsed.toFixed(1)} GB</dd>
                     <span className="ink-summary-sub tnum">
-                      余安全 {telemetry.remainingSafe.toFixed(1)} GB · 额 {telemetry.totalQuota.toFixed(0)} GB
+                      余 {telemetry.remainingSafe.toFixed(1)} / {telemetry.totalQuota.toFixed(0)} GB
                     </span>
                   </button>
 
@@ -640,7 +649,7 @@ export default function DashboardView({
                   >
                     <dt>今日流量</dt>
                     <dd className="tnum ink-flow-dd">
-                      ↓ {formatGb(probe.day_rx_gb)} ↑ {formatGb(probe.day_tx_gb)}
+                      ↓{formatGb(probe.day_rx_gb)} ↑{formatGb(probe.day_tx_gb)}
                     </dd>
                     <span className="ink-summary-sub tnum">
                       累计 ↓{formatGb(probe.total_rx_gb)} ↑{formatGb(probe.total_tx_gb)}
@@ -652,14 +661,11 @@ export default function DashboardView({
                     className="ink-summary-cell"
                     onClick={() => onNavigate(overview.groups.length > 0 ? 'shift' : 'keepalive')}
                   >
-                    <dt>自动化调度</dt>
+                    <dt>调度</dt>
                     <dd className="tnum">
                       {activeKeepalives + activeShifts + activeBalances.length} 项运行
                     </dd>
-                    <span className="ink-summary-sub tnum">
-                      保活 {overview.keepalives.length} · 换班 {overview.groups.length} · 均衡{' '}
-                      {balanceGroups.length}
-                    </span>
+                    <span className="ink-summary-sub tnum">{scheduleBrief}</span>
                   </button>
 
                   <button
@@ -685,53 +691,19 @@ export default function DashboardView({
               </>
             ) : (
               <>
-                <div className="ink-hero-kpis">
-                  <div className="ink-kpi-item">
-                    <span className="ink-kpi-label">
-                      <ArrowDown size={13} className="arrow-rx" /> 当月已用流量
-                    </span>
-                    <div className="ink-kpi-value tnum">
-                      {telemetry.totalUsed.toFixed(1)}
-                      <small>GB</small>
-                    </div>
-                  </div>
-                  <div className="ink-kpi-item">
-                    <span className="ink-kpi-label">
-                      <ArrowUp size={13} className="arrow-tx" /> 剩余安全额度
-                    </span>
-                    <div className="ink-kpi-value tnum">
-                      {telemetry.remainingSafe.toFixed(1)}
-                      <small>GB</small>
-                    </div>
-                  </div>
-                </div>
+                <TrafficSparkline servers={servers} trend={overview.traffic_trend} />
 
-                {/* 双线面积曲线（近 24 小时真实采样走势 vs 停机阈值） */}
-                <TrafficSparkline
-                  servers={servers}
-                  trend={overview.traffic_trend}
-                  onAnalyze={
-                    servers.length > 0
-                      ? () => openHistory(telemetry.topServer ?? servers[0], 'cdt')
-                      : undefined
-                  }
-                />
-
-                {/* 四栏细竖线分割汇总 <dl> */}
                 <dl className="ink-summary">
                   <button
                     type="button"
                     className="ink-summary-cell"
                     onClick={() => onNavigate(overview.groups.length > 0 ? 'shift' : 'keepalive')}
                   >
-                    <dt>自动化调度</dt>
+                    <dt>调度</dt>
                     <dd className="tnum">
                       {activeKeepalives + activeShifts + activeBalances.length} 项运行
                     </dd>
-                    <span className="ink-summary-sub tnum">
-                      保活 {overview.keepalives.length} · 换班 {overview.groups.length} · 均衡{' '}
-                      {balanceGroups.length}
-                    </span>
+                    <span className="ink-summary-sub tnum">{scheduleBrief}</span>
                   </button>
 
                   <button
@@ -748,7 +720,7 @@ export default function DashboardView({
                     <span className="ink-summary-sub tnum">
                       {telemetry.secondaryCost
                         ? money(telemetry.secondaryCost[1], telemetry.secondaryCost[0])
-                        : `共 ${telemetry.poolCount} 个流量池 · 总额 ${telemetry.totalQuota.toFixed(0)} GB`}
+                        : `${telemetry.poolCount} 池 · ${telemetry.totalQuota.toFixed(0)} GB`}
                     </span>
                   </button>
 
@@ -767,8 +739,8 @@ export default function DashboardView({
                       {telemetry.secondaryBal
                         ? money(telemetry.secondaryBal[1], telemetry.secondaryBal[0])
                         : telemetry.accountCount > 0
-                          ? `已同步 ${telemetry.accountCount} 个账号`
-                          : '需配置 BSS 只读权限'}
+                          ? `${telemetry.accountCount} 个账号`
+                          : '需 BSS 权限'}
                     </span>
                   </button>
 
@@ -779,50 +751,19 @@ export default function DashboardView({
                   >
                     <dt>解析与通知</dt>
                     <dd className="tnum">
-                      {overview.dns.enabled ? `DNS ${overview.dns.records.length} 条` : 'DNS 关闭'}
+                      {overview.dns.enabled ? `DNS ${overview.dns.records.length}` : 'DNS 关'}
                     </dd>
                     <span className={`ink-summary-sub${dnsHasError ? ' is-warn' : ''}`}>
                       {dnsHasError
-                        ? '存在解析同步异常'
+                        ? '解析异常'
                         : overview.notifications.channels.length > 0
-                          ? `通知：${overview.notifications.channels.join(' / ')}`
-                          : '尚未配置通知渠道'}
+                          ? overview.notifications.channels.join(' · ')
+                          : '未设通知'}
                     </span>
                   </button>
                 </dl>
               </>
             )}
-
-            <div className="ink-hero-footnote tnum">
-              <span>
-                {overview.timezone} · {overview.now_label}
-              </span>
-              <span>·</span>
-              <span>
-                阈值总计 {telemetry.totalThreshold.toFixed(0)} / {telemetry.totalQuota.toFixed(0)} GB
-              </span>
-              {hasLiveProbe && probe && (
-                <>
-                  <span>·</span>
-                  <span>
-                    探针已匹配 {probe.matched_count}/{servers.length} 台
-                    {probe.assist_stop ? ' · 预停机护盾已开' : ' · 停机以官方 CDT 为准'}
-                  </span>
-                </>
-              )}
-              {scene === 'koi' && (
-                <>
-                  <span>·</span>
-                  <span>点击留白投食锦鲤</span>
-                </>
-              )}
-              {scene === 'wraith' && (
-                <>
-                  <span>·</span>
-                  <span>点击或静置鼠标吸引幽灵</span>
-                </>
-              )}
-            </div>
           </div>
 
           {/* 右侧点阵 3D 地域分布地球 + 快捷地域筛选胶囊 */}
@@ -835,14 +776,14 @@ export default function DashboardView({
       </section>
 
       {/* 实例状态列表 */}
-      <div className="section" style={{ marginTop: 4 }}>
+      <div className="section dash-section">
         <div className="section-head">
           <h2>实例状态</h2>
-          <span className="section-desc">
-            {selectedRegion
-              ? `已按地域筛选：${regionLabel(selectedRegion)}（${filteredServers.length} 台）`
-              : `全部 ${servers.length} 台实例的在线状态、归属、费用与流量`}
-          </span>
+          {selectedRegion && (
+            <span className="section-desc">
+              {regionLabel(selectedRegion)} · {filteredServers.length}
+            </span>
+          )}
           <div className="section-actions">
             {selectedRegion && (
               <button
@@ -857,7 +798,12 @@ export default function DashboardView({
               <button
                 type="button"
                 className="btn sm"
-                onClick={() => openHistory(telemetry.topServer ?? servers[0], 'cdt')}
+                onClick={() =>
+                  openHistory(
+                    telemetry.topServer ?? servers[0],
+                    showSpeedHero && (telemetry.topServer ?? servers[0]).probe ? 'probe' : 'cdt',
+                  )
+                }
               >
                 <BarChart3 size={13} /> 流量分析
               </button>
@@ -930,16 +876,16 @@ export default function DashboardView({
                         </Badge>
                       </td>
                       <td data-label="实例">
-                        <div className="inst-main">
-                          <div className="inst-name-line">
-                            <span className="inst-name" title={server.label}>
-                              {server.label}
-                            </span>
-                          </div>
-                          <span className="inst-id" title={`实例 ID：${server.instance_id}`}>
-                            {server.instance_id}
-                          </span>
-                        </div>
+                        <span
+                          className="inst-name"
+                          title={
+                            server.instance_id
+                              ? `${server.label} · ${server.instance_id}`
+                              : server.label
+                          }
+                        >
+                          {server.label}
+                        </span>
                       </td>
                       <td data-label="地域">
                         <span className="inst-region" title={server.region_id}>
@@ -948,7 +894,7 @@ export default function DashboardView({
                         </span>
                       </td>
                       <td data-label="IP">
-                        <span className="addr-chip">{server.public_ip || '无公网 IP'}</span>
+                        <span className="inst-ip-text tnum">{server.public_ip || '—'}</span>
                       </td>
                       <td data-label="归属">
                         <div className="inst-owner-line">
@@ -958,8 +904,12 @@ export default function DashboardView({
                           >
                             <OwnerIcon kind={ownerIcon(owner)} size={12} />
                             <span className="inst-owner-text">
-                              {owner ? ownerBase(owner) : ownerLabel(null)}
-                              {owner && !owner.active && <i> · 已暂停</i>}
+                              {owner
+                                ? owner.kind === 'keepalive'
+                                  ? '单机保活'
+                                  : owner.name
+                                : '手动'}
+                              {owner && !owner.active && <i> · 暂停</i>}
                             </span>
                           </span>
                           {dutyOf && <span className="duty-tag">当班</span>}
@@ -1034,41 +984,75 @@ export default function DashboardView({
         )}
       </div>
 
-      {/* 最近事件流 */}
-      <div className="section">
+      {/* 最近事件流（默认露出 2 条，支持一键展开全部 / 折叠收起） */}
+      <div className="section dash-section dash-events">
         <div className="section-head">
           <h2>最近事件</h2>
-          <span className="section-desc">换班、故障转移、熔断、保活与手动操作</span>
-        </div>
-        <div className="card card-pad">
-          {recentEvents.length === 0 ? (
-            <div className="empty">
-              <div className="empty-icon">
-                <Info size={20} />
-              </div>
-              <strong>暂无事件</strong>
-              <p>第一轮同步完成后，这里会出现换班与状态变化的记录。</p>
-            </div>
-          ) : (
-            <>
-              <div className="events">
-                {recentEvents.map((event) => (
-                  <EventRow key={event.id} event={event} />
-                ))}
-              </div>
-              {hiddenEvents > 0 && (
+          {overview.events.length > 0 && (
+            <div className="section-actions">
+              {!eventsCollapsed && overview.events.length > RECENT_EVENT_DEFAULT && (
                 <button
                   type="button"
-                  className="btn ghost events-more"
-                  onClick={() => setEventCount((current) => current + RECENT_EVENT_PAGE)}
+                  className="btn ghost sm"
+                  onClick={() => setEventsExpanded((v) => !v)}
                 >
-                  <ChevronDown size={14} />
-                  显示更多事件（还有 {hiddenEvents} 条）
+                  {eventsExpanded ? (
+                    <>
+                      <ChevronUp size={12} /> 收起至 2 条
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown size={12} /> 展开全部（{overview.events.length}）
+                    </>
+                  )}
                 </button>
               )}
-            </>
+              <button
+                type="button"
+                className="btn ghost sm"
+                onClick={() => setEventsCollapsed((v) => !v)}
+                aria-expanded={!eventsCollapsed}
+              >
+                {eventsCollapsed ? (
+                  <>
+                    <ChevronDown size={12} /> 展开（{overview.events.length}）
+                  </>
+                ) : (
+                  <>
+                    <ChevronUp size={12} /> 折叠
+                  </>
+                )}
+              </button>
+            </div>
           )}
         </div>
+        {!eventsCollapsed && (
+          <div className="card card-pad dash-events-card">
+            {recentEvents.length === 0 ? (
+              <div className="empty empty-compact">
+                <strong>暂无事件</strong>
+              </div>
+            ) : (
+              <>
+                <div className="events is-compact">
+                  {recentEvents.map((event) => (
+                    <EventRow key={event.id} event={event} />
+                  ))}
+                </div>
+                {eventsExpanded && overview.events.length > 5 && (
+                  <button
+                    type="button"
+                    className="btn ghost events-more"
+                    onClick={() => setEventsExpanded(false)}
+                  >
+                    <ChevronUp size={13} />
+                    收起至 {RECENT_EVENT_DEFAULT} 条
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        )}
       </div>
 
       {historyState && (
@@ -1079,6 +1063,8 @@ export default function DashboardView({
           servers={servers}
           initialTab={historyState.tab}
           defaultPingHours={probe?.ping_hours ?? 6}
+          probeEnabled={Boolean(probe?.enabled)}
+          onOpenProbeSettings={onOpenProbeSettings}
           onSelectServer={(next) =>
             setHistoryState((prev) => ({
               server: next,

@@ -10,7 +10,7 @@ import time
 from . import aliyun, balance, billing, dns, messages, notify, probe, repo, settings
 from .shift import engine, keepalive_window, _timezone
 
-log = logging.getLogger("cdt-management.scheduler")
+log = logging.getLogger("cdt-guard.scheduler")
 
 _stop = threading.Event()
 _thread: threading.Thread | None = None

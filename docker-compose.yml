@@ -1,7 +1,7 @@
 services:
-  cdt-management:
-    image: ghcr.io/tumara411/cdt-management:latest
-    container_name: cdt-management
+  cdt-guard:
+    image: ghcr.io/tumara411/cdt-guard:latest
+    container_name: cdt-guard
     restart: unless-stopped
     init: true
     ports:

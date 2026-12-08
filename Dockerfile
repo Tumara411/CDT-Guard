@@ -41,13 +41,13 @@ RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin cdt \
 VOLUME ["/data"]
 EXPOSE 8080
 
-LABEL org.opencontainers.image.title="CDT-Management" \
-      org.opencontainers.image.description="阿里云 CDT 流量护盾、多机联合换班与双栈 DDNS 控制台" \
+LABEL org.opencontainers.image.title="CDT Guard" \
+      org.opencontainers.image.description="阿里云 CDT 流量护盾、多机联合换班、双栈 DDNS 与 Monitor 双轨遥测控制台" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${COMMIT}" \
       org.opencontainers.image.created="${BUILT_AT}" \
-      org.opencontainers.image.source="https://github.com/Tumara411/cdt-management" \
-      cn.cdt-management.version="${VERSION}"
+      org.opencontainers.image.source="https://github.com/Tumara411/CDT-Guard" \
+      cn.cdt-guard.version="${VERSION}"
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD ["python", "-c", "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/api/health',timeout=4).status==200 else 1)"]

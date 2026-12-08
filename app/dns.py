@@ -21,7 +21,7 @@ from typing import Any
 
 from . import ddns, messages, repo
 
-log = logging.getLogger("cdt-management.dns")
+log = logging.getLogger("cdt-guard.dns")
 
 TARGET_SERVER = "server"
 TARGET_GROUP = "group"

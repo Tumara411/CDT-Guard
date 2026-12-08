@@ -56,7 +56,7 @@ class ChownTreeTest(unittest.TestCase):
         # 用 str(Path(...)) 拼键：Windows 上 "/data" 会被规范成 "\data"，硬编码字符串对不上
         root = Path("/data")
         logs = str(root / "logs")
-        db = str(root / "cdt-management.db")
+        db = str(root / "cdt-guard.db")
         stat_by_path = {
             str(root): mock.Mock(st_uid=10001, st_gid=10001),
             logs: mock.Mock(st_uid=0, st_gid=0),
@@ -65,7 +65,7 @@ class ChownTreeTest(unittest.TestCase):
         chowned: list[str] = []
 
         def fake_walk(top, topdown=True, followlinks=False):
-            yield str(root), ["logs"], ["cdt-management.db"]
+            yield str(root), ["logs"], ["cdt-guard.db"]
 
         with mock.patch.object(entry.os, "lstat", side_effect=lambda p: stat_by_path[p]), \
              mock.patch.object(entry.os, "walk", side_effect=fake_walk), \
@@ -118,7 +118,7 @@ class ChownTreeScopeTest(unittest.TestCase):
             raise AssertionError("deep=False 时不该递归遍历")
 
         with mock.patch.object(entry.os, "lstat", return_value=mock.Mock(st_uid=0, st_gid=0)), \
-             mock.patch.object(entry.os, "listdir", return_value=["logs", "cdt-management.db"]), \
+             mock.patch.object(entry.os, "listdir", return_value=["logs", "cdt-guard.db"]), \
              mock.patch.object(entry.os, "walk", side_effect=fake_walk), \
              mock.patch.object(entry.os, "chown", side_effect=lambda p, u, g, **kw: chowned.append(p), create=True):
             changed = entry.chown_tree(root, 10001, 10001, deep=False)

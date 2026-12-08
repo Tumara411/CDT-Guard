@@ -1,6 +1,6 @@
 # 致谢与来源说明（Third-Party Notices）
 
-**CDT Guard**（底层仓库与镜像路径沿用 `cdt-management` 以保持平滑升级兼容）基于以下优秀开源项目演进、集成与致敬，严格遵循各自开源许可证，并在 `web/src/vendor/` 保留上游原始 `LICENSE` 文件与版权声明。
+**CDT Guard**（原 `CDT-Management`，保留旧版 `cdt-management.db` 与加密备份格式兼容）基于以下优秀开源项目演进、集成与致敬，严格遵循各自开源许可证，并在 `web/src/vendor/` 保留上游原始 `LICENSE` 文件与版权声明。
 
 ## 核心业务原项目
 

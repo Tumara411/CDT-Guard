@@ -43,7 +43,7 @@ import ServerDialog from './components/ServerDialog'
 import BalanceDialog from './components/BalanceDialog'
 import BalanceView from './components/BalanceView'
 import GroupDialog from './components/GroupDialog'
-import SettingsView from './components/SettingsView'
+import SettingsView, { type SettingsTab } from './components/SettingsView'
 import ConfirmDialog from './components/ConfirmDialog'
 import DNSView from './components/DNSView'
 import { Badge, Modal, OwnerIcon } from './components/ui'
@@ -166,6 +166,7 @@ function navCount(key: View, overview: Overview): number {
 export default function App() {
   const [phase, setPhase] = useState<Phase>('loading')
   const [view, setView] = useState<View>('dashboard')
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | undefined>(undefined)
   // 设置页有没有未保存的草稿：切页 / 退出登录前先问一句，别让改动静默丢失
   const [settingsDirty, setSettingsDirty] = useState(false)
   const [meta, setMeta] = useState<InitStatus>({
@@ -333,7 +334,10 @@ export default function App() {
 
   // 离开设置页就清掉草稿标记：拦截只管「离开时」，出去之后不该残留到下次进来
   useEffect(() => {
-    if (view !== 'settings') setSettingsDirty(false)
+    if (view !== 'settings') {
+      setSettingsDirty(false)
+      setSettingsTab(undefined)
+    }
   }, [view])
 
   // 切页回到顶部。单页应用换视图不换文档，浏览器不会自己重置滚动位置：
@@ -1054,7 +1058,14 @@ export default function App() {
           <DashboardView
             overview={overview}
             scene={scene}
-            onNavigate={goTo}
+            onNavigate={(next) => {
+              if (next === 'settings') setSettingsTab(undefined)
+              goTo(next)
+            }}
+            onOpenProbeSettings={() => {
+              setSettingsTab('probe')
+              goTo('settings')
+            }}
           />
         )}
 
@@ -1113,6 +1124,12 @@ export default function App() {
             onAction={(server, action) => serverAction(server.id, action)}
             onBilling={serverBilling}
             onReorder={reorderServers}
+            probeEnabled={Boolean(overview.probe?.enabled)}
+            defaultPingHours={overview.probe?.ping_hours ?? 6}
+            onOpenProbeSettings={() => {
+              setSettingsTab('probe')
+              goTo('settings')
+            }}
             onAddToKeepalive={(server) => {
               if (keepaliveIds.has(server.id)) {
                 toast('这台已经在单机保活里了', 'info')
@@ -1148,6 +1165,7 @@ export default function App() {
           <SettingsView
             settings={settings}
             scene={scene}
+            initialTab={settingsTab}
             onSelectScene={selectScene}
             onSaved={refreshAfterSave}
             onDirtyChange={setSettingsDirty}
@@ -1181,7 +1199,7 @@ export default function App() {
           </div>
           <p className="ink-footer-credit">
             <a
-              href={`https://github.com/${settings.repo || 'Tumara411/cdt-management'}`}
+              href={`https://github.com/${settings.repo || 'Tumara411/CDT-Guard'}`}
               target="_blank"
               rel="noopener noreferrer"
             >

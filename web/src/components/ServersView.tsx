@@ -96,6 +96,9 @@ type Props = {
   onAddToKeepalive: (server: Server) => void
   onBilling: (server: Server) => void
   onReorder: (orderedIds: number[]) => void
+  probeEnabled?: boolean
+  defaultPingHours?: number
+  onOpenProbeSettings?: () => void
 }
 
 type ViewMode = 'card' | 'list'
@@ -146,6 +149,9 @@ export default function ServersView({
   onAddToKeepalive,
   onBilling,
   onReorder,
+  probeEnabled = false,
+  defaultPingHours = 6,
+  onOpenProbeSettings,
 }: Props) {
   const [viewMode, setViewMode] = useState<ViewMode>('card')
   // 归属筛选：'all' = 不过滤，其余见 ownerKeyOf
@@ -241,9 +247,9 @@ export default function ServersView({
         <div>
           <h1>实例管理</h1>
           <p>
-            这里登记的是「阿里云账号 + 一台 ECS 实例」。AccessKey Secret 用本机主密钥加密后存
-            SQLite，界面上不显示，只在编辑弹窗里能换。
-            {idleCount > 0 && ` 其中 ${idleCount} 台是闲散机器，可以直接手动开关机。`}
+            {idleCount > 0
+              ? `共 ${servers.length} 台 · ${idleCount} 台闲散手动`
+              : `共 ${servers.length} 台 · 密钥 AES-GCM 本地加密`}
           </p>
         </div>
         <div className="page-actions">
@@ -425,26 +431,24 @@ export default function ServersView({
                   </div>
                 </div>
 
-                {/* 身份行①：实例 ID 靠左，站点类型靠右 */}
+                {/* 身份行：IP + 地域/站点简洁呈现，实例 ID 弱化收于副行避免胶囊堆叠 */}
                 <div className="meta-line">
-                  <code style={{ fontSize: 12 }} title={server.instance_id}>
+                  <span className="inst-ip-text" title="公网 IP">
+                    {server.public_ip || '无公网 IP'}
+                  </span>
+                  <span className="card-region meta-right" title={server.region_id}>
+                    <MapPin size={11} />
+                    {regionLabel(server.region_id)}
+                  </span>
+                </div>
+                <div className="meta-line">
+                  <span className="server-id-subtle" title={server.instance_id}>
                     {server.instance_id || '未填实例 ID'}
-                  </code>
+                  </span>
                   <span
                     className={`site-tag meta-right ${server.site === 'international' ? 'intl' : ''}`}
                   >
                     {server.site === 'international' ? '国际站' : '中国站'}
-                  </span>
-                </div>
-                {/* 身份行②：公网 IP 靠左，地域靠右 */}
-                <div className="meta-line">
-                  <span className="addr-chip" title="公网 IP">
-                    {server.public_ip || '无公网 IP'}
-                  </span>
-                  {/* 悬浮提示给英文地域代码（cn-hongkong 这种），排查时比中文名好对日志 */}
-                  <span className="card-region meta-right" title={server.region_id}>
-                    <MapPin size={11} />
-                    {regionLabel(server.region_id)}
                   </span>
                 </div>
 
@@ -658,6 +662,9 @@ export default function ServersView({
           server={servers.find((s) => s.id === historyState.server.id) ?? historyState.server}
           servers={servers}
           initialTab={historyState.tab}
+          defaultPingHours={defaultPingHours}
+          probeEnabled={probeEnabled}
+          onOpenProbeSettings={onOpenProbeSettings}
           onSelectServer={(next) =>
             setHistoryState((prev) => ({
               server: next,

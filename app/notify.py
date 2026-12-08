@@ -25,7 +25,7 @@ from requests.adapters import HTTPAdapter
 
 from . import settings
 
-log = logging.getLogger("cdt-management.notify")
+log = logging.getLogger("cdt-guard.notify")
 
 _ORIG_POST = requests.post
 _ORIG_GET = requests.get
@@ -443,10 +443,31 @@ def render_email_html(message: Message) -> str:
     title_text = _html.escape(message.title or settings.BRAND)
 
     raw_body = str(message.fields.get("body_html") or message.html or "").replace("\r\n", "\n").strip()
-    # 把细线分隔符转成真正的 HTML 发丝横线，<code> 渲染成暖宣纸胶囊
+    # 把细线分隔符转成真正的 HTML 发丝横线，连续键值行收敛为标准 <table> 严格左缘对齐
     sections: list[str] = []
+    kv_buf: list[tuple[str, str]] = []
+
+    def _flush_kv() -> None:
+        if not kv_buf:
+            return
+        rows_html = "".join(
+            "<tr>"
+            '<td style="width:46px;padding:2px 12px 2px 0;font-size:12.5px;line-height:1.7;'
+            f'color:#7D776E;white-space:nowrap;vertical-align:baseline;">{k}</td>'
+            '<td style="padding:2px 0;font-size:12.5px;line-height:1.7;color:#262523;'
+            f'font-variant-numeric:tabular-nums;vertical-align:baseline;">{v}</td>'
+            "</tr>"
+            for k, v in kv_buf
+        )
+        sections.append(
+            f'<table role="presentation" width="100%" cellspacing="0" cellpadding="0" '
+            f'style="border-collapse:collapse;margin:3px 0;">{rows_html}</table>'
+        )
+        kv_buf.clear()
+
     for line in raw_body.splitlines():
         if _RULE_RE.match(line.strip()):
+            _flush_kv()
             sections.append(
                 '<div style="height:1px;background:#E6E1D8;margin:12px 0;"></div>'
             )
@@ -454,19 +475,19 @@ def render_email_html(message: Message) -> str:
         styled = line.replace(
             "<code>",
             '<code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-            'font-size:12px;background:#ECE8E1;color:#262523;padding:2px 6px;border-radius:4px;">',
+            'font-size:12px;color:#262523;background:#EFECE6;padding:1px 5px;margin-left:-5px;'
+            'border-radius:4px;">',
         )
         if styled.startswith("  "):
             parts = re.split(r"\s{2,}", styled.strip(), maxsplit=1)
             if len(parts) == 2:
-                sections.append(
-                    '<div style="display:flex;font-size:13px;line-height:1.75;color:#3B3936;">'
-                    f'<span style="display:inline-block;min-width:44px;color:#7D776E;">{parts[0]}</span>'
-                    f'<span style="color:#262523;">{parts[1]}</span>'
-                    "</div>"
-                )
+                kv_buf.append((parts[0], parts[1]))
                 continue
-        sections.append(f'<div style="font-size:13.5px;line-height:1.7;color:#262523;">{styled or "&nbsp;"}</div>')
+        _flush_kv()
+        sections.append(
+            f'<div style="font-size:13px;line-height:1.7;color:#262523;margin:2px 0;">{styled or "&nbsp;"}</div>'
+        )
+    _flush_kv()
 
     content_html = "\n".join(sections)
     brand_esc = _html.escape(settings.BRAND)

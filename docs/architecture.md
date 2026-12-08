@@ -350,11 +350,11 @@ idle → starting（已下发开机、等 Running）
 
 - **统一通知与并发派发（`app/messages.py` + `app/notify.py`）**：文案采用「墨池 · Claude」极简编辑风，统一写入结构化 `fields`（`tone / badge / summary / body_html / body_text`），分别渲染为 Telegram HTML、Bark iOS 锁屏精简正文（紧急告警自动升级 `timeSensitive`）、暖宣纸 HTML 邮件卡片与 Webhook JSON；多渠道通过线程池并发派发并共享 `requests.Session` 连接池。
 - **历史采样聚合与账期预测（`app/repo.py`）**：`traffic_samples` 默认保留 90 天（近 3 个自然月账期），提供全盘 24h 去重趋势（`traffic_trend`）与单实例 5 档周期分析（`server_traffic_history`，支持 `24h / 7d / month / 30d / 90d`，输出自然日均 vs 在线实速双口径速率、在线占比、月底预测总量与过月判定，自动处理跨月清零与边界线性插值）。
-- **无 `docker.sock` 在线热升级（`app/updater.py` + `docker-entrypoint.py`）**：CI 随 Release 发布 `cdt-management-bundle.tar.gz` 与 `.sha256`；在线升级经 SHA-256 校验、防目录穿越解压、Python 依赖核验后落盘至 `/data/updates/releases/vX.Y.Z`，通过 `uvicorn` 优雅退出 + `os.execv` 原地替换进程保持容器 PID 1 不掉线；若连续 2 次未完成健康启动自动回滚，若基础镜像升级到 ≥ 热更版本则自动清理过期热更目录。
+- **无 `docker.sock` 在线热升级（`app/updater.py` + `docker-entrypoint.py`）**：CI 随 Release 发布 `cdt-guard-bundle.tar.gz` 与 `.sha256`；在线升级经 SHA-256 校验、防目录穿越解压、Python 依赖核验后落盘至 `/data/updates/releases/vX.Y.Z`，通过 `uvicorn` 优雅退出 + `os.execv` 原地替换进程保持容器 PID 1 不掉线；若连续 2 次未完成健康启动自动回滚，若基础镜像升级到 ≥ 热更版本则自动清理过期热更目录。
 - **运维与可观测（`app/ops.py`）**：提供 `PBKDF2-SHA256 + AES-256-GCM` 跨机加密备份/恢复、`readonly` / `admin` 分权 API Token（SHA-256 哈希落库）与标准 Prometheus `/metrics` 指标输出。
 
 ## 运行环境与本地调试
 
 运行时基于 `python:3.13-slim` + `uvicorn + SQLite`，单容器零外部依赖，支持 `linux/amd64` 与 `linux/arm64`。
 
-`CDT_DRY_RUN=1` 可在内存中完整模拟阿里云 ECS 状态流转与 CDT 流量读数，配合 `scripts/smoke_test.py` 与 `scripts/test_*.py`（30 套测试套件）可离线端到端验证全部核心流程。
+`CDT_DRY_RUN=1` 可在内存中完整模拟阿里云 ECS 状态流转与 CDT 流量读数，配合 `scripts/smoke_test.py` 与 `scripts/test_*.py`（31 套测试套件）可离线端到端验证全部核心流程。

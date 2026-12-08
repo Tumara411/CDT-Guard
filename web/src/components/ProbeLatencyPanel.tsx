@@ -3,14 +3,13 @@ import {
   Activity,
   AlertTriangle,
   ArrowDown,
+  ArrowRight,
   ArrowUp,
   Cpu,
   HardDrive,
-  LoaderCircle,
   MemoryStick,
   Network,
   Radio,
-  Server as ServerIcon,
 } from 'lucide-react'
 import type { ProbeHistoryResponse, ProbePingStrip, ServerProbe } from '../types'
 import {
@@ -23,22 +22,6 @@ import {
   lossClass,
 } from '../lib/format'
 import { clockText, monthDayTimeText } from '../time'
-import { Segmented } from './ui'
-
-const PING_WINDOWS: { value: string; label: string }[] = [
-  { value: '1', label: '1 小时' },
-  { value: '6', label: '6 小时' },
-  { value: '24', label: '24 小时' },
-]
-
-const MATCH_LABEL: Record<string, string> = {
-  manual: '手动绑定',
-  ip: 'IP 自动匹配',
-  name: '名称自动匹配',
-  disabled: '已禁用绑定',
-  manual_missing: '绑定节点已离线/移除',
-  none: '未匹配',
-}
 
 /** 忠实还原 Monitor / Inkpond 三网折线配色：电信钢蓝、联通陶橙、移动暖赭 */
 const CARRIER_PALETTE = ['#4a739c', '#c45c3e', '#9d8029', '#4d8b6f', '#7a69a8', '#b56d4e']
@@ -125,7 +108,7 @@ function niceAxis(maxVal: number, steps = 4): { top: number; ticks: number[] } {
   return { top, ticks }
 }
 
-/** 双列 20 格「延迟 + 丢包」色块条（参考用户 Monitor dual6 布局） */
+/** 紧致双列 20 格「延迟 + 丢包」色块条 */
 export function DualPingStrips({
   strips,
   hours,
@@ -142,18 +125,13 @@ export function DualPingStrips({
     <div className={`ping-dual-wrap${compact ? ' is-compact' : ''}`}>
       {!compact && (
         <div className="ping-dual-caption">
-          <span>
-            <Radio size={12} /> 三网延迟与丢包色块（近 {hours} 小时 · 20 格）
-          </span>
-          <span className="tnum ping-dual-tip">
-            {tip || '左列延迟（ms）· 右列丢包（%）· 悬停色块查看时段'}
-          </span>
+          <span>三网延迟</span>
+          <span className="tnum ping-dual-tip">{tip || '延迟 ms / 丢包 %'}</span>
         </div>
       )}
       <div className="ping-dual-list" onMouseLeave={() => setTip('')}>
         {strips.map((line) => (
           <div className="ping-dual-row" key={line.task_id}>
-            {/* 左列：线路名 + 实时延迟 + 20 格延迟色块 */}
             <div className="ping-dual-col">
               <div className="ping-dual-head">
                 <span className="ping-dual-name" title={line.name}>
@@ -168,7 +146,7 @@ export function DualPingStrips({
               </div>
               <div className="ping-slot-bar" role="img" aria-label={`${line.name} 延迟色块`}>
                 {line.slots.map((slot, idx) => {
-                  const text = `${clockText(slot.ts)} · ${line.name} 延迟 ${slot.tone === 'none' ? '无数据' : formatMs(slot.ms)}${line.typical_ms !== null ? `（常态 ${formatMs(line.typical_ms)}）` : ''}`
+                  const text = `${clockText(slot.ts)} · ${line.name} ${slot.tone === 'none' ? '无数据' : formatMs(slot.ms)}${line.typical_ms !== null ? `（常态 ${formatMs(line.typical_ms)}）` : ''}`
                   return (
                     <span
                       key={idx}
@@ -181,12 +159,11 @@ export function DualPingStrips({
               </div>
             </div>
 
-            {/* 右列：丢包率 + 20 格独立丢包色块 */}
             <div className="ping-dual-col">
               <div className="ping-dual-head is-right">
                 <span
                   className={`ping-dual-val tnum ${lossClass(line.loss_pct)}`}
-                  title={`${line.name} 最近 ${hours} 小时丢包率 ${line.loss_pct.toFixed(1)}%`}
+                  title={`${line.name} 近 ${hours}h 丢包率 ${line.loss_pct.toFixed(1)}%`}
                 >
                   {line.loss_pct.toFixed(1)} %
                 </span>
@@ -222,7 +199,7 @@ export function DualPingStrips({
   )
 }
 
-/** 镜像双轴「↑ 延迟 (ms) / ↓ 丢包率 (%)」联动 SVG 曲线（忠实还原用户 dual6 定制） */
+/** 镜像双轴「↑ 延迟 (ms) / ↓ 丢包率 (%)」联动 SVG 曲线（适配 0.618 黄金比例抽屉） */
 function MirroredLatencyLossChart({
   strips,
   hours,
@@ -252,18 +229,17 @@ function MirroredLatencyLossChart({
 
   const model = useMemo(() => {
     if (!visibleStrips.length) return null
-    const W = 640
-    const padL = 48
+    const W = 820
+    const padL = 50
     const padR = 14
     const padT = 10
-    const latH = 114
+    const latH = 128
     const midY = padT + latH
-    const lossH = 56
+    const lossH = 60
     const botY = midY + lossH
     const H = botY + 22
     const innerW = W - padL - padR
 
-    // 优先使用高分辨率 series，兼容旧快照回退 slots
     const normLines = visibleStrips.map((strip) => {
       const idx = strips.findIndex((s) => s.task_id === strip.task_id)
       const color = carrierColor(strip.name, Math.max(0, idx))
@@ -279,7 +255,10 @@ function MirroredLatencyLossChart({
     })
 
     const maxLen = Math.max(...normLines.map((l) => l.pts.length), 2)
-    const refPts = normLines.reduce((best, cur) => (cur.pts.length > best.pts.length ? cur : best), normLines[0]).pts
+    const refPts = normLines.reduce(
+      (best, cur) => (cur.pts.length > best.pts.length ? cur : best),
+      normLines[0],
+    ).pts
 
     let maxMs = 0
     let maxLoss = 0
@@ -295,7 +274,6 @@ function MirroredLatencyLossChart({
       trimPeaks ? Math.sqrt(Math.max(0, v)) / Math.sqrt(latAxis.top) : Math.max(0, v) / latAxis.top
     const yLat = (ms: number) => midY - Math.min(1, scaleLat(ms)) * latH
 
-    // 负轴丢包刻度（严格对齐 dual6：0 -> 10% / 20% / 50% / 100%）
     const lossTop = maxLoss <= 0 ? 10 : maxLoss <= 20 ? 20 : maxLoss <= 50 ? 50 : 100
     const lossTicks =
       lossTop === 10
@@ -332,7 +310,7 @@ function MirroredLatencyLossChart({
       }
     })
 
-    const xTickCount = Math.min(6, refPts.length)
+    const xTickCount = Math.min(7, refPts.length)
     const xTicks = Array.from({ length: xTickCount }, (_, k) => {
       const idx = Math.round((k / Math.max(1, xTickCount - 1)) * (refPts.length - 1))
       const ts = refPts[idx]?.ts ?? 0
@@ -381,14 +359,14 @@ function MirroredLatencyLossChart({
         lossCoord: r.lossCoords[i] ?? null,
       }
     })
-    return { x, ts, rows, placeLeft: ratio > 0.62 }
+    return { x, ts, rows, placeLeft: ratio > 0.64 }
   }, [model, hoverIdx])
 
   if (!model) return null
 
   return (
     <div className="ping-mirror-card">
-      <div className="ping-mirror-axis-bar" style={{ paddingLeft: 44, paddingRight: 10 }}>
+      <div className="ping-mirror-axis-bar" style={{ paddingLeft: 46, paddingRight: 10 }}>
         <span>↑ 延迟 (ms)</span>
         <span>↓ 丢包率 (%)</span>
       </div>
@@ -405,7 +383,6 @@ function MirroredLatencyLossChart({
             setHoverIdx(Math.round(ratio * (model.maxLen - 1)))
           }}
         >
-          {/* 上半区：延迟水平虚线网格 */}
           {model.latAxis.ticks.map((v) => {
             const y = model.yLat(v)
             return (
@@ -426,7 +403,6 @@ function MirroredLatencyLossChart({
             )
           })}
 
-          {/* 下半区：倒置丢包水平网格（0 为加粗实线中轴） */}
           {model.lossTicks.map((v) => {
             const y = model.yLoss(v)
             const isZero = v === 0
@@ -440,7 +416,7 @@ function MirroredLatencyLossChart({
                   stroke={isZero ? 'var(--line-strong, var(--muted))' : 'var(--line)'}
                   strokeOpacity={isZero ? 0.85 : 1}
                   strokeDasharray={isZero ? undefined : '3 3'}
-                  strokeWidth={isZero ? 1.25 : 1}
+                  strokeWidth={isZero ? 1.2 : 1}
                 />
                 <text
                   x={model.padL - 8}
@@ -454,7 +430,6 @@ function MirroredLatencyLossChart({
             )
           })}
 
-          {/* 下半区：倒置丢包面积 + 折线 */}
           {model.rendered.map((r) => (
             <g key={`loss-s-${r.strip.task_id}`}>
               {r.lossAreaPath && <path d={r.lossAreaPath} fill={r.color} fillOpacity="0.18" />}
@@ -463,14 +438,13 @@ function MirroredLatencyLossChart({
                   d={r.lossLinePath}
                   fill="none"
                   stroke={r.color}
-                  strokeWidth="1.35"
+                  strokeWidth="1.3"
                   strokeLinejoin="round"
                 />
               )}
             </g>
           ))}
 
-          {/* 上半区：原始淡抖动线 + 平滑主折线 */}
           {model.rendered.map((r) => (
             <g key={`lat-s-${r.strip.task_id}`}>
               {r.rawPath && (
@@ -478,7 +452,7 @@ function MirroredLatencyLossChart({
                   d={r.rawPath}
                   fill="none"
                   stroke={r.color}
-                  strokeOpacity="0.26"
+                  strokeOpacity="0.24"
                   strokeWidth="0.9"
                 />
               )}
@@ -487,7 +461,7 @@ function MirroredLatencyLossChart({
                   d={r.smoothPath}
                   fill="none"
                   stroke={r.color}
-                  strokeWidth="1.85"
+                  strokeWidth="1.75"
                   strokeLinecap="round"
                   strokeLinejoin="round"
                 />
@@ -495,12 +469,11 @@ function MirroredLatencyLossChart({
             </g>
           ))}
 
-          {/* 底部 X 轴时间刻度 */}
           {model.xTicks.map((t, i) => (
             <text
               key={`${t.label}-${i}`}
               x={t.x}
-              y={model.botY + 17}
+              y={model.botY + 16}
               textAnchor={i === 0 ? 'start' : i === model.xTicks.length - 1 ? 'end' : 'middle'}
               className="th-axis-text"
             >
@@ -508,7 +481,6 @@ function MirroredLatencyLossChart({
             </text>
           ))}
 
-          {/* 贯通上下两区的联动虚线准星 */}
           {hoverInfo && (
             <g pointerEvents="none">
               <line
@@ -548,7 +520,6 @@ function MirroredLatencyLossChart({
           )}
         </svg>
 
-        {/* 三列浮动提示卡（线路名 | 延迟 ms | 丢包 %） */}
         {hoverInfo && (
           <div
             className={`ping-mirror-tip${hoverInfo.placeLeft ? ' is-left' : ''}`}
@@ -579,7 +550,6 @@ function MirroredLatencyLossChart({
         )}
       </div>
 
-      {/* 居中图例胶囊栏：点击可开关单条线路（如：— 电信 丢 16 % | — 联通 丢 0 % | — 移动 丢 0 %） */}
       <div className="ping-legend-bar">
         {strips.map((strip, idx) => {
           const isOff = hidden.has(strip.task_id)
@@ -594,11 +564,11 @@ function MirroredLatencyLossChart({
               type="button"
               className={`ping-legend-pill${isOff ? ' is-off' : ''}`}
               onClick={() => toggleLine(strip.task_id)}
-              title="点击显示/隐藏该线路"
+              title="点击显示/隐藏线路"
             >
               <i style={{ background: color }} />
               <span>{strip.name}</span>
-              <em className="tnum">丢 {lossTxt} %</em>
+              <em className="tnum">丢 {lossTxt}%</em>
             </button>
           )
         })}
@@ -625,10 +595,10 @@ function ResourceMiniChart({
   formatY: (v: number) => string
   legend?: { label: string; color: string; dashed?: boolean }[]
 }) {
-  const W = 310
-  const H = 104
-  const padL = 42
-  const padR = 8
+  const W = 396
+  const H = 112
+  const padL = 46
+  const padR = 10
   const padT = 10
   const padB = 20
   const innerW = W - padL - padR
@@ -678,7 +648,7 @@ function ResourceMiniChart({
                 strokeDasharray={i === 0 ? undefined : '2.5 2.5'}
                 strokeWidth="0.9"
               />
-              <text x={padL - 5} y={y + 3} textAnchor="end" className="pr-mini-axis">
+              <text x={padL - 6} y={y + 3} textAnchor="end" className="pr-mini-axis">
                 {formatY(v)}
               </text>
             </g>
@@ -722,19 +692,23 @@ export default function ProbeLatencyPanel({
   probe,
   history,
   hours,
+  trimPeaks,
   loading,
   error,
-  onChangeHours,
+  probeEnabled = true,
+  onOpenProbeSettings,
 }: {
   probe: ServerProbe | null | undefined
   history: ProbeHistoryResponse | null
   hours: number
+  trimPeaks: boolean
   loading: boolean
   error: string
-  onChangeHours: (hours: number) => void
+  probeEnabled?: boolean
+  onOpenProbeSettings?: () => void
 }) {
-  const [trimPeaks, setTrimPeaks] = useState(false)
-  const live = history?.probe ?? probe ?? null
+  // 优先展示 5 秒实时轮询的最新 probe 快照，避免被历史缓存里较旧的快照覆盖
+  const live = probe ?? history?.probe ?? null
   const metrics = history?.metrics ?? []
   const pings = history?.pings ?? []
 
@@ -752,46 +726,59 @@ export default function ProbeLatencyPanel({
     return { cpu, mem, rx, tx, netTop: Math.max(rx, tx, 1024) * 1.15 }
   }, [metrics])
 
-  const hwParts = useMemo(() => {
-    if (!live) return []
+  const hwTitle = useMemo(() => {
+    if (!live) return ''
     const items: string[] = []
+    if (live.node_name) items.push(`节点 ${live.node_name}`)
     if (live.os) items.push(live.os)
-    if (live.virt || live.arch) items.push([live.virt, live.arch].filter(Boolean).join(' · '))
+    if (live.virt || live.arch) items.push([live.virt, live.arch].filter(Boolean).join(' '))
     if (live.kernel) items.push(`Kernel ${live.kernel}`)
     if (live.cpu_name) items.push(live.cpu_name)
     if (live.agent_version) items.push(`Agent ${live.agent_version}`)
-    return items
+    return items.join(' · ')
   }, [live])
+
+  // 未接入 / 未匹配时的极简引导
+  if (!live && !loading && !error) {
+    return (
+      <div className="pr-onboard">
+        <div className="pr-onboard-head">
+          <Radio size={18} />
+          <h3>{probeEnabled ? '当前实例未关联探针节点' : '接入 Monitor 探针（可选）'}</h3>
+          <p>
+            {probeEnabled
+              ? '未按公网 IP 或别名自动匹配到节点，可在「实例管理 → 编辑」中手动绑定。'
+              : '接入自建 monitor-probe/monitor 后，解锁秒级网速、资源曲线与三网延迟 / 丢包分析；未接入不影响 CDT 护盾与排班。'}
+          </p>
+        </div>
+        {!probeEnabled && (
+          <ol className="pr-onboard-steps">
+            <li>
+              <strong>部署 Monitor Hub</strong>
+              <span>Docker 运行 ghcr.io/monitor-probe/monitor（端口 28080）</span>
+            </li>
+            <li>
+              <strong>在 ECS 安装 Agent</strong>
+              <span>在 Hub 添加节点并复制专属命令，以 root 在目标 Linux 主机执行</span>
+            </li>
+            <li>
+              <strong>回填地址并匹配</strong>
+              <span>在设置页填入 Hub 地址，测试连接后按公网 IP 自动关联实例</span>
+            </li>
+          </ol>
+        )}
+        {onOpenProbeSettings && (
+          <button type="button" className="btn primary sm" onClick={onOpenProbeSettings}>
+            {probeEnabled ? '查看探针配置' : '前往配置探针'}
+            <ArrowRight size={13} />
+          </button>
+        )}
+      </div>
+    )
+  }
 
   return (
     <div className="pr-panel">
-      {/* 工具条：时间窗口（1h / 6h / 24h）+ 削峰 + 绑定状态 */}
-      <div className="pr-toolbar">
-        <div className="pr-toolbar-left">
-          <Segmented
-            value={String(hours)}
-            onChange={(v) => onChangeHours(Number(v))}
-            options={PING_WINDOWS}
-          />
-          <button
-            type="button"
-            className={`pr-trim-btn${trimPeaks ? ' on' : ''}`}
-            onClick={() => setTrimPeaks((v) => !v)}
-            title="开启平方根纵轴缩放，压低偶发毛刺以便观察常态波动"
-          >
-            <i />
-            削峰
-          </button>
-        </div>
-        {live && (
-          <div className="pr-node-badge tnum">
-            <i className={`pr-dot${live.online ? ' is-on' : ''}`} />
-            <span>{live.node_name}</span>
-            <span className="pr-match-tag">{MATCH_LABEL[live.match_mode] ?? live.match_mode}</span>
-          </div>
-        )}
-      </div>
-
       {error && (
         <div className="auth-error">
           <AlertTriangle size={14} />
@@ -799,131 +786,118 @@ export default function ProbeLatencyPanel({
         </div>
       )}
 
-      {/* 1) 实时系统资源 4 格卡（对齐 Monitor 卡片视觉密度） */}
+      {/* 1) 单行 4 格实时资源卡（无重复硬件长条与 TCP/UDP 噪点，完整规格收入悬停提示） */}
       {live && (
-        <>
-          <div className="pr-stat-grid">
-            <div className="pr-stat-card">
-              <div className="pr-stat-top">
-                <span>
-                  <Cpu size={12} /> CPU{live.cpu_cores > 0 ? ` ${live.cpu_cores} 核` : ''}
-                </span>
-                <strong className="tnum">{live.online ? `${live.cpu.toFixed(1)} %` : '—'}</strong>
-              </div>
-              <div className="pr-bar-track">
-                <div
-                  className={`pr-bar-fill${live.cpu >= 85 ? ' is-hot' : live.cpu >= 65 ? ' is-warn' : ''}`}
-                  style={{ width: `${live.online ? Math.min(100, live.cpu) : 0}%` }}
-                />
-              </div>
-              <span className="pr-stat-sub tnum">
-                负载 {live.online ? live.load.map((v) => v.toFixed(2)).join(' ') : '—'}
+        <div className="pr-stat-grid">
+          <div className="pr-stat-card" title={hwTitle || undefined}>
+            <div className="pr-stat-top">
+              <span>
+                <Cpu size={12} /> CPU{live.cpu_cores > 0 ? ` ${live.cpu_cores}核` : ''}
               </span>
+              <strong className="tnum">{live.online ? `${live.cpu.toFixed(1)}%` : '—'}</strong>
             </div>
-
-            <div className="pr-stat-card">
-              <div className="pr-stat-top">
-                <span>
-                  <MemoryStick size={12} /> 内存
-                </span>
-                <strong className="tnum">{live.online ? `${Math.round(live.mem_pct)} %` : '—'}</strong>
-              </div>
-              <div className="pr-bar-track">
-                <div
-                  className={`pr-bar-fill is-blue${live.mem_pct >= 90 ? ' is-hot' : live.mem_pct >= 75 ? ' is-warn' : ''}`}
-                  style={{ width: `${live.online ? Math.min(100, live.mem_pct) : 0}%` }}
-                />
-              </div>
-              <span className="pr-stat-sub tnum">
-                {live.mem_total > 0
-                  ? live.online
-                    ? `${formatBytes(live.mem_used)} / ${formatBytes(live.mem_total)}`
-                    : formatBytes(live.mem_total)
-                  : '—'}
-                {live.swap_total > 0 && live.online ? ` · Swap ${Math.round(live.swap_pct)}%` : ''}
-              </span>
+            <div className="pr-bar-track">
+              <div
+                className={`pr-bar-fill${live.cpu >= 85 ? ' is-hot' : live.cpu >= 65 ? ' is-warn' : ''}`}
+                style={{ width: `${live.online ? Math.min(100, live.cpu) : 0}%` }}
+              />
             </div>
-
-            <div className="pr-stat-card">
-              <div className="pr-stat-top">
-                <span>
-                  <HardDrive size={12} /> 硬盘
-                </span>
-                <strong className="tnum">{live.online ? `${Math.round(live.disk_pct)} %` : '—'}</strong>
-              </div>
-              <div className="pr-bar-track">
-                <div
-                  className={`pr-bar-fill is-sage${live.disk_pct >= 90 ? ' is-hot' : live.disk_pct >= 80 ? ' is-warn' : ''}`}
-                  style={{ width: `${live.online ? Math.min(100, live.disk_pct) : 0}%` }}
-                />
-              </div>
-              <span className="pr-stat-sub tnum">
-                {live.disk_total > 0
-                  ? live.online
-                    ? `${formatBytes(live.disk_used)} / ${formatBytes(live.disk_total)}`
-                    : formatBytes(live.disk_total)
-                  : '—'}
-              </span>
-            </div>
-
-            <div className="pr-stat-card">
-              <div className="pr-stat-top">
-                <span>
-                  <Network size={12} /> 实时速率
-                </span>
-                <strong className="tnum">{live.online ? `在线 ${formatUptime(live.uptime)}` : '离线'}</strong>
-              </div>
-              <div className="pr-rate-line tnum">
-                <span className="is-rx">
-                  <ArrowDown size={11} /> {live.online ? formatRate(live.net_rx_bps) : '—'}
-                </span>
-                <span className="is-tx">
-                  <ArrowUp size={11} /> {live.online ? formatRate(live.net_tx_bps) : '—'}
-                </span>
-              </div>
-              <span className="pr-stat-sub tnum">
-                TCP {live.tcp} · UDP {live.udp} · 进程 {live.procs}
-              </span>
-            </div>
-          </div>
-
-          {/* 硬件与系统规格条 + 探针口径月/日流量 */}
-          <div className="pr-spec-bar tnum">
-            <span>
-              <ServerIcon size={11} /> {hwParts.length > 0 ? hwParts.join(' · ') : 'Monitor 节点'}
-            </span>
-            <span>
-              今日 ↓{formatGb(live.day_rx_gb)} ↑{formatGb(live.day_tx_gb)} · 本月 ↓
-              {formatGb(live.month_rx_gb)} ↑{formatGb(live.month_tx_gb)}
+            <span className="pr-stat-sub tnum">
+              负载 {live.online ? live.load.map((v) => v.toFixed(2)).join(' ') : '—'}
             </span>
           </div>
-        </>
+
+          <div className="pr-stat-card">
+            <div className="pr-stat-top">
+              <span>
+                <MemoryStick size={12} /> 内存
+              </span>
+              <strong className="tnum">{live.online ? `${Math.round(live.mem_pct)}%` : '—'}</strong>
+            </div>
+            <div className="pr-bar-track">
+              <div
+                className={`pr-bar-fill is-blue${live.mem_pct >= 90 ? ' is-hot' : live.mem_pct >= 75 ? ' is-warn' : ''}`}
+                style={{ width: `${live.online ? Math.min(100, live.mem_pct) : 0}%` }}
+              />
+            </div>
+            <span className="pr-stat-sub tnum">
+              {live.mem_total > 0
+                ? live.online
+                  ? `${formatBytes(live.mem_used)} / ${formatBytes(live.mem_total)}`
+                  : formatBytes(live.mem_total)
+                : '—'}
+            </span>
+          </div>
+
+          <div className="pr-stat-card">
+            <div className="pr-stat-top">
+              <span>
+                <HardDrive size={12} /> 硬盘
+              </span>
+              <strong className="tnum">{live.online ? `${Math.round(live.disk_pct)}%` : '—'}</strong>
+            </div>
+            <div className="pr-bar-track">
+              <div
+                className={`pr-bar-fill is-sage${live.disk_pct >= 90 ? ' is-hot' : live.disk_pct >= 80 ? ' is-warn' : ''}`}
+                style={{ width: `${live.online ? Math.min(100, live.disk_pct) : 0}%` }}
+              />
+            </div>
+            <span className="pr-stat-sub tnum">
+              {live.disk_total > 0
+                ? live.online
+                  ? `${formatBytes(live.disk_used)} / ${formatBytes(live.disk_total)}`
+                  : formatBytes(live.disk_total)
+                : '—'}
+            </span>
+          </div>
+
+          <div
+            className="pr-stat-card"
+            title={`今日 ↓${formatGb(live.day_rx_gb)} ↑${formatGb(live.day_tx_gb)} · 网卡口径，判停默认以阿里云 CDT 官方为准`}
+          >
+            <div className="pr-stat-top">
+              <span>
+                <Network size={12} /> 网速
+              </span>
+              <strong className="tnum">{live.online ? formatUptime(live.uptime) : '离线'}</strong>
+            </div>
+            <div className="pr-rate-line tnum">
+              <span className="is-rx">
+                <ArrowDown size={10} /> {live.online ? formatRate(live.net_rx_bps) : '—'}
+              </span>
+              <span className="is-tx">
+                <ArrowUp size={10} /> {live.online ? formatRate(live.net_tx_bps) : '—'}
+              </span>
+            </div>
+            <span className="pr-stat-sub tnum">
+              本月 ↓{formatGb(live.month_rx_gb)} ↑{formatGb(live.month_tx_gb)}
+            </span>
+          </div>
+        </div>
       )}
 
+      {/* 2) 首次冷加载使用定高骨架占位，避免滚动条抖动；后续切换窗口保持旧图不闪白 */}
       {loading && !history ? (
-        <div className="th-loading">
-          <LoaderCircle size={18} className="spin" />
-          <span>正在从 Monitor Hub 拉取延迟与历史资源曲线…</span>
+        <div className="pr-skeleton-stack" aria-busy="true" aria-label="正在加载探针历史">
+          <div className="pr-skeleton" style={{ height: 136 }} />
+          <div className="pr-skeleton" style={{ height: 248 }} />
         </div>
       ) : (
-        <>
-          {/* 2) 三网延迟 & 丢包双列 20 格色块条 */}
+        <div className={`pr-history-stack${loading ? ' is-fetching' : ''}`}>
           {pings.length > 0 ? (
             <>
               <DualPingStrips strips={pings} hours={hours} />
-              {/* 3) 镜像双轴：↑ 延迟 (ms) / ↓ 丢包率 (%) 联动曲线 */}
               <MirroredLatencyLossChart strips={pings} hours={hours} trimPeaks={trimPeaks} />
             </>
           ) : (
             <div className="th-chart-card">
               <div className="th-empty">
-                <Radio size={17} />
-                <span>Monitor Hub 尚未为该节点上报 Ping 延迟探测数据（可在 Hub 后台配置电信/联通/移动探测任务）。</span>
+                <Activity size={16} />
+                <span>暂无 Ping 探测数据（可在 Monitor Hub 为该节点添加电信 / 联通 / 移动探测任务）。</span>
               </div>
             </div>
           )}
 
-          {/* 4) 资源历史迷你双栏曲线（网络上下行 + CPU + 内存） */}
           {metrics.length >= 2 && (
             <div className="pr-mini-grid">
               <ResourceMiniChart
@@ -952,7 +926,7 @@ export default function ProbeLatencyPanel({
               />
               <ResourceMiniChart
                 title="CPU & 内存"
-                peakText={`峰值 CPU ${peakStats.cpu.toFixed(1)}% · 内存 ${peakStats.mem.toFixed(0)}%`}
+                peakText={`峰值 ${peakStats.cpu.toFixed(1)}% / ${peakStats.mem.toFixed(0)}%`}
                 points={metrics}
                 maxY={Math.max(30, Math.ceil(Math.max(peakStats.cpu, peakStats.mem) / 20) * 20)}
                 formatY={(v) => `${Math.round(v)}%`}
@@ -976,16 +950,7 @@ export default function ProbeLatencyPanel({
               />
             </div>
           )}
-
-          {!live && !error && (
-            <div className="th-chart-card">
-              <div className="th-empty">
-                <Activity size={17} />
-                <span>当前实例未匹配到 Monitor 探针节点，可在「实例管理 → 编辑」中手动绑定。</span>
-              </div>
-            </div>
-          )}
-        </>
+        </div>
       )}
     </div>
   )

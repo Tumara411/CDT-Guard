@@ -19,7 +19,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from . import settings
 
-log = logging.getLogger("cdt-management.security")
+log = logging.getLogger("cdt-guard.security")
 
 PBKDF2_ROUNDS = 260_000
 

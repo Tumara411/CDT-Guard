@@ -37,7 +37,7 @@ from .shift import (
     next_switch_at,
 )
 
-log = logging.getLogger("cdt-management.api")
+log = logging.getLogger("cdt-guard.api")
 
 PHASE_LABELS = {
     PHASE_SWITCHING: "换班中",
