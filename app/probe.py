@@ -1191,6 +1191,11 @@ def fetch_node_history(
     finally:
         _history_sem.release()
 
+    with _lock:
+        cached_node = _state["nodes_by_id"].get(int(node_id)) or {}
+    node_mem_total = _safe_float(cached_node.get("mem_total"))
+    top_mem_total = _safe_float(data.get("mem_total"))
+
     metrics_out: list[dict[str, Any]] = []
     for b in data.get("metrics") or []:
         if not isinstance(b, dict):
@@ -1198,11 +1203,12 @@ def fetch_node_history(
         bts = _safe_int(b.get("ts"), 0)
         if bts > 10**12:
             bts //= 1000
-        mem_total = _safe_float(b.get("mem_total"))
+        # Monitor Hub 历史桶通常只带 mem_used（字节），总内存需回退到顶层或 /api/nodes 节点快照
+        mem_total = _safe_float(b.get("mem_total")) or top_mem_total or node_mem_total
         mem_used = _safe_float(b.get("mem_used"))
         mem_pct = (
             round(min(100.0, mem_used / mem_total * 100.0), 1)
-            if mem_total > 0
+            if mem_total > 0 and mem_used > 0
             else round(min(100.0, _safe_float(b.get("mem"))), 1)
         )
         metrics_out.append(

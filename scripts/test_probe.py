@@ -414,18 +414,25 @@ class TestProbeIntegration(unittest.TestCase):
                 200,
                 {
                     "step": 60,
-                    "metrics": [{"ts": int(now_ts - 60), "cpu": 10.2, "mem_used": 256, "mem_total": 1024, "net_rx": 1000, "net_tx": 2000}],
+                    "metrics": [
+                        {"ts": int(now_ts - 120), "cpu": 10.2, "mem_used": 256, "mem_total": 1024, "net_rx": 1000, "net_tx": 2000},
+                        # 模拟真实 Monitor Hub：历史桶省略 mem_total，回退到缓存节点 mem_total (1 GiB)
+                        {"ts": int(now_ts - 60), "cpu": 8.4, "mem_used": int(0.30 * (1024**3)), "net_rx": 1200, "net_tx": 1800},
+                    ],
                     "ping": raw_ping,
                     "probes": {"1": "电信", "2": "联通"},
                     "loss": {"1": 15.8, "2": 0.0},
                 },
             )
 
+        probe.inject_snapshot([_sample_node(1)], now_ts=now_ts)
         with mock.patch.object(probe._http, "get", side_effect=fake_get), mock.patch("app.probe.time.sleep"):
             h1 = probe.fetch_node_history(cfg, 1, hours=6, now_ts=now_ts)
             self.assertFalse(h1["cached"])
             self.assertEqual(attempts, 2)
             self.assertEqual(len(h1["pings"]), 2)
+            self.assertEqual(h1["metrics"][0]["mem_pct"], 25.0)
+            self.assertAlmostEqual(h1["metrics"][1]["mem_pct"], 30.0, delta=0.2)
             # 10 秒后命中缓存，不再请求 Hub
             h2 = probe.fetch_node_history(cfg, 1, hours=6, now_ts=now_ts + 10)
             self.assertTrue(h2["cached"])

@@ -3711,6 +3711,7 @@ input[type='number']::-webkit-inner-spin-button {
   position: relative;
   width: min(560px, 100%);
   max-height: min(88vh, 900px);
+  max-height: min(88dvh, 900px);
   display: flex;
   flex-direction: column;
   border-radius: var(--radius-xl);
@@ -5589,25 +5590,36 @@ input[type='number']::-webkit-inner-spin-button {
 .drawer-backdrop {
   position: fixed;
   inset: 0;
+  height: 100%;
+  height: 100dvh;
   z-index: 1000;
   background: rgba(18, 17, 15, 0.58);
   backdrop-filter: blur(4px);
+  overscroll-behavior: contain;
   display: flex;
   justify-content: flex-end;
   animation: drawerFadeIn 160ms var(--ease);
 }
 
 .drawer-panel {
-  /* 黄金比例 0.618 宽度：让 20 格双列色块与镜像双轴图舒展呈现 */
-  width: min(96vw, clamp(640px, 61.8vw, 1188px));
-  height: 100vh;
+  /* 桌面默认 0.618 黄金比例，上限 1040px 保持图表可读纵横比与背景上下文留白；
+     参考 Grafana lg (75vw) 提供顶栏一键宽屏切换 (.is-wide) */
+  width: min(94vw, clamp(680px, 61.8vw, 1040px));
+  height: 100%;
+  max-height: 100%;
+  max-height: 100dvh;
   background: var(--bg);
   border-left: 1px solid var(--line-strong);
   display: flex;
   flex-direction: column;
   overflow: hidden;
   box-shadow: -16px 0 42px rgba(0, 0, 0, 0.24);
+  transition: width 220ms var(--ease);
   animation: drawerSlideIn 200ms var(--ease);
+}
+
+.drawer-panel.is-wide {
+  width: min(94vw, clamp(1040px, 75vw, 1440px));
 }
 
 @keyframes drawerFadeIn {
@@ -5706,11 +5718,14 @@ input[type='number']::-webkit-inner-spin-button {
 }
 
 .drawer-body {
-  flex: 1 1 auto;
+  flex: 1 1 0%;
+  min-height: 0;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
   /* 锁定滚动条占位：无论内容高矮变化或切换 Tab，横向宽度零偏移 */
   scrollbar-gutter: stable;
-  padding: 16px 24px 28px;
+  padding: 16px 24px calc(28px + env(safe-area-inset-bottom, 0px));
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -6045,11 +6060,45 @@ input[type='number']::-webkit-inner-spin-button {
     flex-wrap: wrap;
   }
 
-  .drawer-head,
-  .drawer-body,
+  .drawer-panel,
+  .drawer-panel.is-wide {
+    width: 100%;
+    border-left: 0;
+    box-shadow: none;
+  }
+
+  .drawer-expand-btn {
+    display: none;
+  }
+
+  .drawer-head {
+    padding: 10px 14px 0;
+    gap: 6px;
+  }
+
+  .drawer-body {
+    scrollbar-gutter: auto;
+    /* 预留足够底部安全垫，确保在 iOS Safari / Chrome 悬浮地址栏上方完整露底，无需强拉回弹 */
+    padding: 12px 14px calc(96px + env(safe-area-inset-bottom, 0px));
+  }
+
   .drawer-foot {
     padding-left: 14px;
     padding-right: 14px;
+  }
+
+  .th-axis-text,
+  .th-thr-label,
+  .th-proj-label {
+    font-size: 13.5px;
+  }
+
+  .pr-mini-axis {
+    font-size: 11px;
+  }
+
+  .ink-footer {
+    padding-bottom: calc(28px + env(safe-area-inset-bottom, 0px));
   }
 
   .th-pacing-row {

@@ -6,6 +6,8 @@ import {
   BarChart3,
   Clock,
   Gauge,
+  Maximize2,
+  Minimize2,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -53,6 +55,15 @@ const RANGE_TITLES: Record<RangeKey, string> = {
 /** 历史缓存 TTL（毫秒），与后端 45 秒 TTL 对齐 */
 const CACHE_TTL_MS = 40_000
 const PROBE_BG_REFRESH_MS = 45_000
+const DRAWER_WIDE_KEY = 'cdt_drawer_wide'
+
+function readDrawerWide(): boolean {
+  try {
+    return localStorage.getItem(DRAWER_WIDE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
 
 function smoothPath(points: { x: number; y: number }[]): string {
   if (points.length === 0) return ''
@@ -109,6 +120,18 @@ export default function TrafficHistoryModal({
   const [activeTab, setActiveTab] = useState<DrawerTab>(() =>
     initialTab === 'probe' && hasProbe ? 'probe' : 'cdt',
   )
+  const [wide, setWide] = useState<boolean>(() => readDrawerWide())
+  const toggleWide = () => {
+    setWide((prev) => {
+      const next = !prev
+      try {
+        localStorage.setItem(DRAWER_WIDE_KEY, next ? '1' : '0')
+      } catch {
+        /* ignore */
+      }
+      return next
+    })
+  }
   const [range, setRange] = useState<RangeKey>('month')
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
@@ -512,7 +535,7 @@ export default function TrafficHistoryModal({
         if (event.target === event.currentTarget) onClose()
       }}
     >
-      <div className="drawer-panel">
+      <div className={`drawer-panel${wide ? ' is-wide' : ''}`}>
         {/* 精简两行粘性顶栏：行① 实例 + 状态/地域 + 刷新/关闭；行② Tab + 窗口切换 */}
         <div className="drawer-head">
           <div className="drawer-title-row">
@@ -560,6 +583,16 @@ export default function TrafficHistoryModal({
                 }
               >
                 <RefreshCw size={13} className={isSpinning ? 'spin' : ''} />
+              </button>
+              <button
+                type="button"
+                className="btn ghost icon sm drawer-expand-btn"
+                title={wide ? '恢复默认宽度（61.8%）' : '宽屏视图（75%）'}
+                aria-label={wide ? '恢复默认宽度' : '切换宽屏视图'}
+                aria-pressed={wide}
+                onClick={toggleWide}
+              >
+                {wide ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
               </button>
               <button
                 type="button"
@@ -702,7 +735,7 @@ export default function TrafficHistoryModal({
                       </div>
                       <span className="th-pacing-num tnum">
                         {summary.current_gb.toFixed(1)}
-                        {unbilledGb >= 0.01 ? (
+                        {unbilledGb >= 0.05 ? (
                           <em className="meter-est" title="探针估算未入账出向增量">
                             {' '}
                             +{unbilledGb.toFixed(1)}

@@ -4,6 +4,15 @@
 
 ---
 
+## v3.0.1（移动端抽屉滚动、桌面宽屏切换与历史内存曲线修复）
+
+- **修复 iOS Safari / Chrome 抽屉底部被地址栏遮挡**：将 `.drawer-backdrop` 与 `.drawer-panel` 的固定 `100vh` 改为 `100% / 100dvh`，`.drawer-body` 补齐 `min-height: 0`、`-webkit-overflow-scrolling: touch`、`overscroll-behavior-y: contain` 及移动端底部安全区缓冲（`calc(96px + env(safe-area-inset-bottom))`），无需强拉回弹即可完整查看底部卡片；移动端抽屉改为 `100%` 满宽并放大 SVG 坐标轴字号。
+- **优化桌面抽屉比例与宽屏切换**：默认采用 `min(94vw, clamp(680px, 61.8vw, 1040px))`（1280–1536 笔记本保持 `0.618` 黄金比例，1080p/2K/4K 大屏封顶 `1040px` 防图表过度拉扁并保留背景上下文）；顶栏新增 `⤢` 宽屏切换按钮（`75vw`，上限 `1440px`，参考 Grafana `lg` 规范，偏好自动记忆）。
+- **修复真实 Monitor Hub 历史内存曲线显示 `0%`**：`/api/nodes/{id}/metrics` 历史桶省略 `mem_total` 时，自动回退读取顶层或 `/api/nodes` 缓存节点的总内存。
+- **修复未入账估算 `+0.0` 舍入显示**：将 `CDT 账期` 进度条显示阈值由 `0.01 GB` 调整为 `0.05 GB`，与一位小数格式一致。
+
+---
+
 ## v3.0.0（CDT Guard 品牌升级、双互动场景与 Monitor 探针双轨集成）
 
 ### 品牌升级与视觉统一

@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "cdt-guard"
-VERSION = "3.0.0"
+VERSION = "3.0.1"
 
 DATA_DIR = Path(os.environ.get("CDT_DATA_DIR", "./data")).resolve()
 _LEGACY_DB_PATH = DATA_DIR / "cdt-management.db"
