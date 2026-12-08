@@ -38,6 +38,7 @@ export type DnsTarget = {
   status: string
   running: boolean
   ip: string
+  ipv6?: string
   /** 换班组 / 均衡组专用：此刻当班那台叫什么 */
   duty?: string
 }
@@ -45,6 +46,7 @@ export type DnsTarget = {
 /** 一条域名记录 + 它绑给了谁 + 上次同步结果 */
 export type DnsRecord = {
   record: string
+  record_type?: 'A' | 'AAAA'
   target: DnsTarget | null
   last_ip: string
   last_status: string
@@ -58,6 +60,7 @@ export type DnsState = {
   enabled: boolean
   provider: string
   configured: boolean
+  auto_create?: boolean
   ttl: string
   proxied: boolean
   records: DnsRecord[]
@@ -78,9 +81,12 @@ export type Server = {
   instance_status: string
   /** 实例设置里选的停机模式：StopCharging 节省停机 / Stop 普通停机 */
   stop_mode: StopMode
+  /** 是否默认强制停机（ForceStop=true） */
+  force_stop?: boolean
   /** 阿里云返回的真实停机模式（选了节省停机但规格不支持时会是 KeepCharging） */
   stopped_mode: string
   public_ip: string
+  public_ipv6?: string
   traffic_checked_at: number
   status_checked_at: number
   secret_configured: boolean
@@ -257,6 +263,12 @@ export type Settings = {
   skin: SkinMode
   timezone: string
   traffic_threshold_pct: string
+  traffic_warn_pct?: string
+  force_stop_on_limit?: boolean
+  balance_warn_cny?: string
+  balance_warn_usd?: string
+  cost_warn_cny?: string
+  cost_warn_usd?: string
   reconcile_interval: string
   reconcile_offset: string
   billing_enabled: boolean
@@ -272,6 +284,7 @@ export type Settings = {
   notify_on_limit_stop: boolean
   notify_on_error: boolean
   notify_on_keepalive: boolean
+  notify_on_warn?: boolean
   ddns: {
     enabled: boolean
     provider: string
@@ -279,6 +292,9 @@ export type Settings = {
     cf_token_configured: boolean
     cf_email: string
     cf_key_configured: boolean
+    ali_ak?: string
+    ali_sk_configured?: boolean
+    auto_create?: boolean
     zone_id: string
     record: string
     records: string[]
@@ -292,6 +308,7 @@ export type Settings = {
     token_configured: boolean
     chat_id: string
     proxy: string
+    api_base?: string
   }
   email: {
     enabled: boolean
@@ -314,6 +331,16 @@ export type Settings = {
   dry_run: boolean
   repo?: string
   version?: string
+}
+
+export type ApiTokenItem = {
+  id: number
+  name: string
+  prefix: string
+  scope: 'readonly' | 'admin'
+  created_at: number
+  last_used_at: number
+  token?: string
 }
 
 export type InitStatus = {

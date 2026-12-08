@@ -1,6 +1,6 @@
 services:
   cdt-management:
-    image: ghcr.io/beacherz/cdt-management:latest
+    image: ghcr.io/tumara411/cdt-management:latest
     container_name: cdt-management
     restart: unless-stopped
     init: true
@@ -9,6 +9,10 @@ services:
     environment:
       TZ: Asia/Shanghai
       CDT_DATA_DIR: /data
+      # 并发巡检线程数（默认 6，按实例数量可调整 1-16）
+      # CDT_REFRESH_WORKERS: 6
+      # Cookie Secure 标志：auto（自动识别 HTTPS 反代）/ 1 / 0
+      # CDT_SECURE_COOKIE: auto
       # 容器会自己把 /data 的属主调成 10001:10001，一般不用管。
       # 如果宿主机目录属于别的用户（NAS、家目录部署），填上这两行即可，
       # 容器就按该身份运行，不需要 sudo chown：

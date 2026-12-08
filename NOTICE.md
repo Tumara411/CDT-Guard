@@ -1,6 +1,6 @@
 # 致谢与来源说明
 
-本项目（CDT-Management）是独立实现。
+本仓库基于 [**BeacherZ/cdt-management**](https://github.com/BeacherZ/cdt-management)（MIT）进行深度功能与工程优化。
 
 ## 安装脚本
 

@@ -992,6 +992,77 @@ def daily_report(servers: list[dict[str, Any]], timestamp: str) -> notify.Messag
     )
 
 
+def traffic_warn(server: dict[str, Any], warn_pct: float) -> notify.Message:
+    """⚠️ 流量预警：用量已达到超限阈值的 warn_pct%，尚未触发停机。"""
+    used = _used(server)
+    threshold = float(server.get("threshold_gb") or 0)
+    pct_now = (used / threshold * 100.0) if threshold > 0 else 0.0
+    return _titled(
+        "traffic_warn",
+        "⚠️",
+        f"CDT 流量预警报告（{_label(server)}）",
+        "\n".join(
+            [
+                f"当月流量已达停机阈值的 <b>{pct_now:.1f}%</b>（预警线 {warn_pct:g}%），请注意余量。",
+                "",
+                f"🖥 {_label(server)}",
+                f"┃ 📦 实例：<code>{_instance(server)}</code>",
+                f"┃ 🌐 ＩＰ：{_ip(server)}",
+                f"┃ 📍 地域：{_region(server)}",
+                f"┃ 📈 已用：{used:.2f} GB（停机阈值 {threshold:g} GB）",
+                f"┃ {_state_icon(server)} 状态：{_status(server)}",
+                SEP,
+            ]
+        ),
+    )
+
+
+def balance_warn(
+    server: dict[str, Any], balance: float, currency: str, threshold: float
+) -> notify.Message:
+    """⚠️ 低余额预警。"""
+    return _titled(
+        "balance_warn",
+        "⚠️",
+        f"CDT 低余额预警报告（{_label(server)}）",
+        "\n".join(
+            [
+                f"账号可用余额已低于预警线（当前 {_money(balance, currency)} &lt; {_money(threshold, currency)}），请及时充值以免实例欠费停机。",
+                "",
+                f"🖥 {_label(server)}",
+                f"┃ 📦 实例：<code>{_instance(server)}</code>",
+                f"┃ 📍 地域：{_region(server)}",
+                f"┃ 💳 余额：{_money(balance, currency)}",
+                f"┃ 💰 本月费用：{_money(server.get('monthly_cost'), currency)}",
+                SEP,
+            ]
+        ),
+    )
+
+
+def cost_warn(
+    server: dict[str, Any], cost: float, currency: str, threshold: float, cycle: str
+) -> notify.Message:
+    """⚠️ 月账单预算预警。"""
+    return _titled(
+        "cost_warn",
+        "⚠️",
+        f"CDT 账单预算预警报告（{_label(server)}）",
+        "\n".join(
+            [
+                f"账期 {cycle} 实例费用已达到预算预警线（当前 {_money(cost, currency)} ≥ {_money(threshold, currency)}）。",
+                "",
+                f"🖥 {_label(server)}",
+                f"┃ 📦 实例：<code>{_instance(server)}</code>",
+                f"┃ 📍 地域：{_region(server)}",
+                f"┃ 💰 本月费用：{_money(cost, currency)}",
+                f"┃ 💳 余额：{_money(server.get('balance_amount'), currency)}",
+                SEP,
+            ]
+        ),
+    )
+
+
 def shift_period(
     slot_name: str,
     start: str,

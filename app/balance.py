@@ -277,23 +277,24 @@ def reconcile_all(config: dict[str, str] | None = None, now: float | None = None
     config = config or repo.get_settings()
     now = float(now if now is not None else time.time())
     out: list[dict[str, Any]] = []
-    for group in repo.list_balance_groups():
-        if not group.get("enabled"):
-            continue
-        try:
-            with _lock:
-                result = _reconcile(group, config, now)
-            if result:
-                out.append(result)
-        except Exception as exc:  # noqa: BLE001 - 一组出错不能拖垮其他组和巡检
-            log.exception("流量均衡组对账失败 group=%s", group.get("id"))
-            # 不要把 phase 改成 error：这个字段没有「自动恢复」的路径，写进去就一直
-            # 显示「切换异常」，之后哪怕轮换恢复正常也不会消失。in-flight 的切换
-            # 保留原阶段，下一轮（加速通道 10 秒）继续推进，超时逻辑自己会兜底；
-            # 出错原因只记进 note（脱敏后），界面能看见，但不影响状态机。
-            repo.upsert_balance_state(
-                int(group["id"]), note=f"对账失败：{shift._brief_exc(exc)}"[:200]
-            )
+    with aliyun.reconcile_cache():
+        for group in repo.list_balance_groups():
+            if not group.get("enabled"):
+                continue
+            try:
+                with _lock:
+                    result = _reconcile(group, config, now)
+                if result:
+                    out.append(result)
+            except Exception as exc:  # noqa: BLE001 - 一组出错不能拖垮其他组和巡检
+                log.exception("流量均衡组对账失败 group=%s", group.get("id"))
+                # 不要把 phase 改成 error：这个字段没有「自动恢复」的路径，写进去就一直
+                # 显示「切换异常」，之后哪怕轮换恢复正常也不会消失。in-flight 的切换
+                # 保留原阶段，下一轮（加速通道 10 秒）继续推进，超时逻辑自己会兜底；
+                # 出错原因只记进 note（脱敏后），界面能看见，但不影响状态机。
+                repo.upsert_balance_state(
+                    int(group["id"]), note=f"对账失败：{shift._brief_exc(exc)}"[:200]
+                )
     return out
 
 
@@ -494,11 +495,14 @@ def _reconcile(
         #    以前的实现只在下一次评估点才动，评估周期是 24 小时的组等于整天空着。
         return _begin(group, state, rows, config, now, duty, "restart")
 
-    # ③ 到评估点：读所有成员，比较差值
+    # ③ 到评估点：并行读所有非当班成员，比较差值
     if now >= float(state.get("next_eval_at") or 0):
-        for row in rows:
-            if int(row["id"]) != int(duty["id"]):
-                shift._refresh(row, with_traffic=not fast)
+        non_duty = [row for row in rows if int(row["id"]) != int(duty["id"])]
+        errs = shift.parallel_refresh(non_duty, with_traffic=not fast)
+        for row in non_duty:
+            exc = errs.get(int(row["id"]))
+            if exc is not None:
+                raise exc
         # 评估点只做两件事：读全员的真实流量、比当班与最少者的差值。
         # 不对待机成员做「按设置摆正」——「下班后停机」说的是它**被换下来之后**
         # 怎么处理，不是让系统每个评估点去纠正一台本来就在待机的机器。
@@ -1157,7 +1161,7 @@ def _breaker(
             continue
         try:
             copy = dict(row)
-            mode = shift.stop_server_by_pref(copy)
+            mode = shift.stop_server_by_pref(copy, urgent=True)
             # 这里只记「请求生效的模式」，状态要用回读值 —— 见下面的刷新。
             copy["stopped_mode"] = mode or copy.get("stopped_mode") or ""
             stopped.append(copy)
@@ -1292,7 +1296,7 @@ def _stop_duty(
     mode = ""
     if not shift._is_stopped_any_mode(duty):
         try:
-            mode = shift.stop_server_by_pref(dict(duty))
+            mode = shift.stop_server_by_pref(dict(duty), urgent=True)
         except Exception as exc:  # noqa: BLE001 - exhausted 期间会按间隔补停，见 _retry_stop_held
             log.warning("流量均衡超限停机失败 group=%s server=%s: %s", group_id, duty.get("id"), exc)
             mode = ""
@@ -1365,7 +1369,7 @@ def _stop_member(
     group_id = int(group["id"])
     mode = ""
     try:
-        mode = shift.stop_server_by_pref(dict(row))
+        mode = shift.stop_server_by_pref(dict(row), urgent=True)
     except Exception as exc:  # noqa: BLE001
         log.warning(
             "流量均衡停机失败 group=%s server=%s: %s",

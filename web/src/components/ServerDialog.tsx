@@ -3,7 +3,7 @@ import { Globe2, KeyRound, MapPin, Server, TriangleAlert } from 'lucide-react'
 import { post } from '../api'
 import { DEFAULT_REGION, GROUP_ORDER, poolOf, regionsFor } from '../regions'
 import type { Server as ServerType, SiteType, StopMode } from '../types'
-import { Modal, Segmented } from './ui'
+import { Modal, Segmented, Switch } from './ui'
 import ConfirmDialog from './ConfirmDialog'
 
 const SITE_OPTIONS: { value: SiteType; label: string }[] = [
@@ -58,6 +58,7 @@ export default function ServerDialog({
       initialQuota,
     ),
     stop_mode: (server?.stop_mode ?? 'StopCharging') as StopMode,
+    force_stop: Boolean(server?.force_stop),
     remark: server?.remark ?? '',
   }))
   const [error, setError] = useState('')
@@ -348,6 +349,13 @@ export default function ServerDialog({
           本地盘 / 包年包月 / GPU 等规格不支持节省停机，会自动退化为普通停机。
         </div>
       </div>
+
+      <Switch
+        label="默认强制停机（ForceStop）"
+        hint="开启后每次停机直接强制断电，响应更快且不会因系统卡死超时；未开启时仅在流量超限/全局熔断时自动强制停机（可在「设置 → 常规设置」调整）。"
+        checked={form.force_stop}
+        onChange={(value) => update('force_stop', value)}
+      />
 
       <div className="field">
         <label htmlFor="remark">备注</label>

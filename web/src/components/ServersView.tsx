@@ -18,7 +18,9 @@ import {
   Scale,
   Server as ServerIcon,
   Trash2,
+  Upload,
 } from 'lucide-react'
+import { post } from '../api'
 import { regionLabel } from '../regions'
 import {
   ownerActionHint,
@@ -35,6 +37,7 @@ import {
   Badge,
   Empty,
   Meter,
+  Modal,
   OwnerIcon,
   money,
   statusLabel,
@@ -81,6 +84,7 @@ type Props = {
   busyId: number | null
   billingId: number | null
   onAdd: () => void
+  onBatchDone?: (message: string) => void
   onEdit: (server: Server) => void
   onDelete: (server: Server) => void
   onRefresh: (server: Server) => void
@@ -130,6 +134,7 @@ export default function ServersView({
   busyId,
   billingId,
   onAdd,
+  onBatchDone,
   onEdit,
   onDelete,
   onRefresh,
@@ -144,6 +149,37 @@ export default function ServersView({
   // 拖拽排序：记录当前被拖的 id 与悬停目标 id，用于视觉反馈与松手换位
   const [dragId, setDragId] = useState<number | null>(null)
   const [overId, setOverId] = useState<number | null>(null)
+  const [batchOpen, setBatchOpen] = useState(false)
+  const [batchText, setBatchText] = useState('')
+  const [batchBusy, setBatchBusy] = useState(false)
+  const [batchResult, setBatchResult] = useState<{
+    created: { row: number; label: string }[]
+    errors: { row: number; label: string; error: string }[]
+  } | null>(null)
+  const [batchErr, setBatchErr] = useState('')
+
+  async function runBatchImport() {
+    const raw = batchText.trim()
+    if (!raw) return
+    setBatchBusy(true)
+    setBatchErr('')
+    setBatchResult(null)
+    try {
+      const payload = raw.startsWith('[') ? { items: JSON.parse(raw) } : { csv: raw }
+      const res = await post<{
+        created: { row: number; label: string }[]
+        errors: { row: number; label: string; error: string }[]
+      }>('/api/v1/servers/batch', payload)
+      setBatchResult(res)
+      if (res.created.length > 0) {
+        onBatchDone?.(`批量导入完成：成功 ${res.created.length} 台${res.errors.length ? `，失败 ${res.errors.length} 台` : ''}`)
+      }
+    } catch (err) {
+      setBatchErr(err instanceof Error ? err.message : '导入失败，请检查 CSV 或 JSON 格式')
+    } finally {
+      setBatchBusy(false)
+    }
+  }
 
   const ownerOf = (server: Server): Managed | null => owners.get(server.id) ?? server.managed ?? null
 
@@ -224,6 +260,16 @@ export default function ServersView({
               </button>
             </div>
           )}
+          <button
+            className="btn"
+            onClick={() => {
+              setBatchErr('')
+              setBatchResult(null)
+              setBatchOpen(true)
+            }}
+          >
+            <Upload size={14} /> 批量导入
+          </button>
           <button className="btn primary" onClick={onAdd}>
             <Plus size={14} /> 添加实例
           </button>
@@ -442,6 +488,75 @@ export default function ServersView({
             )
           })}
         </div>
+      )}
+
+      {batchOpen && (
+        <Modal
+          title="批量导入实例（CSV / JSON）"
+          icon={<Upload size={16} style={{ color: 'var(--accent)' }} />}
+          onClose={() => setBatchOpen(false)}
+          footer={
+            <>
+              <span className="foot-note">支持首行表头 CSV 或 JSON 数组（单次最多 200 台）</span>
+              <span className="spacer" />
+              <button className="btn" onClick={() => setBatchOpen(false)}>
+                关闭
+              </button>
+              <button
+                className="btn primary"
+                onClick={() => void runBatchImport()}
+                disabled={batchBusy || !batchText.trim()}
+              >
+                {batchBusy ? <LoaderCircle size={14} className="spin" /> : <Upload size={14} />}
+                开始导入
+              </button>
+            </>
+          }
+        >
+          <div className="field">
+            <label htmlFor="batchInput">粘贴 CSV 或 JSON 数据</label>
+            <textarea
+              id="batchInput"
+              className="textarea mono"
+              style={{ minHeight: 160 }}
+              value={batchText}
+              onChange={(e) => setBatchText(e.target.value)}
+              placeholder={
+                'label,access_key_id,access_key_secret,region_id,instance_id,site,quota_gb,threshold_gb\n香港-01,LTAI5t...,Secret...,cn-hongkong,i-j6c...,china,200,180'
+              }
+            />
+            <div className="hint">
+              支持列：<code>label</code>、<code>access_key_id</code>（或 <code>ak</code>）、
+              <code>access_key_secret</code>（或 <code>sk</code>）、<code>region_id</code>、
+              <code>instance_id</code>、可选 <code>site</code> / <code>quota_gb</code> /{' '}
+              <code>threshold_gb</code> / <code>stop_mode</code> / <code>force_stop</code> /{' '}
+              <code>remark</code>。
+            </div>
+          </div>
+          {batchErr && (
+            <div className="auth-error">
+              <AlertTriangle size={14} />
+              {batchErr}
+            </div>
+          )}
+          {batchResult && (
+            <div className="field">
+              <div className="hint" style={{ color: 'var(--ink)' }}>
+                导入结果：成功 <b>{batchResult.created.length}</b> 台，失败{' '}
+                <b>{batchResult.errors.length}</b> 台
+              </div>
+              {batchResult.errors.length > 0 && (
+                <div className="auth-error" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
+                  {batchResult.errors.slice(0, 10).map((item) => (
+                    <div key={`${item.row}-${item.label}`}>
+                      第 {item.row} 行（{item.label}）：{item.error}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </Modal>
       )}
     </>
   )

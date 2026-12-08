@@ -18,6 +18,7 @@ SENSITIVE_SETTINGS = {
     "admin_password",
     "ddns_cf_token",
     "ddns_cf_key",
+    "ddns_ali_sk",
     "notify_tg_token",
     "notify_mail_password",
     "notify_wh_headers",
@@ -172,13 +173,84 @@ def is_session_revoked(token_id: str) -> bool:
 
 
 # --------------------------------------------------------------------------
+# 外部 API Token（Bearer Token：只读 / 管理）
+# --------------------------------------------------------------------------
+
+API_TOKEN_SCOPES = ("readonly", "admin")
+
+
+def _token_hash(raw: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def create_api_token(name: str, scope: str = "readonly") -> dict[str, Any]:
+    """创建外部 API Token，明文仅此一次返回；库内只存 SHA-256 哈希。"""
+    import secrets as _secrets
+
+    clean_name = str(name or "").strip()[:48]
+    if not clean_name:
+        raise ValueError("Token 名称不能为空")
+    clean_scope = str(scope or "readonly").strip().lower()
+    if clean_scope not in API_TOKEN_SCOPES:
+        raise ValueError("权限范围只能是 readonly 或 admin")
+    raw = "cdt_" + _secrets.token_urlsafe(32)
+    prefix = raw[:12] + "…"
+    now = int(time.time())
+    token_id = db.insert(
+        "INSERT INTO api_tokens(name, token_hash, prefix, scope, created_at) VALUES(?,?,?,?,?)",
+        (clean_name, _token_hash(raw), prefix, clean_scope, now),
+    )
+    return {
+        "id": token_id,
+        "name": clean_name,
+        "prefix": prefix,
+        "scope": clean_scope,
+        "token": raw,
+        "created_at": now,
+        "last_used_at": 0,
+    }
+
+
+def list_api_tokens() -> list[dict[str, Any]]:
+    rows = db.query(
+        "SELECT id, name, prefix, scope, created_at, last_used_at FROM api_tokens ORDER BY id DESC"
+    )
+    return [dict(row) for row in rows]
+
+
+def delete_api_token(token_id: int) -> bool:
+    cur = db.execute("DELETE FROM api_tokens WHERE id=?", (int(token_id),))
+    return cur.rowcount > 0
+
+
+def lookup_api_token(raw: str) -> dict[str, Any] | None:
+    if not raw or not raw.startswith("cdt_"):
+        return None
+    row = db.query_one(
+        "SELECT id, name, prefix, scope, created_at, last_used_at FROM api_tokens WHERE token_hash=?",
+        (_token_hash(raw),),
+    )
+    if row is None:
+        return None
+    item = dict(row)
+    now = int(time.time())
+    # 节流更新 last_used_at（每 60 秒最多写一次，避免高频轮询造成 SQLite 写放大）
+    if now - int(item.get("last_used_at") or 0) >= 60:
+        db.execute("UPDATE api_tokens SET last_used_at=? WHERE id=?", (now, int(item["id"])))
+        item["last_used_at"] = now
+    return item
+
+
+# --------------------------------------------------------------------------
 # servers
 # --------------------------------------------------------------------------
 
 SERVER_COLUMNS = (
     "id, label, access_key_id, access_key_secret, region_id, site, instance_id, "
-    "quota_gb, threshold_gb, remark, traffic_used, instance_status, stop_mode, stopped_mode, "
-    "public_ip, traffic_checked_at, status_checked_at, monthly_cost, balance_amount, "
+    "quota_gb, threshold_gb, remark, traffic_used, instance_status, stop_mode, force_stop, stopped_mode, "
+    "public_ip, public_ipv6, traffic_checked_at, status_checked_at, monthly_cost, balance_amount, "
     "billing_currency, billing_cycle, billing_updated_at, billing_error, created_at, sort_order"
 )
 
@@ -205,6 +277,8 @@ def _server_row(row: Any, decrypt_secret: bool = False) -> dict[str, Any]:
     item = dict(row)
     item["site"] = normalize_site(item.get("site"))
     item["stop_mode"] = normalize_stop_mode(item.get("stop_mode"))
+    item["force_stop"] = bool(item.get("force_stop"))
+    item["public_ipv6"] = str(item.get("public_ipv6") or "")
     secret = item.pop("access_key_secret", "") or ""
     item["secret_configured"] = bool(secret)
     if decrypt_secret:
@@ -293,7 +367,7 @@ def upsert_server(payload: dict[str, Any]) -> int:
     existing = (
         db.query_one(
             "SELECT access_key_id, access_key_secret, site, instance_id, stop_mode, "
-            "region_id, quota_gb, threshold_gb FROM servers WHERE id=?",
+            "force_stop, region_id, quota_gb, threshold_gb FROM servers WHERE id=?",
             (server_id,),
         )
         if server_id
@@ -330,6 +404,12 @@ def upsert_server(payload: dict[str, Any]) -> int:
     stop_mode = (
         normalize_stop_mode(stop_mode_raw) if stop_mode_raw is not None else ""
     )
+    force_stop_raw = payload.get("force_stop")
+    force_stop = (
+        (1 if bool(force_stop_raw) else 0)
+        if force_stop_raw is not None
+        else (int(existing["force_stop"] or 0) if existing is not None else 0)
+    )
 
     if not region:
         raise ValueError("地域不能为空")
@@ -360,7 +440,7 @@ def upsert_server(payload: dict[str, Any]) -> int:
         )
         db.execute(
             "UPDATE servers SET label=?, access_key_id=?, access_key_secret=?, region_id=?, "
-            "site=?, instance_id=?, quota_gb=?, threshold_gb=?, remark=?, stop_mode=?"
+            "site=?, instance_id=?, quota_gb=?, threshold_gb=?, remark=?, stop_mode=?, force_stop=?"
             + reset_billing
             + " WHERE id=?",
             (
@@ -374,6 +454,7 @@ def upsert_server(payload: dict[str, Any]) -> int:
                 threshold,
                 remark,
                 stop_mode,
+                force_stop,
                 server_id,
             ),
         )
@@ -385,7 +466,7 @@ def upsert_server(payload: dict[str, Any]) -> int:
         raise ValueError("新建服务器必须填写 AccessKey Secret")
     return db.insert(
         "INSERT INTO servers(label, access_key_id, access_key_secret, region_id, site, instance_id, "
-        "quota_gb, threshold_gb, remark, stop_mode, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        "quota_gb, threshold_gb, remark, stop_mode, force_stop, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             label or ak[-6:],
             ak,
@@ -397,6 +478,7 @@ def upsert_server(payload: dict[str, Any]) -> int:
             threshold,
             remark,
             stop_mode or DEFAULT_STOP_MODE,
+            force_stop,
             int(time.time()),
         ),
     )
@@ -515,6 +597,7 @@ def update_server_runtime(
     status: str | None = None,
     stopped_mode: str | None = None,
     public_ip: str | None = None,
+    public_ipv6: str | None = None,
     region_id: str | None = None,
 ) -> None:
     now = int(time.time())
@@ -533,7 +616,7 @@ def update_server_runtime(
         elif status.startswith("Stop") or "Releas" in status:
             # 停机/释放后公网 IP 确实没了，清掉才对
             db.execute(
-                "UPDATE servers SET instance_status=?, stopped_mode=?, public_ip='', "
+                "UPDATE servers SET instance_status=?, stopped_mode=?, public_ip='', public_ipv6='', "
                 "status_checked_at=? WHERE id=?",
                 (status, stopped_mode or "", now, server_id),
             )
@@ -545,6 +628,11 @@ def update_server_runtime(
                 "UPDATE servers SET instance_status=?, stopped_mode=?, "
                 "status_checked_at=? WHERE id=?",
                 (status, stopped_mode or "", now, server_id),
+            )
+        if public_ipv6 and not (status.startswith("Stop") or "Releas" in status):
+            db.execute(
+                "UPDATE servers SET public_ipv6=? WHERE id=?",
+                (public_ipv6, server_id),
             )
     if region_id:
         # 从 ECS DescribeInstances 返回值动态回填真实地域，避免手工填错/漏填。
@@ -782,13 +870,22 @@ def get_dns_record(record: str) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
-def ensure_dns_record(record: str) -> None:
+def ensure_dns_record(record: str, record_type: str = "A") -> None:
     """登记一条记录名。已存在时什么都不改，绑定与状态都保留。"""
     now = int(time.time())
+    rtype = "AAAA" if str(record_type or "A").upper() == "AAAA" else "A"
     db.execute(
-        "INSERT INTO dns_records(record, updated_at) VALUES(?, ?) "
+        "INSERT INTO dns_records(record, record_type, updated_at) VALUES(?, ?, ?) "
         "ON CONFLICT(record) DO NOTHING",
-        (record, now),
+        (record, rtype, now),
+    )
+
+
+def set_dns_record_type(record: str, record_type: str) -> None:
+    rtype = "AAAA" if str(record_type or "A").upper() == "AAAA" else "A"
+    db.execute(
+        "UPDATE dns_records SET record_type=?, last_ip='', last_status='', last_at=0, updated_at=? WHERE record=?",
+        (rtype, int(time.time()), record),
     )
 
 

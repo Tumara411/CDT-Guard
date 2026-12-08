@@ -126,7 +126,7 @@ def _editable_records(config: dict[str, str]) -> list[str]:
     return ddns.records(config)
 
 
-def add_record(name: str, config: dict[str, str]) -> str:
+def add_record(name: str, config: dict[str, str], record_type: str = "A") -> str:
     name = normalize(name)
     if not name:
         raise ValueError("域名不能为空")
@@ -145,7 +145,7 @@ def add_record(name: str, config: dict[str, str]) -> str:
             "ddns_record": names[0] if names else "",
         }
     )
-    repo.ensure_dns_record(name)
+    repo.ensure_dns_record(name, record_type=record_type)
     return name
 
 
@@ -210,6 +210,7 @@ def target_info(
             "status": server.get("instance_status") or "Unknown",
             "running": (server.get("instance_status") == "Running"),
             "ip": (server.get("public_ip") or "").strip(),
+            "ipv6": (server.get("public_ipv6") or "").strip(),
         }
 
     if kind == TARGET_GROUP:
@@ -224,6 +225,7 @@ def target_info(
             "status": (runner or {}).get("instance_status") or "Unknown",
             "running": bool(runner) and runner.get("instance_status") == "Running",
             "ip": ((runner or {}).get("public_ip") or "").strip(),
+            "ipv6": ((runner or {}).get("public_ipv6") or "").strip(),
             "duty": (runner or {}).get("label") or "",
         }
 
@@ -240,16 +242,21 @@ def target_info(
             "status": (runner or {}).get("instance_status") or "Unknown",
             "running": bool(runner) and runner.get("instance_status") == "Running",
             "ip": ((runner or {}).get("public_ip") or "").strip(),
+            "ipv6": ((runner or {}).get("public_ipv6") or "").strip(),
             "duty": (runner or {}).get("label") or "",
         }
 
     return None
 
 
-def desired_ip(target: dict[str, Any] | None) -> str:
-    """这个目标现在该被解析到哪个 IP。没在跑就不该动解析，返回空串。"""
+def desired_ip(target: dict[str, Any] | None, record_type: str = "A") -> str:
+    """这个目标现在该被解析到哪个 IP（A 取 IPv4，AAAA 取 IPv6）。没在跑返回空串。"""
     if not target or not target.get("running"):
         return ""
+    rtype = ddns.normalize_record_type(record_type)
+    if rtype == "AAAA":
+        ip6 = str(target.get("ipv6") or "").strip()
+        return ip6 if ddns.is_public_ipv6(ip6) else ""
     ip = str(target.get("ip") or "").strip()
     return ip if ddns.is_public_ipv4(ip) else ""
 
@@ -273,7 +280,8 @@ def is_success(text: str) -> bool:
 def state_of(row: dict[str, Any], target: dict[str, Any] | None) -> str:
     if target is None:
         return STATE_UNBOUND
-    live = desired_ip(target)
+    rtype = ddns.normalize_record_type(row.get("record_type"))
+    live = desired_ip(target, rtype)
     if not live:
         # 「在跑但公网 IP 还没拿到」（EIP 还没绑上 / 刚启动）跟「没在跑」是两件事：
         # 以前都判成 idle，界面写「目标未运行」，人看着像机器挂了，实际马上就绪。
@@ -316,10 +324,13 @@ def sync_record(
     if row is None:
         return ddns.DDNSResult(STATUS_UNBOUND, f"{record} 不在记录名列表里")
 
+    rtype = ddns.normalize_record_type(row.get("record_type"))
+    # 如果调用方传入的是 IPv4（例如换班结算传当班 public_ip），但本记录是 AAAA，
+    # 自动从绑定目标读取对应的 IPv6 地址，避免把 IPv4 误写入 AAAA 记录。
+    if ip is not None and ip and rtype == "AAAA" and not ddns.is_public_ipv6(ip):
+        ip = None
+
     if ip is not None and not ip:
-        # 调用方明确给了空 IP（实例刚起、EIP 还没分配）：这一轮不同步，也**不要**
-        # 按失败把 last_status 覆盖成「IP 无效」——上次的「✅ 已同步」还要留着，
-        # 下一轮拿到真实 IP 再改。以前空串会一路走到 ddns.sync，界面开始报假异常。
         return ddns.DDNSResult(STATUS_NO_IP, "实例还没有可用的公网 IP", ip="")
 
     if ip is None:
@@ -327,11 +338,12 @@ def sync_record(
         if target is None:
             repo.set_dns_state(record, row.get("last_ip") or "", STATUS_UNBOUND)
             return ddns.DDNSResult(STATUS_UNBOUND, f"{record} 还没绑定", ip="")
-        ip = desired_ip(target)
+        ip = desired_ip(target, rtype)
         if not ip:
             status = STATUS_NO_IP if target.get("running") else STATUS_IDLE
             repo.set_dns_state(record, row.get("last_ip") or "", status)
-            return ddns.DDNSResult(status, f"{target.get('label')} 没有可用的公网 IP", ip="")
+            ip_label = "公网 IPv6" if rtype == "AAAA" else "公网 IP"
+            return ddns.DDNSResult(status, f"{target.get('label')} 没有可用的{ip_label}", ip="")
 
     # 每条记录自己的「上次同步到哪」，不能借用全局那一个，否则会互相覆盖
     scoped = {
@@ -339,7 +351,10 @@ def sync_record(
         "ddns_last_ip": row.get("last_ip") or "",
         "ddns_last_status": row.get("last_status") or "",
     }
-    result = ddns.sync(ip, scoped, force=force, record=record, verify=verify)
+    if rtype != "A":
+        result = ddns.sync(ip, scoped, force=force, record=record, verify=verify, record_type=rtype)
+    else:
+        result = ddns.sync(ip, scoped, force=force, record=record, verify=verify)
     if result.status in (ddns.STATUS_SYNCED, ddns.STATUS_UNCHANGED):
         # IP 和状态都没变就别写库。last_at 的语义是「上次真正同步的时间」，
         # 不是「上次检查的时间」：换班引擎每轮结算都会来问一次（IP 未变时
@@ -568,7 +583,8 @@ def reconcile(config: dict[str, str], force: bool = False) -> list[dict[str, Any
         target = target_info(kind, int(row.get("target_id") or 0), servers, now_ts)
         if target is None:
             continue
-        live = desired_ip(target)
+        rtype = ddns.normalize_record_type(row.get("record_type"))
+        live = desired_ip(target, rtype)
         if not live:
             continue
         if not force and live == (row.get("last_ip") or "") and (row.get("last_status") or "").startswith("✅"):
@@ -694,24 +710,34 @@ def snapshot(config: dict[str, str], now_ts: float | None = None) -> dict[str, A
     records = []
     for row in repo.list_dns_records():
         record = str(row["record"])
+        rtype = ddns.normalize_record_type(row.get("record_type"))
         target = target_info(row.get("target_kind") or "", int(row.get("target_id") or 0), servers, now_ts)
         records.append(
             {
                 "record": record,
+                "record_type": rtype,
                 "target": target,
                 "last_ip": row.get("last_ip") or "",
                 "last_status": row.get("last_status") or "",
                 "last_at": int(row.get("last_at") or 0),
-                "desired_ip": desired_ip(target),
+                "desired_ip": desired_ip(target, rtype),
                 "state": state_of(row, target),
             }
         )
 
+    provider = (config.get("ddns_provider") or "cloudflare").strip().lower()
+    if provider in ("aliyun", "alidns"):
+        configured = bool(config.get("ddns_ali_ak") and config.get("ddns_ali_sk"))
+    else:
+        configured = bool(config.get("ddns_cf_token")) or bool(
+            config.get("ddns_cf_email") and config.get("ddns_cf_key")
+        )
+
     return {
         "enabled": config.get("ddns_enabled") == "1",
-        "provider": config.get("ddns_provider") or "cloudflare",
-        "configured": bool(config.get("ddns_cf_token"))
-        or bool(config.get("ddns_cf_email") and config.get("ddns_cf_key")),
+        "provider": provider,
+        "configured": configured,
+        "auto_create": config.get("ddns_auto_create") == "1",
         "ttl": config.get("ddns_ttl") or "60",
         "proxied": config.get("ddns_proxied") == "1",
         "records": records,

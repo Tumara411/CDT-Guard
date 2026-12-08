@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # CDT-Management 一键安装（内部走 docker run，不需要 docker compose 插件）
 #
-#   curl -fsSL https://raw.githubusercontent.com/BeacherZ/cdt-management/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/Tumara411/cdt-management/main/install.sh | bash
 #
 # 可覆盖的变量：
 #   PORT=18282            宿主机端口，默认 8282
 #   DIR=/srv/cdt          数据目录，默认 /opt/docker/cdt-management
 #   NO_DOCKER_INSTALL=1   没装 Docker 时不要自动装，直接报错退出
 #   FORCE=1               已是最新版本也强制重建容器
-#   IMAGE=...             自备镜像地址（默认 ghcr.io/beacherz/cdt-management:latest）
+#   IMAGE=...             自备镜像地址（默认 ghcr.io/tumara411/cdt-management:latest）
 #   UNINSTALL=1           卸载本项目（容器、镜像、数据目录一起删，要确认）
 #   UNINSTALL=docker      连 Docker 一起卸
 #
@@ -16,7 +16,7 @@
 # 非交互环境（没有终端）不询问，直接比对版本升级。
 set -euo pipefail
 
-IMAGE="${IMAGE:-ghcr.io/beacherz/cdt-management:latest}"
+IMAGE="${IMAGE:-ghcr.io/tumara411/cdt-management:latest}"
 NAME="cdt-management"
 PORT="${PORT:-8282}"
 DIR="${DIR:-/opt/docker/cdt-management}"

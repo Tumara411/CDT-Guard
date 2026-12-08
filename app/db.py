@@ -38,11 +38,14 @@ CREATE TABLE IF NOT EXISTS servers (
     -- 用户希望的停机模式：StopCharging（节省停机）/ Stop（普通停机）。
     -- 各模块下发停机指令时都读这个值，不再各自写死「节省停机」。
     stop_mode           TEXT    NOT NULL DEFAULT 'StopCharging',
+    -- 是否对这台实例默认启用强制停机（ForceStop=true）
+    force_stop          INTEGER NOT NULL DEFAULT 0,
     -- 上一次阿里云返回的**真实**停机模式（StopCharging / KeepCharging / Not-applicable）。
     -- 与上面那个偏好分开存：选了节省停机但规格不支持时，这里会是 KeepCharging，
     -- 事件与通知里的「已节省停机 / 已普通停机」必须按它写，否则账单照扣还在说省钱。
     stopped_mode        TEXT    NOT NULL DEFAULT '',
     public_ip           TEXT    NOT NULL DEFAULT '',
+    public_ipv6         TEXT    NOT NULL DEFAULT '',
     traffic_checked_at  INTEGER NOT NULL DEFAULT 0,
     status_checked_at   INTEGER NOT NULL DEFAULT 0,
     -- 费用快照（BSS 2017-12-14）：本月账单 / 账户余额。
@@ -150,6 +153,8 @@ CREATE TABLE IF NOT EXISTS shift_runs (
 -- 不再有「默认记录」兜底：谁都可能被绑上，多台机器抢同一个域名就是这么来的。
 CREATE TABLE IF NOT EXISTS dns_records (
     record      TEXT    PRIMARY KEY,
+    -- 记录类型：A（IPv4）或 AAAA（IPv6）
+    record_type TEXT    NOT NULL DEFAULT 'A',
     -- '' 未绑定 / 'server' 服务器（含单机保活）/ 'group' 换班组
     target_kind TEXT    NOT NULL DEFAULT '',
     target_id   INTEGER NOT NULL DEFAULT 0,
@@ -273,6 +278,17 @@ CREATE TABLE IF NOT EXISTS traffic_samples (
     status     TEXT    NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_samples_server_ts ON traffic_samples(server_id, ts DESC);
+
+-- 外部 API Token（只存 SHA-256 哈希，支持 readonly / admin 两种权限）
+CREATE TABLE IF NOT EXISTS api_tokens (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT    NOT NULL,
+    token_hash   TEXT    NOT NULL UNIQUE,
+    prefix       TEXT    NOT NULL DEFAULT '',
+    scope        TEXT    NOT NULL DEFAULT 'readonly',
+    created_at   INTEGER NOT NULL DEFAULT 0,
+    last_used_at INTEGER NOT NULL DEFAULT 0
+);
 """
 
 DEFAULTS: dict[str, str] = {
@@ -283,6 +299,15 @@ DEFAULTS: dict[str, str] = {
     "session_epoch": "0",
     "timezone": "Asia/Shanghai",
     "traffic_threshold_pct": "90",
+    # 流量提前预警比例（占超限阈值的 %，0 表示关闭，如填 85 表示达到阈值 85% 时预警）
+    "traffic_warn_pct": "0",
+    # 流量超限 / 全局熔断时自动启用 ForceStop=true 紧急强停，防止系统卡死继续跑流量
+    "force_stop_on_limit": "1",
+    # 余额与账单预警阈值（0 表示关闭）
+    "balance_warn_cny": "0",
+    "balance_warn_usd": "0",
+    "cost_warn_cny": "0",
+    "cost_warn_usd": "0",
     "reconcile_interval": str(settings.RECONCILE_INTERVAL),
     # 每轮巡检对齐到「每 N 秒网格」里的第几秒触发（0–59）。
     # 大量保活脚本默认都在第 0 秒打阿里云接口，错开几秒能少挤一点；
@@ -302,6 +327,7 @@ DEFAULTS: dict[str, str] = {
     "notify_on_limit_stop": "1",
     "notify_on_error": "1",
     "notify_on_keepalive": "1",
+    "notify_on_warn": "1",
     # DDNS
     "ddns_enabled": "0",
     "ddns_provider": "cloudflare",
@@ -310,6 +336,11 @@ DEFAULTS: dict[str, str] = {
     "ddns_cf_email": "",
     "ddns_cf_key": "",
     "ddns_zone_id": "",
+    # 阿里云 DNS（Alidns）凭据
+    "ddns_ali_ak": "",
+    "ddns_ali_sk": "",
+    # 记录不存在时是否自动创建（1=自动创建）
+    "ddns_auto_create": "0",
     # 多条记录存 JSON 数组，第一条是默认记录（单机保活用它）
     "ddns_records": "[]",
     "ddns_record": "",
@@ -323,6 +354,7 @@ DEFAULTS: dict[str, str] = {
     "notify_tg_token": "",
     "notify_tg_chat_id": "",
     "notify_tg_proxy": "",
+    "notify_tg_api_base": "",
     # 邮件
     "notify_mail_enabled": "0",
     "notify_mail_host": "",
@@ -371,6 +403,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
             "billing_error": "TEXT NOT NULL DEFAULT ''",
             "sort_order": "INTEGER NOT NULL DEFAULT 0",
             "stop_mode": "TEXT NOT NULL DEFAULT 'StopCharging'",
+            "force_stop": "INTEGER NOT NULL DEFAULT 0",
+            "public_ipv6": "TEXT NOT NULL DEFAULT ''",
         },
         "shift_members": {
             "slot_name": "TEXT NOT NULL DEFAULT ''",
@@ -410,6 +444,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         },
         "dns_records": {
             "sort_order": "INTEGER NOT NULL DEFAULT 0",
+            "record_type": "TEXT NOT NULL DEFAULT 'A'",
         },
         "flags": {
             "value": "INTEGER NOT NULL DEFAULT 0",

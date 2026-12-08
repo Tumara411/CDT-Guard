@@ -14,13 +14,14 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import logging
 import re
 import time
 from typing import Any
 
-from . import aliyun, messages, repo, settings
+from . import aliyun, messages, notify, repo, settings
 
 log = logging.getLogger("cdt-management.billing")
 
@@ -174,6 +175,14 @@ def refresh_server(server_id: int, *, force: bool = False) -> dict[str, Any] | N
         error=error_text,
     )
     _mark_transition(server, error_text, _bill_ttl(config))
+    if not error_text or balance is not None or cost is not None:
+        server_snap = {
+            **server,
+            "monthly_cost": cost if cost is not None else server.get("monthly_cost"),
+            "balance_amount": balance if balance is not None else server.get("balance_amount"),
+            "billing_currency": currency or server.get("billing_currency") or "",
+        }
+        _check_billing_warns(server_snap, config, cycle, balance, cost, currency)
     return {
         "monthly_cost": cost,
         "balance": balance,
@@ -223,6 +232,7 @@ def refresh_due(now_ts: float | None = None) -> int:
     refreshed = 0
     bill_ttl = _bill_ttl(config)
     current_cycle_name = current_cycle(config)
+    due_ids: list[int] = []
     for server in servers:
         if not server.get("secret_configured"):
             continue
@@ -234,13 +244,99 @@ def refresh_due(now_ts: float | None = None) -> int:
         # 一次账单 + 余额，TTL 形同不存在。
         if last and now - last < bill_ttl and cycle in ("", current_cycle_name):
             continue
-        try:
-            if refresh_server(int(server["id"])) is not None:
-                refreshed += 1
-        except Exception:  # noqa: BLE001
-            log.exception("刷新费用快照失败 server=%s", server.get("id"))
+        due_ids.append(int(server["id"]))
+
+    if len(due_ids) <= 1 or settings.REFRESH_WORKERS <= 1:
+        for sid in due_ids:
+            try:
+                if refresh_server(sid) is not None:
+                    refreshed += 1
+            except Exception:  # noqa: BLE001
+                log.exception("刷新费用快照失败 server=%s", sid)
+    else:
+        workers = min(settings.REFRESH_WORKERS, len(due_ids))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="cdt-billing") as pool:
+            futures = [(sid, pool.submit(refresh_server, sid)) for sid in due_ids]
+            for sid, fut in futures:
+                try:
+                    if fut.result() is not None:
+                        refreshed += 1
+                except Exception:  # noqa: BLE001
+                    log.exception("刷新费用快照失败 server=%s", sid)
     close_orphan_billing_errors({int(s["id"]) for s in servers})
     return refreshed
+
+
+def _warn_float(config: dict[str, str], key: str) -> float:
+    try:
+        val = float(config.get(key) or 0)
+        return val if val > 0 else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _check_billing_warns(
+    server: dict[str, Any],
+    config: dict[str, str],
+    cycle: str,
+    balance: float | None,
+    cost: float | None,
+    currency: str,
+) -> None:
+    """低余额预警（每日去重）+ 月账单预算预警（按账期去重）。"""
+    cur = str(currency or server.get("billing_currency") or "").strip().upper()
+    if cur not in ("CNY", "USD"):
+        return
+    server_id = int(server["id"])
+    label = str(server.get("label") or f"#{server_id}")
+    notify_warn = config.get("notify_on_warn", "1") == "1"
+
+    # 1) 低余额预警
+    bal_key = "balance_warn_cny" if cur == "CNY" else "balance_warn_usd"
+    bal_limit = _warn_float(config, bal_key)
+    if balance is not None and bal_limit > 0:
+        day = dt.datetime.now(_timezone(_tz_name())).strftime("%Y-%m-%d")
+        flag = f"balance_warn:{server_id}:{day}"
+        if float(balance) < bal_limit:
+            if not repo.get_flag(flag):
+                repo.set_flag(flag)
+                event_id = repo.add_event(
+                    "balance_warn",
+                    messages.ev("账号低余额预警", messages.obj_server(label)),
+                    f"可用余额 {messages._money(balance, cur)} 低于预警线 {messages._money(bal_limit, cur)}",
+                    level="warning",
+                    server_id=server_id,
+                )
+                if notify_warn:
+                    results = notify.send_all(
+                        config, messages.balance_warn(server, float(balance), cur, bal_limit)
+                    )
+                    notify.note_notify(event_id, results)
+        elif repo.get_flag(flag):
+            repo.clear_flag(flag)
+
+    # 2) 月账单预算预警
+    cost_key = "cost_warn_cny" if cur == "CNY" else "cost_warn_usd"
+    cost_limit = _warn_float(config, cost_key)
+    if cost is not None and cost_limit > 0 and cycle:
+        flag = f"cost_warn:{server_id}:{cycle}"
+        if float(cost) >= cost_limit:
+            if not repo.get_flag(flag):
+                repo.set_flag(flag)
+                event_id = repo.add_event(
+                    "cost_warn",
+                    messages.ev("月账单预算预警", messages.obj_server(label)),
+                    f"{cycle} 账期费用 {messages._money(cost, cur)} 达到预警线 {messages._money(cost_limit, cur)}",
+                    level="warning",
+                    server_id=server_id,
+                )
+                if notify_warn:
+                    results = notify.send_all(
+                        config, messages.cost_warn(server, float(cost), cur, cost_limit, cycle)
+                    )
+                    notify.note_notify(event_id, results)
+        elif repo.get_flag(flag):
+            repo.clear_flag(flag)
 
 
 def _billing_error(server: dict[str, Any], error_text: str, ttl: int) -> None:

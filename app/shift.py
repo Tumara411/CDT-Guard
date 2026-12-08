@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import calendar
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import json
 import logging
@@ -776,69 +777,76 @@ class Engine:
             # 否则手动点「立即对账」时接口会说「已触发」，实际什么都没发生。
             return None
         try:
-            config = repo.get_settings()
-            now = dt.datetime.now(_timezone(config.get("timezone") or "Asia/Shanghai"))
-            now_ts = now.timestamp()
-
-            grouped = self._grouped_server_ids()
-            keepalive_ids = repo.keepalive_server_ids()
-            results: list[dict[str, Any]] = []
-
-            try:
-                results.extend(self.reconcile_keepalives(config, now, grouped))
-            except Exception as exc:  # noqa: BLE001
-                log.exception("单机保活对账失败")
-                repo.add_event(
-                    "error", messages.ev("单机保活同步异常"), aliyun.brief_error(exc), level="error"
-                )
-
-            try:
-                results.extend(
-                    self.reconcile_idle_limits(config, now, grouped, keepalive_ids)
-                )
-            except Exception as exc:  # noqa: BLE001
-                log.exception("闲散机器超限对账失败")
-                repo.add_event(
-                    "error", messages.ev("闲散超限检查异常"), aliyun.brief_error(exc), level="error"
-                )
-
-            for group in repo.list_groups():
-                group_id = int(group["id"])
-                # 按组互斥：加速通道正好在推进这一组（刚下发过指令、等状态到位）时
-                # 跳过它。只跳过这一组 —— 保活、闲散、其他组照常跑，日常巡检的
-                # 周期参数一秒不变。抢不到锁说明这一组正在被推进，本来就不会漏。
-                if not self._group_lock(group_id):
-                    log.debug("换班组 %s 正在加速对账中，本轮跳过", group_id)
-                    continue
-                try:
-                    results.append(self.reconcile_group(group, config, now, now_ts))
-                except Exception as exc:  # noqa: BLE001
-                    log.exception("换班组 %s 对账失败", group.get("id"))
-                    repo.add_event(
-                        "error",
-                        messages.ev("换班组同步异常", messages.obj_group(str(group.get('name') or ''))),
-                        aliyun.brief_error(exc),
-                        level="error",
-                        group_id=int(group["id"]),
-                    )
-                    results.append({"group_id": group["id"], "error": str(exc)})
-                finally:
-                    self._group_unlock(group_id)
-
-            # 巡检告警收尾：机器被删或移出监控后不会再有恢复回调，
-            # 统一在每轮末尾把这类「进行中」事件收掉，避免它永远转圈。
-            # 判据是「还在库里」而不是「在换班组/保活里」：闲散机器这一轮也会
-            # 读状态、也会建读取事件，只认换班组+保活的话，它的告警会被刚建好
-            # 就当成孤儿关掉，每分钟开关一次。
-            try:
-                _close_orphan_read_errors(
-                    {int(server["id"]) for server in repo.list_servers()}
-                )
-            except Exception:  # noqa: BLE001
-                log.exception("巡检告警收尾失败")
-            return results
+            with aliyun.reconcile_cache():
+                all_servers = repo.list_servers(decrypt_secret=True)
+                if len(all_servers) >= 2:
+                    aliyun.prefetch_instances(all_servers)
+                return self._reconcile_all_inner()
         finally:
             self._lock.release()
+
+    def _reconcile_all_inner(self) -> list[dict[str, Any]]:
+        config = repo.get_settings()
+        now = dt.datetime.now(_timezone(config.get("timezone") or "Asia/Shanghai"))
+        now_ts = now.timestamp()
+
+        grouped = self._grouped_server_ids()
+        keepalive_ids = repo.keepalive_server_ids()
+        results: list[dict[str, Any]] = []
+
+        try:
+            results.extend(self.reconcile_keepalives(config, now, grouped))
+        except Exception as exc:  # noqa: BLE001
+            log.exception("单机保活对账失败")
+            repo.add_event(
+                "error", messages.ev("单机保活同步异常"), aliyun.brief_error(exc), level="error"
+            )
+
+        try:
+            results.extend(
+                self.reconcile_idle_limits(config, now, grouped, keepalive_ids)
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.exception("闲散机器超限对账失败")
+            repo.add_event(
+                "error", messages.ev("闲散超限检查异常"), aliyun.brief_error(exc), level="error"
+            )
+
+        for group in repo.list_groups():
+            group_id = int(group["id"])
+            # 按组互斥：加速通道正好在推进这一组（刚下发过指令、等状态到位）时
+            # 跳过它。只跳过这一组 —— 保活、闲散、其他组照常跑，日常巡检的
+            # 周期参数一秒不变。抢不到锁说明这一组正在被推进，本来就不会漏。
+            if not self._group_lock(group_id):
+                log.debug("换班组 %s 正在加速对账中，本轮跳过", group_id)
+                continue
+            try:
+                results.append(self.reconcile_group(group, config, now, now_ts))
+            except Exception as exc:  # noqa: BLE001
+                log.exception("换班组 %s 对账失败", group.get("id"))
+                repo.add_event(
+                    "error",
+                    messages.ev("换班组同步异常", messages.obj_group(str(group.get('name') or ''))),
+                    aliyun.brief_error(exc),
+                    level="error",
+                    group_id=int(group["id"]),
+                )
+                results.append({"group_id": group["id"], "error": str(exc)})
+            finally:
+                self._group_unlock(group_id)
+
+        # 巡检告警收尾：机器被删或移出监控后不会再有恢复回调，
+        # 统一在每轮末尾把这类「进行中」事件收掉，避免它永远转圈。
+        # 判据是「还在库里」而不是「在换班组/保活里」：闲散机器这一轮也会
+        # 读状态、也会建读取事件，只认换班组+保活的话，它的告警会被刚建好
+        # 就当成孤儿关掉，每分钟开关一次。
+        try:
+            _close_orphan_read_errors(
+                {int(server["id"]) for server in repo.list_servers()}
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("巡检告警收尾失败")
+        return results
 
     def _grouped_server_ids(self) -> set[int]:
         """被自动化流程接管的机器：换班组 + 流量均衡组。
@@ -879,6 +887,7 @@ class Engine:
         grouped: set[int],
     ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
+        active_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
         for item in repo.list_keepalives():
             server_id = int(item["server_id"])
             if not item.get("enabled"):
@@ -913,11 +922,15 @@ class Engine:
             server = repo.get_server(server_id, decrypt_secret=True)
             if server is None:
                 continue
-            tz_name = config.get("timezone") or "Asia/Shanghai"
+            active_pairs.append((item, server))
+
+        refresh_errors = parallel_refresh([srv for _, srv in active_pairs], with_traffic=True)
+        tz_name = config.get("timezone") or "Asia/Shanghai"
+        for item, server in active_pairs:
+            server_id = int(item["server_id"])
             label = str(server.get("label") or f"#{server_id}")
-            try:
-                _refresh(server)
-            except Exception as exc:  # noqa: BLE001
+            exc = refresh_errors.get(server_id)
+            if exc is not None:
                 # 同一条事件里持续记录，带失败时刻与重试节奏；恢复时补上恢复时刻
                 _read_error(
                     server_id=server_id,
@@ -1149,7 +1162,7 @@ class Engine:
         mode = str(server.get("stopped_mode") or "")
         if not _is_stopped_any_mode(server):
             try:
-                mode = stop_server_by_pref(server)
+                mode = stop_server_by_pref(server, urgent=True)
             except Exception as exc:  # noqa: BLE001
                 err = f"limit_stop_err:{scope}:{server_id}"
                 if not repo.get_flag(err):
@@ -1215,14 +1228,17 @@ class Engine:
         """
         results: list[dict[str, Any]] = []
         tz_name = config.get("timezone") or "Asia/Shanghai"
-        for server in repo.list_servers(decrypt_secret=True):
+        idle_servers = [
+            srv
+            for srv in repo.list_servers(decrypt_secret=True)
+            if int(srv["id"]) not in grouped and int(srv["id"]) not in keepalive_ids
+        ]
+        refresh_errors = parallel_refresh(idle_servers, with_traffic=True)
+        for server in idle_servers:
             server_id = int(server["id"])
-            if server_id in grouped or server_id in keepalive_ids:
-                continue
             label = str(server.get("label") or f"#{server_id}")
-            try:
-                _refresh(server)
-            except Exception as exc:  # noqa: BLE001
+            exc = refresh_errors.get(server_id)
+            if exc is not None:
                 # 以前这里是静默 continue：卡片一直挂着上一轮的旧状态和旧 IP，
                 # 用户以为机器在跑。保活和换班组都有读取事件，闲散机不该是盲区。
                 _read_error(
@@ -1314,25 +1330,23 @@ class Engine:
             self._clear_awaiting(group_id)
             return {"group_id": group_id, "skipped": "没有其他成员"}
 
-        # 1) 读取全部成员实时状态
+        # 1) 并行读取全部成员实时状态
         #    加速轮（10 秒一次）**不写健康事件**：状态巡检的失败计数、升红阈值、
         #    以及事件里那句「每 N 秒重试」，都是按用户配的巡检间隔算的。10 秒
         #    一轮还照写的话，一次 30 秒的网络抖动就会把事件刷成 error，文案里
         #    写的重试频率也和实际对不上。健康统计交给日常巡检，加速轮只负责
         #    「读到预期状态就推进下一步」。
-        duty_error = ""
-        try:
-            _refresh(duty, with_traffic=with_traffic)
-        except Exception as exc:  # noqa: BLE001
-            duty_error = str(exc)
+        refresh_errors = parallel_refresh([duty, *others], with_traffic=with_traffic)
+        duty_exc = refresh_errors.get(int(duty["id"]))
+        duty_error = str(duty_exc) if duty_exc is not None else ""
         healthy_others: list[dict[str, Any]] = []
         unreadable: set[int] = set()
         tz_name = config.get("timezone") or "Asia/Shanghai"
         for server in others:
             member_id = int(server["id"])
             member_label = str(server.get("label") or f"#{member_id}")
-            try:
-                _refresh(server, with_traffic=with_traffic)
+            exc = refresh_errors.get(member_id)
+            if exc is None:
                 healthy_others.append(server)
                 if not fast:
                     _read_recovered(
@@ -1340,7 +1354,7 @@ class Engine:
                         title=messages.ev("状态巡检已恢复", messages.obj_member(str(name), member_label)),
                         tz_name=tz_name,
                     )
-            except Exception as exc:  # noqa: BLE001
+            else:
                 unreadable.add(member_id)
                 if not fast:
                     _read_error(
@@ -2181,7 +2195,7 @@ class Engine:
             if 0 <= age < _BREAKER_STOP_COOLDOWN:
                 continue
             try:
-                stop_server_by_pref(server)
+                stop_server_by_pref(server, urgent=True)
                 repo.clear_flag(f"breaker_stop_err:{group_id}:{slot_key}:{server_id}")
             except Exception as exc:  # noqa: BLE001
                 flag = f"breaker_stop_err:{group_id}:{slot_key}:{server_id}"
@@ -2271,7 +2285,7 @@ class Engine:
                 age = repo.flag_age(stamp)
                 if not (0 <= age < _BREAKER_STOP_COOLDOWN):
                     try:
-                        mode = stop_server_by_pref(duty)
+                        mode = stop_server_by_pref(duty, urgent=True)
                         repo.clear_flag(f"limit_stop_err:{group_id}:{slot_key}")
                         event_flag = f"limit_stop_evt:{group_id}:{slot_key}"
                         if not repo.get_flag(event_flag):
@@ -3469,19 +3483,19 @@ def stop_mode_of(server: dict[str, Any]) -> str:
     return repo.normalize_stop_mode(server.get("stop_mode"))
 
 
-def stop_server_by_pref(server: dict[str, Any]) -> str:
+def stop_server_by_pref(server: dict[str, Any], *, urgent: bool = False) -> str:
     """按实例设置里的停机模式停机，返回**实际生效**的模式。
 
     全项目所有「关机」动作都走这里：保活、换班休班、熔断、超限停机、手动停机。
-    以前每处都写死 "StopCharging"，用户在实例设置里改成普通停机也不生效。
-
-    选节省停机时保留 fallback：本地盘 / 包年包月 / GPU 等规格不支持节省停机，
-    硬发会直接报错把整条关机流程卡死，退化成普通停机至少能停下来（照常收规格费）。
-    用户明确选普通停机就不 fallback —— Stop 永远可用，真失败该如实报错。
+    urgent=True 表示流量超限或全局熔断触发的紧急停机：若全局开启 force_stop_on_limit
+    （默认开启），会自动带上 ForceStop=True，避免系统高负载无响应继续烧流量。
     """
+    force = bool(server.get("force_stop")) or (
+        urgent and repo.get_setting("force_stop_on_limit", "1") == "1"
+    )
     if stop_mode_of(server) == "Stop":
-        return aliyun.stop_instance(server, "Stop", fallback=False)
-    return aliyun.stop_instance(server, "StopCharging", fallback=True)
+        return aliyun.call_stop_instance(server, "Stop", fallback=False, force=force)
+    return aliyun.call_stop_instance(server, "StopCharging", fallback=True, force=force)
 
 
 def _all_stopped_any_mode(servers: list[dict[str, Any]]) -> bool:
@@ -4008,6 +4022,81 @@ def _close_orphan_read_errors(monitored: set[int]) -> None:
         )
 
 
+def _check_traffic_warn(server: dict[str, Any]) -> None:
+    """多级流量预警：用量达到停机阈值的 traffic_warn_pct%（且尚未触发停机）时提醒一次。"""
+    try:
+        config = repo.get_settings()
+        warn_pct = float(config.get("traffic_warn_pct") or 0)
+    except (TypeError, ValueError):
+        return
+    if not (0 < warn_pct < 100):
+        return
+    used = server.get("traffic_used")
+    threshold = float(server.get("threshold_gb") or 0)
+    if used is None or threshold <= 0:
+        return
+    used_f = float(used)
+    server_id = int(server["id"])
+    cycle = _month_key(int(time.time()))
+    flag = f"traffic_warn:{server_id}:{cycle}"
+    warn_gb = threshold * warn_pct / 100.0
+    if warn_gb <= used_f < threshold:
+        if not repo.get_flag(flag):
+            repo.set_flag(flag)
+            label = str(server.get("label") or f"#{server_id}")
+            pct_now = used_f / threshold * 100.0
+            event_id = repo.add_event(
+                "traffic_warn",
+                messages.ev("流量接近阈值预警", messages.obj_server(label)),
+                f"已用 {used_f:.2f} GB / 阈值 {threshold:g} GB（{pct_now:.1f}%，预警线 {warn_pct:g}%）",
+                level="warning",
+                server_id=server_id,
+            )
+            if config.get("notify_on_warn", "1") == "1":
+                results = notify.send_all(config, messages.traffic_warn(server, warn_pct))
+                notify.note_notify(event_id, results)
+    elif used_f < threshold * max(0.0, warn_pct - 5.0) / 100.0 and repo.get_flag(flag):
+        repo.clear_flag(flag)
+
+
+def parallel_refresh(
+    servers: list[dict[str, Any]], with_traffic: bool = True
+) -> dict[int, Exception | None]:
+    """并行刷新一批服务器的实时状态与流量，返回 {server_id: 异常或 None}。
+
+    单台直接本线程调用，多台走有界线程池；每台异常相互隔离，不拖垮其余实例。
+    """
+    if not servers:
+        return {}
+    if len(servers) == 1 or settings.REFRESH_WORKERS <= 1:
+        errors: dict[int, Exception | None] = {}
+        for srv in servers:
+            sid = int(srv["id"])
+            try:
+                _refresh(srv, with_traffic=with_traffic)
+                errors[sid] = None
+            except Exception as exc:  # noqa: BLE001
+                errors[sid] = exc
+        return errors
+
+    workers = min(settings.REFRESH_WORKERS, len(servers))
+    errors = {}
+    with aliyun.reconcile_cache():
+        aliyun.prefetch_instances(servers)
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="cdt-refresh") as pool:
+            futures = [
+                (int(srv["id"]), pool.submit(_refresh, srv, with_traffic))
+                for srv in servers
+            ]
+            for sid, fut in futures:
+                try:
+                    fut.result()
+                    errors[sid] = None
+                except Exception as exc:  # noqa: BLE001
+                    errors[sid] = exc
+    return errors
+
+
 def _refresh(server: dict[str, Any], with_traffic: bool = True) -> None:
     """读一台机器的实时状态（顺带刷流量）。
 
@@ -4024,12 +4113,14 @@ def _refresh(server: dict[str, Any], with_traffic: bool = True) -> None:
         empty_reading = False
         traffic = None
     info = aliyun.get_instance(server)
+    public_ipv6 = str(getattr(info, "public_ipv6", "") or "")
     repo.update_server_runtime(
         int(server["id"]),
         traffic=traffic,
         status=info.status,
         stopped_mode=info.stopped_mode,
         public_ip=info.public_ip,
+        public_ipv6=public_ipv6,
         region_id=info.region_id,
     )
     # 空读数不落样本：曲线里插一个假 0 会让人以为流量掉了，实际只是没读上来。
@@ -4046,8 +4137,11 @@ def _refresh(server: dict[str, Any], with_traffic: bool = True) -> None:
     server["instance_status"] = info.status
     server["stopped_mode"] = info.stopped_mode
     server["public_ip"] = info.public_ip
+    server["public_ipv6"] = public_ipv6
     if info.region_id:
         server["region_id"] = info.region_id
+    if with_traffic and not empty_reading and traffic is not None:
+        _check_traffic_warn(server)
 
 
 engine = Engine()

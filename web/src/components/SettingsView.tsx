@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   BellRing,
+  Check,
   Cloud,
+  Copy,
   Download,
   Github,
   Globe2,
@@ -9,15 +11,20 @@ import {
   KeyRound,
   LoaderCircle,
   Palette,
+  Plus,
   Save,
   Send,
+  ShieldCheck,
   SlidersHorizontal,
+  Trash2,
   TriangleAlert,
+  Upload,
   UserRound,
 } from 'lucide-react'
-import { SLOW_TIMEOUT_MS, fetchLatestRelease, post } from '../api'
-import type { Settings } from '../types'
-import { Segmented, Switch } from './ui'
+import { SLOW_TIMEOUT_MS, api, del, fetchLatestRelease, post } from '../api'
+import type { ApiTokenItem, Settings } from '../types'
+import { applySkin } from '../theme'
+import { Badge, Segmented, Switch } from './ui'
 
 type Props = {
   settings: Settings
@@ -26,7 +33,7 @@ type Props = {
   onDirtyChange?: (dirty: boolean) => void
 }
 
-type Tab = 'general' | 'ddns' | 'notify' | 'about'
+type Tab = 'general' | 'ddns' | 'notify' | 'ops' | 'about'
 type NotifyTab = 'channel' | 'category'
 
 const TIMEZONES = [
@@ -42,6 +49,7 @@ const TABS: { key: Tab; label: string; icon: typeof SlidersHorizontal }[] = [
   { key: 'general', label: '常规设置', icon: SlidersHorizontal },
   { key: 'ddns', label: 'DDNS', icon: Cloud },
   { key: 'notify', label: '通知', icon: BellRing },
+  { key: 'ops', label: '安全与运维', icon: ShieldCheck },
   { key: 'about', label: '关于', icon: Info },
 ]
 
@@ -55,10 +63,18 @@ function makeDraft(settings: Settings): Settings {
   }
   // 1.2.6 及以前没有这个字段，补 0 让输入框保持受控
   if (!draft.reconcile_offset) draft.reconcile_offset = '0'
-  // 老后端 / 老配置没有 theme：默认跟随系统，别让分段控件空着
   if (draft.theme !== 'dark' && draft.theme !== 'light') draft.theme = 'system'
-  // 老后端 / 老配置没有 skin：默认绿色沉浸，别让分段控件空着
   if (draft.skin !== 'classic' && draft.skin !== 'glass') draft.skin = 'classic'
+  if (draft.traffic_warn_pct === undefined) draft.traffic_warn_pct = '0'
+  if (draft.force_stop_on_limit === undefined) draft.force_stop_on_limit = true
+  if (draft.balance_warn_cny === undefined) draft.balance_warn_cny = '0'
+  if (draft.balance_warn_usd === undefined) draft.balance_warn_usd = '0'
+  if (draft.cost_warn_cny === undefined) draft.cost_warn_cny = '0'
+  if (draft.cost_warn_usd === undefined) draft.cost_warn_usd = '0'
+  if (draft.notify_on_warn === undefined) draft.notify_on_warn = true
+  if (draft.ddns.ali_ak === undefined) draft.ddns.ali_ak = ''
+  if (draft.ddns.auto_create === undefined) draft.ddns.auto_create = false
+  if (draft.telegram.api_base === undefined) draft.telegram.api_base = ''
   return draft
 }
 
@@ -142,6 +158,12 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
         skin: form.skin,
         timezone: form.timezone,
         traffic_threshold_pct: Number(form.traffic_threshold_pct),
+        traffic_warn_pct: Number(form.traffic_warn_pct || 0),
+        force_stop_on_limit: Boolean(form.force_stop_on_limit),
+        balance_warn_cny: Number(form.balance_warn_cny || 0),
+        balance_warn_usd: Number(form.balance_warn_usd || 0),
+        cost_warn_cny: Number(form.cost_warn_cny || 0),
+        cost_warn_usd: Number(form.cost_warn_usd || 0),
         reconcile_interval: Number(form.reconcile_interval),
         reconcile_offset: Number(form.reconcile_offset),
         billing_enabled: form.billing_enabled,
@@ -157,6 +179,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
         notify_on_limit_stop: form.notify_on_limit_stop,
         notify_on_error: form.notify_on_error,
         notify_on_keepalive: form.notify_on_keepalive,
+        notify_on_warn: Boolean(form.notify_on_warn),
         ddns: {
           enabled: form.ddns.enabled,
           provider: form.ddns.provider,
@@ -164,6 +187,9 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
           cf_token: (form.ddns as unknown as { cf_token?: string }).cf_token || '',
           cf_email: form.ddns.cf_email,
           cf_key: (form.ddns as unknown as { cf_key?: string }).cf_key || '',
+          ali_ak: form.ddns.ali_ak || '',
+          ali_sk: (form.ddns as unknown as { ali_sk?: string }).ali_sk || '',
+          auto_create: Boolean(form.ddns.auto_create),
           zone_id: form.ddns.zone_id,
           ttl: form.ddns.ttl,
           proxied: form.ddns.proxied,
@@ -173,6 +199,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
           token: (form.telegram as unknown as { token?: string }).token || '',
           chat_id: form.telegram.chat_id,
           proxy: form.telegram.proxy,
+          api_base: form.telegram.api_base || '',
         },
         email: {
           enabled: form.email.enabled,
@@ -196,10 +223,9 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
       // 密码不回显：保存成功后清空，否则密码框一直是「有输入」状态，
       // 明明已经保存完了，切页还会被判成有未保存的改动
       setNewPassword('')
+      if (form.skin !== oldSkin) applySkin(form.skin)
       if (form.theme !== oldTheme || form.skin !== oldSkin) {
-        onSaved('设置已保存，正在刷新页面…')
-        // 留一帧让提示渲染出来，再整页刷新以更新 favicon / bundle
-        window.setTimeout(() => window.location.reload(), 120)
+        onSaved('设置已保存，界面外观已更新')
       } else {
         onSaved('设置已保存')
       }
@@ -240,6 +266,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
   const tgToken = (form.telegram as unknown as { token?: string }).token || ''
   const cfToken = (form.ddns as unknown as { cf_token?: string }).cf_token || ''
   const cfKey = (form.ddns as unknown as { cf_key?: string }).cf_key || ''
+  const aliSk = (form.ddns as unknown as { ali_sk?: string }).ali_sk || ''
   const mailPassword = (form.email as unknown as { password?: string }).password || ''
 
   return (
@@ -407,6 +434,112 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
                   </div>
                 </div>
 
+                <div className="section-head">
+                  <h2>
+                    <TriangleAlert size={14} /> 防烧钱保护与预警
+                  </h2>
+                  <span className="section-sub">提前提醒，超限强停兜底</span>
+                </div>
+
+                <div>
+                  <Switch
+                    label="流量超限 / 全局熔断时强制停机（ForceStop）"
+                    hint="开启后，触发流量超限停机或全局熔断时直接带 ForceStop=true 断电，避免高负载卡死导致软关机超时继续烧流量"
+                    checked={Boolean(form.force_stop_on_limit)}
+                    onChange={(value) => patch((draft) => (draft.force_stop_on_limit = value))}
+                  />
+                </div>
+
+                <div className="field">
+                  <label htmlFor="warnPct">流量提前预警比例（% 停机阈值，0 表示关闭）</label>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <input
+                      id="warnPct"
+                      className="input"
+                      style={{ width: 120 }}
+                      type="number"
+                      min={0}
+                      max={99}
+                      value={form.traffic_warn_pct ?? '0'}
+                      onChange={(event) =>
+                        patch((draft) => (draft.traffic_warn_pct = event.target.value))
+                      }
+                    />
+                    {['0', '80', '85', '90'].map((v) => (
+                      <button
+                        key={v}
+                        type="button"
+                        className={`btn sm${String(form.traffic_warn_pct ?? '0') === v ? ' primary' : ''}`}
+                        onClick={() => patch((draft) => (draft.traffic_warn_pct = v))}
+                      >
+                        {v === '0' ? '关闭' : `${v}%`}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="hint">
+                    例如填 85，当单台实例流量达到其停机阈值的 85% 时推送一次预警通知（按自然月去重）。
+                  </div>
+                </div>
+
+                <div className="grid-2">
+                  <div className="field">
+                    <label htmlFor="balCny">低余额预警（CNY，0=关闭）</label>
+                    <input
+                      id="balCny"
+                      className="input"
+                      type="number"
+                      min={0}
+                      step="any"
+                      value={form.balance_warn_cny ?? '0'}
+                      onChange={(event) =>
+                        patch((draft) => (draft.balance_warn_cny = event.target.value))
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="balUsd">低余额预警（USD，0=关闭）</label>
+                    <input
+                      id="balUsd"
+                      className="input"
+                      type="number"
+                      min={0}
+                      step="any"
+                      value={form.balance_warn_usd ?? '0'}
+                      onChange={(event) =>
+                        patch((draft) => (draft.balance_warn_usd = event.target.value))
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="costCny">月账单预算预警（CNY，0=关闭）</label>
+                    <input
+                      id="costCny"
+                      className="input"
+                      type="number"
+                      min={0}
+                      step="any"
+                      value={form.cost_warn_cny ?? '0'}
+                      onChange={(event) =>
+                        patch((draft) => (draft.cost_warn_cny = event.target.value))
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="costUsd">月账单预算预警（USD，0=关闭）</label>
+                    <input
+                      id="costUsd"
+                      className="input"
+                      type="number"
+                      min={0}
+                      step="any"
+                      value={form.cost_warn_usd ?? '0'}
+                      onChange={(event) =>
+                        patch((draft) => (draft.cost_warn_usd = event.target.value))
+                      }
+                    />
+                  </div>
+                </div>
+
                 <div>
                   <Switch
                     label="费用与余额"
@@ -483,90 +616,147 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
             {tab === 'ddns' && (
               <>
                 <Switch
-                  label="启用 Cloudflare DDNS"
-                  hint="当班实例 IP 变化时自动更新 A 记录，先同步再发通知"
+                  label="启用动态解析（DDNS）"
+                  hint="当班实例 IP（IPv4/IPv6）变化时自动更新 A / AAAA 记录，先同步再发通知"
                   checked={form.ddns.enabled}
                   onChange={(value) => patch((draft) => (draft.ddns.enabled = value))}
                 />
 
                 <div className="field">
                   <label>
-                    <Cloud size={12} /> 认证方式
+                    <Cloud size={12} /> DNS 服务商
                   </label>
                   <Segmented
-                    value={form.ddns.cf_auth_mode}
+                    value={form.ddns.provider === 'aliyun' || form.ddns.provider === 'alidns' ? 'aliyun' : 'cloudflare'}
                     options={[
-                      { value: 'token', label: 'API Token' },
-                      { value: 'global_key', label: 'Global Key' },
+                      { value: 'cloudflare', label: 'Cloudflare' },
+                      { value: 'aliyun', label: '阿里云 DNS (Alidns)' },
                     ]}
-                    onChange={(value) => patch((draft) => (draft.ddns.cf_auth_mode = value))}
+                    onChange={(value) => patch((draft) => (draft.ddns.provider = value))}
                   />
                   <div className="hint">
-                    {form.ddns.cf_auth_mode === 'token'
-                      ? '推荐：Cloudflare 后台创建 Token，权限选 Zone.DNS:Edit，范围限定单个域名。'
-                      : 'Global API Key 权限过大，泄露等于整个 Cloudflare 账号失守，能用 Token 就别用这个。'}
+                    支持多级后缀（如 .com.cn / .co.uk / .eu.org）自动识别根域；记录类型（A / AAAA）在左侧「DNS解析」页逐条设置。
                   </div>
                 </div>
 
-                {form.ddns.cf_auth_mode === 'token' ? (
-                  <div className="field">
-                    <label htmlFor="cftoken">API Token</label>
-                    <input
-                      id="cftoken"
-                      className="input"
-                      type="password"
-                      value={cfToken}
-                      onChange={(event) =>
-                        patch(
-                          (draft) =>
-                            (draft.ddns as unknown as { cf_token: string }).cf_token =
-                              event.target.value,
-                        )
-                      }
-                      placeholder={form.ddns.cf_token_configured ? '已配置，留空不修改' : '粘贴 Token'}
-                      autoComplete="new-password"
-                    />
-                  </div>
-                ) : (
+                {form.ddns.provider === 'aliyun' || form.ddns.provider === 'alidns' ? (
                   <div className="grid-2">
                     <div className="field">
-                      <label htmlFor="cfemail">注册邮箱</label>
+                      <label htmlFor="aliak">阿里云 AccessKey ID</label>
                       <input
-                        id="cfemail"
-                        className="input"
-                        value={form.ddns.cf_email}
+                        id="aliak"
+                        className="input mono"
+                        value={form.ddns.ali_ak ?? ''}
                         onChange={(event) =>
-                          patch((draft) => (draft.ddns.cf_email = event.target.value))
+                          patch((draft) => (draft.ddns.ali_ak = event.target.value))
                         }
-                        placeholder="noreply@example.com"
+                        placeholder="LTAI5t…"
+                        autoComplete="off"
                       />
                     </div>
                     <div className="field">
-                      <label htmlFor="cfkey">Global API Key</label>
+                      <label htmlFor="alisk">阿里云 AccessKey Secret</label>
                       <input
-                        id="cfkey"
-                        className="input"
+                        id="alisk"
+                        className="input mono"
                         type="password"
-                        value={cfKey}
+                        value={aliSk}
                         onChange={(event) =>
                           patch(
                             (draft) =>
-                              (draft.ddns as unknown as { cf_key: string }).cf_key =
+                              (draft.ddns as unknown as { ali_sk: string }).ali_sk =
                                 event.target.value,
                           )
                         }
-                        placeholder={form.ddns.cf_key_configured ? '已配置，留空不修改' : ''}
+                        placeholder={form.ddns.ali_sk_configured ? '已配置，留空不修改' : '粘贴 Secret'}
                         autoComplete="new-password"
                       />
                     </div>
+                    <div className="hint" style={{ gridColumn: '1 / -1' }}>
+                      建议给 RAM 子账号单独授予 <code>AliyunDNSFullAccess</code>；免费版云解析最小 TTL 为 600 秒，低于 600 时会自动兜底为 600。
+                    </div>
                   </div>
+                ) : (
+                  <>
+                    <div className="field">
+                      <label>
+                        <Cloud size={12} /> Cloudflare 认证方式
+                      </label>
+                      <Segmented
+                        value={form.ddns.cf_auth_mode}
+                        options={[
+                          { value: 'token', label: 'API Token' },
+                          { value: 'global_key', label: 'Global Key' },
+                        ]}
+                        onChange={(value) => patch((draft) => (draft.ddns.cf_auth_mode = value))}
+                      />
+                      <div className="hint">
+                        {form.ddns.cf_auth_mode === 'token'
+                          ? '推荐：Cloudflare 后台创建 Token，权限选 Zone.DNS:Edit，范围限定单个域名。'
+                          : 'Global API Key 权限过大，泄露等于整个 Cloudflare 账号失守，能用 Token 就别用这个。'}
+                      </div>
+                    </div>
+
+                    {form.ddns.cf_auth_mode === 'token' ? (
+                      <div className="field">
+                        <label htmlFor="cftoken">API Token</label>
+                        <input
+                          id="cftoken"
+                          className="input"
+                          type="password"
+                          value={cfToken}
+                          onChange={(event) =>
+                            patch(
+                              (draft) =>
+                                (draft.ddns as unknown as { cf_token: string }).cf_token =
+                                  event.target.value,
+                            )
+                          }
+                          placeholder={form.ddns.cf_token_configured ? '已配置，留空不修改' : '粘贴 Token'}
+                          autoComplete="new-password"
+                        />
+                      </div>
+                    ) : (
+                      <div className="grid-2">
+                        <div className="field">
+                          <label htmlFor="cfemail">注册邮箱</label>
+                          <input
+                            id="cfemail"
+                            className="input"
+                            value={form.ddns.cf_email}
+                            onChange={(event) =>
+                              patch((draft) => (draft.ddns.cf_email = event.target.value))
+                            }
+                            placeholder="noreply@example.com"
+                          />
+                        </div>
+                        <div className="field">
+                          <label htmlFor="cfkey">Global API Key</label>
+                          <input
+                            id="cfkey"
+                            className="input"
+                            type="password"
+                            value={cfKey}
+                            onChange={(event) =>
+                              patch(
+                                (draft) =>
+                                  (draft.ddns as unknown as { cf_key: string }).cf_key =
+                                    event.target.value,
+                              )
+                            }
+                            placeholder={form.ddns.cf_key_configured ? '已配置，留空不修改' : ''}
+                            autoComplete="new-password"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </>
                 )}
 
                 <div className="field">
                   <label>域名记录</label>
                   <div className="hint" style={{ lineHeight: 1.7 }}>
-                    记录名和绑定都挪到了左侧「DNS」页：那里能加删域名，并把每条域名指派给
-                    单机保活实例、闲散实例或某个换班组。这里只负责 Cloudflare 的认证与 TTL。
+                    记录名、类型（A / AAAA）和绑定在左侧「DNS解析」页管理。这里负责服务商认证、TTL 与自动创建选项。
                     {form.ddns.records.length > 0 && (
                       <div style={{ marginTop: 6, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                         {form.ddns.records.map((name) => (
@@ -589,22 +779,33 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
                   />
                 </div>
 
-                <div className="field">
-                  <label htmlFor="zone">Zone ID（可留空自动识别）</label>
-                  <input
-                    id="zone"
-                    className="input"
-                    value={form.ddns.zone_id}
-                    onChange={(event) => patch((draft) => (draft.ddns.zone_id = event.target.value))}
-                    placeholder="留空则按记录名反查"
-                  />
-                </div>
+                {form.ddns.provider !== 'aliyun' && form.ddns.provider !== 'alidns' && (
+                  <>
+                    <div className="field">
+                      <label htmlFor="zone">Zone ID（可留空自动识别）</label>
+                      <input
+                        id="zone"
+                        className="input"
+                        value={form.ddns.zone_id}
+                        onChange={(event) => patch((draft) => (draft.ddns.zone_id = event.target.value))}
+                        placeholder="留空则按记录名反查（支持 .com.cn 等多级后缀）"
+                      />
+                    </div>
+
+                    <Switch
+                      label="走 Cloudflare 代理（小云朵）"
+                      hint="开启后源站 IP 不会暴露，但非标端口与部分协议不可用；换班场景通常关闭"
+                      checked={form.ddns.proxied}
+                      onChange={(value) => patch((draft) => (draft.ddns.proxied = value))}
+                    />
+                  </>
+                )}
 
                 <Switch
-                  label="走 Cloudflare 代理（小云朵）"
-                  hint="开启后源站 IP 不会暴露，但非标端口与部分协议不可用；换班场景通常关闭"
-                  checked={form.ddns.proxied}
-                  onChange={(value) => patch((draft) => (draft.ddns.proxied = value))}
+                  label="云端记录不存在时自动创建"
+                  hint="开启后若目标 A / AAAA 记录在云端尚未创建，同步时会自动新建该记录"
+                  checked={Boolean(form.ddns.auto_create)}
+                  onChange={(value) => patch((draft) => (draft.ddns.auto_create = value))}
                 />
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -682,17 +883,31 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
                         />
                       </div>
                     </div>
-                    <div className="field">
-                      <label htmlFor="tgproxy">代理（可选）</label>
-                      <input
-                        id="tgproxy"
-                        className="input"
-                        value={form.telegram.proxy}
-                        onChange={(event) =>
-                          patch((draft) => (draft.telegram.proxy = event.target.value))
-                        }
-                        placeholder="http://127.0.0.1:7890 或 socks5h://127.0.0.1:1080"
-                      />
+                    <div className="grid-2">
+                      <div className="field">
+                        <label htmlFor="tgproxy">代理（可选）</label>
+                        <input
+                          id="tgproxy"
+                          className="input"
+                          value={form.telegram.proxy}
+                          onChange={(event) =>
+                            patch((draft) => (draft.telegram.proxy = event.target.value))
+                          }
+                          placeholder="http://127.0.0.1:7890 或 socks5h://127.0.0.1:1080"
+                        />
+                      </div>
+                      <div className="field">
+                        <label htmlFor="tgapibase">自定义反代 API 地址（可选）</label>
+                        <input
+                          id="tgapibase"
+                          className="input"
+                          value={form.telegram.api_base ?? ''}
+                          onChange={(event) =>
+                            patch((draft) => (draft.telegram.api_base = event.target.value))
+                          }
+                          placeholder="留空默认 https://api.telegram.org"
+                        />
+                      </div>
                     </div>
                     <div className="test-row">
                       <button
@@ -955,11 +1170,19 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
                           })
                         }
                       />
+                      <Switch
+                        label="流量 / 低余额 / 账单预算预警"
+                        hint="在「常规设置 → 防烧钱保护与预警」配置预警阈值后，达到预警线时推送提醒"
+                        checked={Boolean(form.notify_on_warn)}
+                        onChange={(value) => patch((draft) => (draft.notify_on_warn = value))}
+                      />
                     </div>
                   </>
                 )}
               </>
             )}
+
+            {tab === 'ops' && <OpsPanel onRestored={onSaved} />}
 
             {tab === 'about' && <AboutPanel repo={form.repo ?? ''} version={form.version ?? ''} />}
 
@@ -983,7 +1206,7 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
             )}
           </div>
 
-          {tab !== 'about' && (
+          {tab !== 'about' && tab !== 'ops' && (
             <div className="settings-actions">
               <span className="foot-note">所有改动都在点「保存」后生效</span>
               <span className="spacer" />
@@ -996,6 +1219,354 @@ export default function SettingsView({ settings, onSaved, onDirtyChange }: Props
         </div>
       </div>
     </>
+  )
+}
+
+function OpsPanel({ onRestored }: { onRestored: (message: string) => void }) {
+  const [tokens, setTokens] = useState<ApiTokenItem[]>([])
+  const [tokName, setTokName] = useState('')
+  const [tokScope, setTokScope] = useState<'readonly' | 'admin'>('readonly')
+  const [newToken, setNewToken] = useState('')
+  const [copied, setCopied] = useState(false)
+  const [tokBusy, setTokBusy] = useState(false)
+
+  const [exportPass, setExportPass] = useState('')
+  const [importPass, setImportPass] = useState('')
+  const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge')
+  const [importRaw, setImportRaw] = useState('')
+  const [importFile, setImportFile] = useState('')
+  const [bakBusy, setBakBusy] = useState(false)
+  const [msg, setMsg] = useState('')
+  const [err, setErr] = useState('')
+
+  async function loadTokens() {
+    try {
+      const res = await api<{ items: ApiTokenItem[] }>('/api/v1/tokens')
+      setTokens(res.items ?? [])
+    } catch {
+      /* ignore */
+    }
+  }
+
+  useEffect(() => {
+    void loadTokens()
+  }, [])
+
+  async function createToken() {
+    if (!tokName.trim()) return
+    setTokBusy(true)
+    setErr('')
+    setMsg('')
+    try {
+      const created = await post<ApiTokenItem>('/api/v1/tokens', {
+        name: tokName.trim(),
+        scope: tokScope,
+      })
+      setNewToken(created.token || '')
+      setTokName('')
+      await loadTokens()
+      setMsg('API Token 已生成，明文仅显示一次，请立即保存')
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '创建失败')
+    } finally {
+      setTokBusy(false)
+    }
+  }
+
+  async function revokeToken(id: number) {
+    setErr('')
+    try {
+      await del(`/api/v1/tokens/${id}`)
+      await loadTokens()
+      setMsg('API Token 已吊销')
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '吊销失败')
+    }
+  }
+
+  async function copyToken() {
+    if (!newToken) return
+    try {
+      await navigator.clipboard.writeText(newToken)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1800)
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async function doExport() {
+    if (exportPass.length < 8) {
+      setErr('备份口令至少需要 8 个字符')
+      return
+    }
+    setBakBusy(true)
+    setErr('')
+    setMsg('')
+    try {
+      const envelope = await post<Record<string, unknown>>('/api/v1/backup/export', {
+        passphrase: exportPass,
+      })
+      const blob = new Blob([JSON.stringify(envelope, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '')
+      a.href = url
+      a.download = `cdt-management-backup-${stamp}.json`
+      a.click()
+      URL.revokeObjectURL(url)
+      setExportPass('')
+      setMsg('加密配置备份已导出（PBKDF2-SHA256 + AES-256-GCM）')
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '导出失败')
+    } finally {
+      setBakBusy(false)
+    }
+  }
+
+  async function doImport() {
+    if (!importRaw || !importPass) {
+      setErr('请选择备份文件并填写解密口令')
+      return
+    }
+    setBakBusy(true)
+    setErr('')
+    setMsg('')
+    try {
+      const res = await post<{
+        servers: number
+        keepalives: number
+        groups: number
+        balances: number
+        dns_records: number
+      }>('/api/v1/backup/import', {
+        backup: importRaw,
+        passphrase: importPass,
+        mode: importMode,
+      })
+      setImportPass('')
+      setImportRaw('')
+      setImportFile('')
+      onRestored(
+        `备份已恢复：实例 ${res.servers} 台、保活 ${res.keepalives}、换班组 ${res.groups}、均衡组 ${res.balances}、DNS ${res.dns_records}`,
+      )
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '恢复失败')
+    } finally {
+      setBakBusy(false)
+    }
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+      <div className="section-head">
+        <h2>
+          <KeyRound size={14} /> 外部 API Token 与 Prometheus 指标
+        </h2>
+        <span className="section-sub">可用于 Grafana / Prometheus / 自动化脚本</span>
+      </div>
+
+      <div className="account-card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div className="grid-2">
+          <div className="field">
+            <label htmlFor="tokName">Token 名称</label>
+            <input
+              id="tokName"
+              className="input"
+              value={tokName}
+              onChange={(e) => setTokName(e.target.value)}
+              placeholder="例如 prometheus-scrape"
+            />
+          </div>
+          <div className="field">
+            <label>权限范围</label>
+            <Segmented
+              value={tokScope}
+              options={[
+                { value: 'readonly', label: '只读（推荐）' },
+                { value: 'admin', label: '完全管理' },
+              ]}
+              onChange={(v) => setTokScope(v as 'readonly' | 'admin')}
+            />
+          </div>
+        </div>
+        <div>
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() => void createToken()}
+            disabled={tokBusy || !tokName.trim()}
+          >
+            {tokBusy ? <LoaderCircle size={14} className="spin" /> : <Plus size={14} />}
+            生成 Token
+          </button>
+        </div>
+
+        {newToken && (
+          <div
+            className="notice"
+            style={{
+              background: 'var(--green-soft)',
+              color: 'var(--green)',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: 8,
+            }}
+          >
+            <code style={{ wordBreak: 'break-all' }}>{newToken}</code>
+            <button type="button" className="btn sm" onClick={() => void copyToken()}>
+              {copied ? <Check size={13} /> : <Copy size={13} />}
+              {copied ? '已复制' : '复制'}
+            </button>
+          </div>
+        )}
+
+        {tokens.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {tokens.map((t) => (
+              <div
+                key={t.id}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  padding: '8px 10px',
+                  border: '1px solid var(--line)',
+                  borderRadius: 8,
+                  fontSize: 13,
+                }}
+              >
+                <strong>{t.name}</strong>
+                <code>{t.prefix}</code>
+                <Badge tone={t.scope === 'admin' ? 'amber' : 'blue'}>
+                  {t.scope === 'admin' ? '管理' : '只读'}
+                </Badge>
+                <span className="spacer" />
+                <button
+                  type="button"
+                  className="btn ghost icon sm"
+                  title="吊销该 Token"
+                  onClick={() => void revokeToken(t.id)}
+                >
+                  <Trash2 size={13} style={{ color: 'var(--red)' }} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="hint">
+          Prometheus 抓取端点：<code>GET /metrics</code>（携带请求头{' '}
+          <code>Authorization: Bearer cdt_...</code>），暴露各实例流量、配额、运行状态、账单与余额指标。
+        </div>
+      </div>
+
+      <div className="section-head">
+        <h2>
+          <ShieldCheck size={14} /> 一键加密配置备份与恢复
+        </h2>
+        <span className="section-sub">PBKDF2-SHA256 + AES-256-GCM，可跨机器无缝迁移</span>
+      </div>
+
+      <div className="account-card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div className="field">
+          <label htmlFor="exportPass">导出加密备份（自定义备份口令，至少 8 位）</label>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <input
+              id="exportPass"
+              className="input"
+              type="password"
+              value={exportPass}
+              onChange={(e) => setExportPass(e.target.value)}
+              placeholder="输入用于加密备份文件的口令"
+              autoComplete="new-password"
+            />
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void doExport()}
+              disabled={bakBusy || exportPass.length < 8}
+            >
+              {bakBusy ? <LoaderCircle size={14} className="spin" /> : <Download size={14} />}
+              导出备份
+            </button>
+          </div>
+          <div className="hint">
+            包含所有实例（含 AK/SK）、保活、换班组、均衡组、DNS 绑定与系统设置；新机器即使 master.key 不同也能直接恢复。
+          </div>
+        </div>
+
+        <hr style={{ border: 0, borderTop: '1px solid var(--line)', margin: '2px 0' }} />
+
+        <div className="grid-2">
+          <div className="field">
+            <label htmlFor="bakFile">选择加密备份文件 (.json)</label>
+            <input
+              id="bakFile"
+              className="input"
+              type="file"
+              accept=".json,application/json"
+              onChange={(e) => {
+                const file = e.target.files?.[0]
+                if (!file) return
+                setImportFile(file.name)
+                const reader = new FileReader()
+                reader.onload = () => setImportRaw(String(reader.result || ''))
+                reader.readAsText(file)
+              }}
+            />
+            {importFile && <div className="hint">已选择：{importFile}</div>}
+          </div>
+          <div className="field">
+            <label htmlFor="importPass">备份解密口令</label>
+            <input
+              id="importPass"
+              className="input"
+              type="password"
+              value={importPass}
+              onChange={(e) => setImportPass(e.target.value)}
+              placeholder="输入导出时设置的口令"
+              autoComplete="off"
+            />
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+          <Segmented
+            value={importMode}
+            options={[
+              { value: 'merge', label: '合并导入' },
+              { value: 'replace', label: '清空并覆盖恢复' },
+            ]}
+            onChange={(v) => setImportMode(v as 'merge' | 'replace')}
+          />
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() => void doImport()}
+            disabled={bakBusy || !importRaw || !importPass}
+          >
+            {bakBusy ? <LoaderCircle size={14} className="spin" /> : <Upload size={14} />}
+            开始恢复
+          </button>
+        </div>
+      </div>
+
+      {msg && (
+        <div
+          className="auth-error"
+          style={{ background: 'var(--green-soft)', color: 'var(--green)' }}
+        >
+          {msg}
+        </div>
+      )}
+      {err && (
+        <div className="auth-error">
+          <TriangleAlert size={14} />
+          {err}
+        </div>
+      )}
+    </div>
   )
 }
 

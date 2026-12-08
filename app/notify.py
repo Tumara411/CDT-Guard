@@ -66,6 +66,7 @@ _SECRET_KEYS = (
     "notify_wh_headers",
     "ddns_cf_token",
     "ddns_cf_key",
+    "ddns_ali_sk",
 )
 _BOT_PATH_RE = re.compile(r"(/bot)[^/\s]+", re.IGNORECASE)
 
@@ -181,7 +182,14 @@ def _send_telegram(config: dict[str, str], message: Message) -> None:
     if not token or not chat_id:
         raise ValueError("Telegram token 或 chat_id 未配置")
 
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    api_base = (config.get("notify_tg_api_base") or "").strip().rstrip("/")
+    if api_base:
+        if not api_base.startswith(("http://", "https://")):
+            raise ValueError("Telegram 反代地址必须以 http:// 或 https:// 开头")
+    else:
+        api_base = "https://api.telegram.org"
+
+    url = f"{api_base}/bot{token}/sendMessage"
     payload = {
         "chat_id": chat_id,
         "text": _clip(message.html, TG_LIMIT),

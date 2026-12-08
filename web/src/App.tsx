@@ -13,7 +13,7 @@ import {
   Settings as SettingsIcon,
   Zap,
 } from 'lucide-react'
-import { APIError, SLOW_TIMEOUT_MS, api, del, post } from './api'
+import { APIError, SLOW_TIMEOUT_MS, api, del, post, put } from './api'
 import type {
   BalanceGroup,
   InitStatus,
@@ -40,7 +40,7 @@ import DNSView from './components/DNSView'
 import { Badge, Modal, OwnerIcon } from './components/ui'
 import { ownerIcon, ownerLabel, ownerTone } from './owners'
 import { syncClock } from './time'
-import { applyTheme, watchSystemTheme } from './theme'
+import { applySkin, applyTheme, watchSystemTheme } from './theme'
 
 type Phase = 'loading' | 'setup' | 'login' | 'ready' | 'fatal'
 type View =
@@ -258,12 +258,14 @@ export default function App() {
   // 外观：主题是后端存的设置，不是浏览器偏好。登录页 / 引导页固定浅色，
   // 登录进来拿到 settings 之后才切到用户选的那一档。
   useEffect(() => {
+    if (phase === 'loading') return
     const mode = phase === 'ready' ? settings?.theme : 'light'
     applyTheme(mode)
+    if (phase === 'ready' && settings?.skin) applySkin(settings.skin)
     // 只有「跟随系统」才订阅系统深浅变化；选死浅色 / 深色时系统怎么变都不动
     if (mode !== 'system') return
     return watchSystemTheme((resolved) => applyTheme(resolved))
-  }, [phase, settings?.theme])
+  }, [phase, settings?.theme, settings?.skin])
 
   // 离开设置页就清掉草稿标记：拦截只管「离开时」，出去之后不该残留到下次进来
   useEffect(() => {
@@ -628,15 +630,28 @@ export default function App() {
   }
 
   /** 返回 true 表示加成功了，DNS 页据此收起输入框 */
-  async function addDnsRecord(name: string): Promise<boolean> {
+  async function addDnsRecord(name: string, recordType: 'A' | 'AAAA' = 'A'): Promise<boolean> {
     try {
-      await post('/api/v1/dns/records', { record: name })
+      await post('/api/v1/dns/records', { record: name, record_type: recordType })
       await loadAll()
-      toast(`已添加 ${name}`, 'success')
+      toast(`已添加 ${name}（${recordType}）`, 'success')
       return true
     } catch (error) {
       toast(error instanceof Error ? error.message : '添加失败', 'error')
       return false
+    }
+  }
+
+  async function toggleDnsRecordType(record: string, nextType: 'A' | 'AAAA') {
+    setBusyDns(record)
+    try {
+      await put(`/api/v1/dns/records/${encodeURIComponent(record)}/type`, { record_type: nextType })
+      await loadAll()
+      toast(`${record} 已切换为 ${nextType} 记录`, 'success')
+    } catch (error) {
+      toast(error instanceof Error ? error.message : '切换失败', 'error')
+    } finally {
+      setBusyDns(null)
     }
   }
 
@@ -892,6 +907,7 @@ export default function App() {
             busyId={busyServer}
             billingId={billingServer}
             onAdd={() => setServerDialog({ open: true, server: null })}
+            onBatchDone={(msg) => void refreshAfterSave(msg)}
             onEdit={(server) => setServerDialog({ open: true, server })}
             onDelete={deleteServer}
             onRefresh={(server) => refreshServer(server.id)}
@@ -922,6 +938,7 @@ export default function App() {
             onSync={syncDns}
             onSyncAll={syncAllDns}
             onAddRecord={addDnsRecord}
+            onToggleRecordType={toggleDnsRecordType}
             onRemoveRecord={removeDnsRecord}
             onReorder={reorderDns}
             onOpenSettings={() => goTo('settings')}

@@ -8,9 +8,60 @@
  * system 是唯一会跟着客户端走的值：前端把 prefers-color-scheme 解析成
  * light / dark 再写上去，切系统主题时由 App 里的监听重新算一次。
  */
-import type { ThemeMode } from './types'
+import type { SkinMode, ThemeMode } from './types'
+import classicSkinUrl from './skins/classic.css?url'
+import glassSkinUrl from './skins/glass.css?url'
 
 export type ResolvedTheme = 'light' | 'dark'
+
+const SKIN_URL: Record<SkinMode, string> = {
+  classic: classicSkinUrl,
+  glass: glassSkinUrl,
+}
+
+const SKIN_FAVICON: Record<SkinMode, string> = {
+  classic:
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%230f8b63'/%3E%3Cstop offset='.46' stop-color='%230b7a58'/%3E%3Cstop offset='1' stop-color='%230a6d6b'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='10' fill='url(%23g)'/%3E%3Cg transform='translate(4 4)' fill='none' stroke='white' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m17 2 4 4-4 4'/%3E%3Cpath d='M3 11v-1a4 4 0 0 1 4-4h14'/%3E%3Cpath d='m7 22-4-4 4-4'/%3E%3Cpath d='M21 13v1a4 4 0 0 1-4 4H3'/%3E%3C/g%3E%3C/svg%3E",
+  glass:
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%232589c2'/%3E%3Cg transform='translate(4 4) scale(1)' fill='none' stroke='%23ffffff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m17 2 4 4-4 4'/%3E%3Cpath d='M3 11v-1a4 4 0 0 1 4-4h14'/%3E%3Cpath d='m7 22-4-4 4-4'/%3E%3Cpath d='M21 13v1a4 4 0 0 1-4 4H3'/%3E%3C/g%3E%3C/svg%3E",
+}
+
+export function resolveSkin(mode?: string | null): SkinMode {
+  if (mode === 'glass') return 'glass'
+  if (mode === 'classic') return 'classic'
+  try {
+    const saved = localStorage.getItem('cdt_skin')
+    if (saved === 'glass') return 'glass'
+  } catch {
+    /* ignore */
+  }
+  return 'classic'
+}
+
+/** 统一单包皮肤切换：动态替换样式表链接与 favicon，无需维护两套前端工程 */
+export function applySkin(mode?: SkinMode | string | null): SkinMode {
+  const skin = resolveSkin(mode)
+  document.documentElement.dataset.skin = skin
+  const href = SKIN_URL[skin]
+  let link = document.getElementById('cdt-skin-css') as HTMLLinkElement | null
+  if (!link) {
+    link = document.createElement('link')
+    link.id = 'cdt-skin-css'
+    link.rel = 'stylesheet'
+    document.head.appendChild(link)
+  }
+  if (link.getAttribute('href') !== href) {
+    link.setAttribute('href', href)
+  }
+  const icon = document.querySelector('link[rel="icon"]') as HTMLLinkElement | null
+  if (icon) icon.href = SKIN_FAVICON[skin]
+  try {
+    localStorage.setItem('cdt_skin', skin)
+  } catch {
+    /* ignore */
+  }
+  return skin
+}
 
 const THEME_COLOR: Record<ResolvedTheme, string> = {
   light: '#eceff3',

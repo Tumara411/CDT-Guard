@@ -37,7 +37,8 @@ type Props = {
   onBind: (record: string, kind: string, id: number) => void
   onSync: (record: string) => void
   onSyncAll: () => void
-  onAddRecord: (name: string) => Promise<boolean>
+  onAddRecord: (name: string, recordType: 'A' | 'AAAA') => Promise<boolean>
+  onToggleRecordType?: (record: string, nextType: 'A' | 'AAAA') => void
   onRemoveRecord: (record: string) => void
   onReorder: (ordered: string[]) => void
   onOpenSettings: () => void
@@ -241,12 +242,14 @@ export default function DNSView({
   onSync,
   onSyncAll,
   onAddRecord,
+  onToggleRecordType,
   onRemoveRecord,
   onReorder,
   onOpenSettings,
 }: Props) {
   const [adding, setAdding] = useState(false)
   const [draft, setDraft] = useState('')
+  const [draftType, setDraftType] = useState<'A' | 'AAAA'>('A')
   const [saving, setSaving] = useState(false)
   // 拖拽排序：记录当前被拖的记录名与悬停目标，用于视觉反馈与松手换位
   const [dragRecord, setDragRecord] = useState<string | null>(null)
@@ -331,10 +334,11 @@ export default function DNSView({
     const name = draft.trim()
     if (!name) return
     setSaving(true)
-    const ok = await onAddRecord(name)
+    const ok = await onAddRecord(name, draftType)
     setSaving(false)
     if (ok) {
       setDraft('')
+      setDraftType('A')
       setAdding(false)
     }
   }
@@ -378,7 +382,11 @@ export default function DNSView({
       {dns.enabled && !dns.configured && (
         <div className="notice amber">
           <CircleSlash size={14} />
-          <span>还没填 Cloudflare Token / Key，同步会直接失败。</span>
+          <span>
+            {dns.provider === 'aliyun' || dns.provider === 'alidns'
+              ? '还没填阿里云 DNS AccessKey，同步会直接失败。'
+              : '还没填 Cloudflare Token / Key，同步会直接失败。'}
+          </span>
           <button className="btn ghost sm" onClick={onOpenSettings}>
             去设置
           </button>
@@ -388,21 +396,34 @@ export default function DNSView({
       {adding && (
         <div className="card card-pad dns-add">
           <div className="field" style={{ flex: 1 }}>
-            <label htmlFor="newRecord">新记录名</label>
-            <input
-              id="newRecord"
-              className="input"
-              value={draft}
-              autoFocus
-              onChange={(event) => setDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') void submit()
-                if (event.key === 'Escape') setAdding(false)
-              }}
-              placeholder="cdt-b.example.com"
-            />
+            <label htmlFor="newRecord">新记录名与类型</label>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input
+                id="newRecord"
+                className="input"
+                style={{ flex: 1 }}
+                value={draft}
+                autoFocus
+                onChange={(event) => setDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') void submit()
+                  if (event.key === 'Escape') setAdding(false)
+                }}
+                placeholder="cdt-b.example.com"
+              />
+              <select
+                aria-label="记录类型"
+                className="select"
+                style={{ width: 112 }}
+                value={draftType}
+                onChange={(event) => setDraftType(event.target.value === 'AAAA' ? 'AAAA' : 'A')}
+              >
+                <option value="A">A (IPv4)</option>
+                <option value="AAAA">AAAA (IPv6)</option>
+              </select>
+            </div>
             <div className="hint">
-              必须是在 Cloudflare 里已经存在的 A 记录；Zone ID 留空时会按根域自动反查。
+              支持 Cloudflare 与阿里云 DNS；支持 A（IPv4）与 AAAA（IPv6）记录。若在设置里开启「自动创建缺失记录」，云端不存在时会自动新建。
             </div>
           </div>
           <div className="dns-add-actions">
@@ -466,10 +487,24 @@ export default function DNSView({
                   <GripVertical size={13} className="drag-handle" aria-hidden />
                   <Globe2 size={15} style={{ color: 'var(--accent)', flex: 'none' }} />
                   <code className="dns-name">{record.record}</code>
+                  <button
+                    type="button"
+                    className="dns-tag"
+                    style={{ cursor: onToggleRecordType ? 'pointer' : 'default', border: 'none' }}
+                    title="点击切换 A (IPv4) / AAAA (IPv6) 记录类型"
+                    onClick={() =>
+                      onToggleRecordType?.(
+                        record.record,
+                        (record.record_type ?? 'A') === 'AAAA' ? 'A' : 'AAAA',
+                      )
+                    }
+                  >
+                    {record.record_type ?? 'A'}
+                  </button>
                   <Badge tone={meta.tone} dot>
                     {meta.text}
                   </Badge>
-                  {dns.proxied && <span className="dns-tag">CDN 代理</span>}
+                  {dns.provider === 'cloudflare' && dns.proxied && <span className="dns-tag">CDN 代理</span>}
                   <div className="dns-row-actions">
                     <button
                       className="btn ghost icon sm"

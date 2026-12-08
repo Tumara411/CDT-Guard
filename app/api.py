@@ -13,9 +13,9 @@ import time
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
-from . import aliyun, balance, billing, ddns, dns, messages, notify, owners, repo, security, settings
+from . import aliyun, balance, billing, ddns, dns, messages, notify, ops, owners, repo, security, settings
 from .shift import (
     PHASE_BREAKER,
     PHASE_ERROR,
@@ -130,6 +130,12 @@ def group_state(
 SETTING_LABELS = {
     "timezone": "时区",
     "traffic_threshold_pct": "流量阈值",
+    "traffic_warn_pct": "流量预警线",
+    "force_stop_on_limit": "超限强制停机",
+    "balance_warn_cny": "低余额预警(CNY)",
+    "balance_warn_usd": "低余额预警(USD)",
+    "cost_warn_cny": "账单预算预警(CNY)",
+    "cost_warn_usd": "账单预算预警(USD)",
     "reconcile_interval": "同步间隔",
     "reconcile_offset": "巡检起始秒",
     "daily_report_enabled": "每日汇总",
@@ -143,12 +149,16 @@ SETTING_LABELS = {
     "notify_on_limit_stop": "超限停机通知（单台）",
     "notify_on_error": "异常通知",
     "notify_on_keepalive": "保活通知",
+    "notify_on_warn": "预警通知",
     "ddns_enabled": "DDNS 开关",
     "ddns_provider": "DDNS 服务商",
     "ddns_cf_auth_mode": "DDNS 认证方式",
     "ddns_cf_email": "DDNS 账号",
     "ddns_cf_token": "DDNS Token",
     "ddns_cf_key": "DDNS Global Key",
+    "ddns_ali_ak": "阿里云 DNS AK",
+    "ddns_ali_sk": "阿里云 DNS SK",
+    "ddns_auto_create": "DDNS 自动创建记录",
     "ddns_zone_id": "Zone ID",
     "ddns_record": "默认域名",
     "ddns_records": "DDNS 记录名",
@@ -160,6 +170,7 @@ SETTING_LABELS = {
     "notify_tg_token": "Telegram Token",
     "notify_tg_chat_id": "Telegram Chat",
     "notify_tg_proxy": "Telegram 代理",
+    "notify_tg_api_base": "Telegram 反代地址",
     "notify_mail_enabled": "邮件开关",
     "notify_mail_host": "SMTP 主机",
     "notify_mail_port": "SMTP 端口",
@@ -226,9 +237,12 @@ def _config_from_draft(payload: dict[str, Any]) -> dict[str, str]:
     ddns = payload.get("ddns") or {}
     if ddns:
         put_bool("ddns_enabled", ddns.get("enabled"))
+        put("ddns_provider", ddns.get("provider"))
         put("ddns_cf_auth_mode", ddns.get("cf_auth_mode"))
         put("ddns_cf_email", ddns.get("cf_email"))
         put("ddns_zone_id", ddns.get("zone_id"))
+        put("ddns_ali_ak", ddns.get("ali_ak"))
+        put_bool("ddns_auto_create", ddns.get("auto_create"))
         put("ddns_ttl", ddns.get("ttl"))
         put_bool("ddns_proxied", ddns.get("proxied"))
         # 敏感字段：草稿有值就用草稿，留空回退已保存值
@@ -236,12 +250,15 @@ def _config_from_draft(payload: dict[str, Any]) -> dict[str, str]:
             cfg["ddns_cf_token"] = str(ddns["cf_token"])
         if ddns.get("cf_key"):
             cfg["ddns_cf_key"] = str(ddns["cf_key"])
+        if ddns.get("ali_sk"):
+            cfg["ddns_ali_sk"] = str(ddns["ali_sk"])
 
     tg = payload.get("telegram") or {}
     if tg:
         put_bool("notify_tg_enabled", tg.get("enabled"))
         put("notify_tg_chat_id", tg.get("chat_id"))
         put("notify_tg_proxy", tg.get("proxy"))
+        put("notify_tg_api_base", tg.get("api_base"))
         if tg.get("token"):
             cfg["notify_tg_token"] = str(tg["token"])
 
@@ -315,15 +332,50 @@ def _current_user(request: Request) -> str | None:
     return user
 
 
-def require_admin(request: Request) -> str:
+def _bearer_token(request: Request) -> str:
+    auth = request.headers.get("authorization", "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
+
+
+def _auth_context(request: Request) -> tuple[str | None, str, bool]:
+    """解析当前请求身份，返回 (user, scope, is_api_token)。"""
     user = _current_user(request)
+    if user:
+        return user, "admin", False
+    bearer = _bearer_token(request)
+    if bearer:
+        tok = repo.lookup_api_token(bearer)
+        if tok is not None:
+            return f"token:{tok['name']}", str(tok.get("scope") or "readonly"), True
+    return None, "", False
+
+
+def require_admin(request: Request) -> str:
+    user, scope, is_token = _auth_context(request)
     if not user:
         raise HTTPException(status_code=401, detail="未登录")
+    if is_token and scope == "readonly" and request.method not in ("GET", "HEAD", "OPTIONS"):
+        raise HTTPException(status_code=403, detail="只读 API Token 无权执行修改操作")
+    return user
+
+
+def require_full_admin(request: Request) -> str:
+    """高危接口（Token 管理、加密备份导出/恢复）强制要求管理员权限，拒绝只读 Token。"""
+    user, scope, _ = _auth_context(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="未登录")
+    if scope != "admin":
+        raise HTTPException(status_code=403, detail="需要管理员权限")
     return user
 
 
 def require_csrf(request: Request) -> None:
     if request.method in ("GET", "HEAD", "OPTIONS"):
+        return
+    # 使用 Bearer API Token 认证时不存在浏览器自动携带 Cookie 的 CSRF 风险
+    if _bearer_token(request) and not request.cookies.get(settings.SESSION_COOKIE):
         return
     cookie = request.cookies.get(settings.CSRF_COOKIE, "")
     header = request.headers.get("x-cdt-csrf", "")
@@ -566,8 +618,10 @@ def server_summary(
         "traffic_percent": round((used or 0) / quota * 100, 2) if used is not None else None,
         "instance_status": server.get("instance_status") or "Unknown",
         "stop_mode": repo.normalize_stop_mode(server.get("stop_mode")),
+        "force_stop": bool(server.get("force_stop")),
         "stopped_mode": server.get("stopped_mode") or "",
         "public_ip": server.get("public_ip") or "",
+        "public_ipv6": server.get("public_ipv6") or "",
         "traffic_checked_at": server.get("traffic_checked_at") or 0,
         "status_checked_at": server.get("status_checked_at") or 0,
         "secret_configured": server.get("secret_configured", False),
@@ -684,7 +738,7 @@ def register(app: FastAPI) -> None:
         }
 
     @app.post("/api/v1/setup")
-    def setup(payload: dict[str, Any]):  # noqa: ANN202
+    def setup(request: Request, payload: dict[str, Any]):  # noqa: ANN202
         if _is_initialized():
             raise HTTPException(status_code=409, detail="系统已初始化")
         username = str(payload.get("username") or "").strip()
@@ -702,7 +756,7 @@ def register(app: FastAPI) -> None:
         )
         repo.add_event("system", messages.ev("系统初始化完成"), f"已初始化 / 管理员 {username}")
         response = JSONResponse({"ok": True})
-        _attach_session(response, username)
+        _attach_session(response, username, request=request)
         return response
 
     # -- 登录 -----------------------------------------------------------
@@ -723,7 +777,7 @@ def register(app: FastAPI) -> None:
 
         _reset_failures(keys)
         response = JSONResponse({"ok": True, "username": username})
-        _attach_session(response, username)
+        _attach_session(response, username, request=request)
         return response
 
     @app.post("/api/v1/auth/logout")
@@ -833,6 +887,18 @@ def register(app: FastAPI) -> None:
     def save_server(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
         return {"id": repo.upsert_server(payload)}
+
+    @app.post("/api/v1/servers/batch")
+    def batch_import(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        require_csrf(request)
+        result = ops.batch_import_servers(payload)
+        if result["created"]:
+            repo.add_event(
+                "system",
+                messages.ev("批量导入实例完成"),
+                f"成功导入 {len(result['created'])} 台，失败 {len(result['errors'])} 台",
+            )
+        return result
 
     @app.post("/api/v1/servers/reorder")
     def reorder_servers(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
@@ -1077,11 +1143,23 @@ def register(app: FastAPI) -> None:
     @app.post("/api/v1/dns/records")
     def add_dns_record(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
-        name = dns.add_record(str(payload.get("record") or ""), repo.get_settings())
+        rtype = ddns.normalize_record_type(payload.get("record_type"))
+        name = dns.add_record(str(payload.get("record") or ""), repo.get_settings(), record_type=rtype)
         repo.add_event(
-            "dns", messages.ev("DNS 记录已添加", messages.obj_server(name)), f"已添加 / {name}"
+            "dns",
+            messages.ev("DNS 记录已添加", messages.obj_server(name)),
+            f"已添加 / {name}（{rtype}）",
         )
-        return {"record": name}
+        return {"record": name, "record_type": rtype}
+
+    @app.put("/api/v1/dns/records/{record}/type")
+    def update_dns_record_type(request: Request, record: str, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        require_csrf(request)
+        if repo.get_dns_record(record) is None:
+            raise HTTPException(status_code=404, detail="记录不存在")
+        rtype = ddns.normalize_record_type(payload.get("record_type"))
+        repo.set_dns_record_type(record, rtype)
+        return {"record": record, "record_type": rtype}
 
     @app.delete("/api/v1/dns/records/{record}")
     def remove_dns_record(request: Request, record: str, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
@@ -1139,6 +1217,12 @@ def register(app: FastAPI) -> None:
             "skin": config.get("skin") or "classic",
             "timezone": config.get("timezone"),
             "traffic_threshold_pct": config.get("traffic_threshold_pct"),
+            "traffic_warn_pct": config.get("traffic_warn_pct") or "0",
+            "force_stop_on_limit": config.get("force_stop_on_limit", "1") == "1",
+            "balance_warn_cny": config.get("balance_warn_cny") or "0",
+            "balance_warn_usd": config.get("balance_warn_usd") or "0",
+            "cost_warn_cny": config.get("cost_warn_cny") or "0",
+            "cost_warn_usd": config.get("cost_warn_usd") or "0",
             "reconcile_interval": config.get("reconcile_interval"),
             "reconcile_offset": config.get("reconcile_offset") or "0",
             "billing_enabled": config.get("billing_enabled", "1") == "1",
@@ -1154,6 +1238,7 @@ def register(app: FastAPI) -> None:
             "notify_on_limit_stop": config.get("notify_on_limit_stop") == "1",
             "notify_on_error": config.get("notify_on_error") == "1",
             "notify_on_keepalive": config.get("notify_on_keepalive") == "1",
+            "notify_on_warn": config.get("notify_on_warn", "1") == "1",
             "ddns": {
                 "enabled": config.get("ddns_enabled") == "1",
                 "provider": config.get("ddns_provider") or "cloudflare",
@@ -1161,6 +1246,9 @@ def register(app: FastAPI) -> None:
                 "cf_token_configured": bool(config.get("ddns_cf_token")),
                 "cf_email": config.get("ddns_cf_email") or "",
                 "cf_key_configured": bool(config.get("ddns_cf_key")),
+                "ali_ak": config.get("ddns_ali_ak") or "",
+                "ali_sk_configured": bool(config.get("ddns_ali_sk")),
+                "auto_create": config.get("ddns_auto_create") == "1",
                 "zone_id": config.get("ddns_zone_id") or "",
                 "record": ddns.default_record(config),
                 "records": ddns.records(config),
@@ -1174,6 +1262,7 @@ def register(app: FastAPI) -> None:
                 "token_configured": bool(config.get("notify_tg_token")),
                 "chat_id": config.get("notify_tg_chat_id") or "",
                 "proxy": config.get("notify_tg_proxy") or "",
+                "api_base": config.get("notify_tg_api_base") or "",
             },
             "email": {
                 "enabled": config.get("notify_mail_enabled") == "1",
@@ -1231,6 +1320,26 @@ def register(app: FastAPI) -> None:
             if not 50 <= percent <= 100:
                 raise ValueError("流量阈值百分比应在 50–100 之间")
             updates["traffic_threshold_pct"] = str(percent)
+        if payload.get("traffic_warn_pct") is not None:
+            warn_pct = _as_int(payload["traffic_warn_pct"], "流量预警百分比")
+            if not 0 <= warn_pct <= 99:
+                raise ValueError("流量预警百分比应在 0–99 之间（0 表示关闭）")
+            updates["traffic_warn_pct"] = str(warn_pct)
+        put_bool("force_stop_on_limit", payload.get("force_stop_on_limit"))
+        for warn_key, warn_label in (
+            ("balance_warn_cny", "低余额预警(CNY)"),
+            ("balance_warn_usd", "低余额预警(USD)"),
+            ("cost_warn_cny", "账单预算预警(CNY)"),
+            ("cost_warn_usd", "账单预算预警(USD)"),
+        ):
+            if payload.get(warn_key) is not None:
+                try:
+                    val = float(payload[warn_key] or 0)
+                except (TypeError, ValueError):
+                    raise ValueError(f"{warn_label}必须是数字") from None
+                if not math.isfinite(val) or val < 0:
+                    raise ValueError(f"{warn_label}不能为负数")
+                updates[warn_key] = f"{val:g}"
         if payload.get("reconcile_interval") is not None:
             interval = _as_int(payload["reconcile_interval"], "同步间隔")
             if not 30 <= interval <= 3600:
@@ -1271,6 +1380,7 @@ def register(app: FastAPI) -> None:
             "notify_on_limit_stop",
             "notify_on_error",
             "notify_on_keepalive",
+            "notify_on_warn",
         ):
             put_bool(key, payload.get(key))
 
@@ -1281,6 +1391,8 @@ def register(app: FastAPI) -> None:
             put_str("ddns_cf_auth_mode", ddns_payload.get("cf_auth_mode"))
             put_str("ddns_cf_email", ddns_payload.get("cf_email"))
             put_str("ddns_zone_id", ddns_payload.get("zone_id"))
+            put_str("ddns_ali_ak", ddns_payload.get("ali_ak"))
+            put_bool("ddns_auto_create", ddns_payload.get("auto_create"))
             records_payload = ddns_payload.get("records")
             if records_payload is not None:
                 if not isinstance(records_payload, list):
@@ -1310,12 +1422,19 @@ def register(app: FastAPI) -> None:
                 updates["ddns_cf_token"] = str(ddns_payload["cf_token"])
             if ddns_payload.get("cf_key"):
                 updates["ddns_cf_key"] = str(ddns_payload["cf_key"])
+            if ddns_payload.get("ali_sk"):
+                updates["ddns_ali_sk"] = str(ddns_payload["ali_sk"])
 
         tg = payload.get("telegram") or {}
         if tg:
             put_bool("notify_tg_enabled", tg.get("enabled"))
             put_str("notify_tg_chat_id", tg.get("chat_id"))
             put_str("notify_tg_proxy", tg.get("proxy"))
+            if tg.get("api_base") is not None:
+                base_val = str(tg.get("api_base") or "").strip().rstrip("/")
+                if base_val and not base_val.startswith(("http://", "https://")):
+                    raise ValueError("Telegram 反代地址必须以 http:// 或 https:// 开头")
+                updates["notify_tg_api_base"] = base_val
             if tg.get("token"):
                 updates["notify_tg_token"] = str(tg["token"])
 
@@ -1382,7 +1501,7 @@ def register(app: FastAPI) -> None:
             # 改用户名 / 改密码的这个浏览器要留住，给它发一张新票据；
             # 改了用户名就用新名字签，否则沿用票据里的 user
             response = JSONResponse({"ok": True, "username": new_session_user or user})
-            _attach_session(response, new_session_user or user, bumped_epoch)
+            _attach_session(response, new_session_user or user, bumped_epoch, request=request)
             return response
         return {"ok": True}
 
@@ -1394,7 +1513,11 @@ def register(app: FastAPI) -> None:
         # 这样改完 token / 主机地址不用先保存就能直接点「测试」。
         config = _config_from_draft(payload or {})
         if channel == "ddns":
-            result = ddns.test(config)
+            rtypes = {
+                str(r["record"]): str(r.get("record_type") or "A")
+                for r in repo.list_dns_records()
+            }
+            result = ddns.test(config, record_types=rtypes)
             return {
                 "ok": result.status.startswith("✅"),
                 "status": result.status,
@@ -1415,6 +1538,69 @@ def register(app: FastAPI) -> None:
             return {"ok": False, "detail": notify.safe_error(exc, config)}
         return {"ok": True, "detail": "已发送"}
 
+    # -- API Token 管理 --------------------------------------------------
+    @app.get("/api/v1/tokens")
+    def list_tokens(user: str = Depends(require_full_admin)):  # noqa: ANN202, ARG001
+        return {"items": repo.list_api_tokens()}
+
+    @app.post("/api/v1/tokens")
+    def create_token(request: Request, payload: dict[str, Any], user: str = Depends(require_full_admin)):  # noqa: ANN202, ARG001
+        require_csrf(request)
+        created = repo.create_api_token(
+            str(payload.get("name") or ""), str(payload.get("scope") or "readonly")
+        )
+        repo.add_event(
+            "system",
+            messages.ev("已创建 API Token"),
+            f"名称：{created['name']}（权限：{created['scope']}）",
+        )
+        return created
+
+    @app.delete("/api/v1/tokens/{token_id}")
+    def remove_token(request: Request, token_id: int, user: str = Depends(require_full_admin)):  # noqa: ANN202, ARG001
+        require_csrf(request)
+        if not repo.delete_api_token(token_id):
+            raise HTTPException(status_code=404, detail="API Token 不存在")
+        repo.add_event("system", messages.ev("已吊销 API Token"), f"Token #{token_id}")
+        return {"ok": True}
+
+    # -- 一键加密备份 / 恢复 --------------------------------------------
+    @app.post("/api/v1/backup/export")
+    def backup_export(request: Request, payload: dict[str, Any], user: str = Depends(require_full_admin)):  # noqa: ANN202, ARG001
+        require_csrf(request)
+        envelope = ops.export_backup(str(payload.get("passphrase") or ""))
+        repo.add_event("system", messages.ev("已导出加密配置备份"), "PBKDF2-SHA256 + AES-256-GCM")
+        return envelope
+
+    @app.post("/api/v1/backup/import")
+    def backup_import(request: Request, payload: dict[str, Any], user: str = Depends(require_full_admin)):  # noqa: ANN202, ARG001
+        require_csrf(request)
+        backup_data = payload.get("backup")
+        if isinstance(backup_data, str):
+            try:
+                backup_data = json.loads(backup_data)
+            except json.JSONDecodeError as exc:
+                raise ValueError("备份文件内容不是合法 JSON") from exc
+        summary = ops.import_backup(
+            backup_data,
+            str(payload.get("passphrase") or ""),
+            mode=str(payload.get("mode") or "merge"),
+        )
+        repo.add_event(
+            "system",
+            messages.ev("已恢复加密配置备份"),
+            f"模式 {summary['mode']} / 实例 {summary['servers']} 台、保活 {summary['keepalives']}、换班组 {summary['groups']}、均衡组 {summary['balances']}、DNS {summary['dns_records']}",
+        )
+        return summary
+
+    # -- Prometheus 监控指标 --------------------------------------------
+    @app.get("/metrics")
+    def prometheus_metrics(user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        return PlainTextResponse(
+            ops.render_prometheus_metrics(),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
+
     # -- 事件 -----------------------------------------------------------
     @app.get("/api/v1/events")
     def events(limit: int = 100, kind: str = "", level: str = "", user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
@@ -1425,13 +1611,34 @@ def register(app: FastAPI) -> None:
 # 会话 cookie
 # --------------------------------------------------------------------------
 
-def _attach_session(response: JSONResponse, username: str, epoch: int | None = None) -> None:
+def _is_secure_request(request: Request | None) -> bool:
+    mode = settings.SECURE_COOKIE
+    if mode in ("1", "true", "yes", "on"):
+        return True
+    if mode in ("0", "false", "no", "off"):
+        return False
+    if request is None:
+        return False
+    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    if proto == "https":
+        return True
+    return request.url.scheme == "https"
+
+
+def _attach_session(
+    response: JSONResponse,
+    username: str,
+    epoch: int | None = None,
+    request: Request | None = None,
+) -> None:
     token = security.issue_session(username, _session_epoch() if epoch is None else epoch)
+    secure = _is_secure_request(request)
     response.set_cookie(
         settings.SESSION_COOKIE,
         token,
         max_age=settings.SESSION_TTL_SECONDS,
         httponly=True,
+        secure=secure,
         samesite="lax",
         path="/",
     )
@@ -1440,6 +1647,7 @@ def _attach_session(response: JSONResponse, username: str, epoch: int | None = N
         security.new_csrf_token(),
         max_age=settings.SESSION_TTL_SECONDS,
         httponly=False,
+        secure=secure,
         samesite="lax",
         path="/",
     )

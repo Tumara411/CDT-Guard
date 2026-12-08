@@ -5,14 +5,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import inspect
+import ipaddress
 import json
 import logging
 import re
 import socket
 import threading
 import time
-from typing import Any
+from typing import Any, Iterator
 
 from . import settings
 
@@ -382,33 +385,193 @@ def get_instance_bill(account: dict, cycle: str) -> dict[str, Any]:
     return {"total": round(total, 2), "site": site}
 
 
+_client_cache: dict[tuple[str, str, str, int], Any] = {}
+_client_lock = threading.Lock()
+_CLIENT_CACHE_MAX = 128
+
+
+def _ak_hash(account: dict) -> str:
+    raw = f"{account.get('access_key_id') or ''}:{account.get('access_key_secret') or ''}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+
+
 def _client(account: dict, region: str | None = None) -> "AcsClient":
     if not _SDK_READY:
         raise AliyunError("阿里云 SDK 未安装，无法调用真实接口")
-    return AcsClient(
-        account["access_key_id"],
-        account["access_key_secret"],
-        region or account["region_id"],
-        timeout=int(settings.HTTP_TIMEOUT),
-    )
+    ak = str(account.get("access_key_id") or "")
+    sk = str(account.get("access_key_secret") or "")
+    reg = str(region or account.get("region_id") or "")
+    timeout = int(settings.HTTP_TIMEOUT)
+    key = (ak, hashlib.sha256(sk.encode("utf-8")).hexdigest()[:16], reg, timeout)
+    with _client_lock:
+        cached = _client_cache.get(key)
+        if cached is not None:
+            return cached
+        if len(_client_cache) >= _CLIENT_CACHE_MAX:
+            _client_cache.clear()
+        client = AcsClient(ak, sk, reg, timeout=timeout)
+        _client_cache[key] = client
+        return client
+
+
+# --------------------------------------------------------------------------
+# 单轮巡检共享缓存：同账号 CDT 流量去重 + 同 (AK, Region) ECS 批量预取
+# --------------------------------------------------------------------------
+
+_cycle_lock = threading.Lock()
+_cycle_depth = 0
+_cycle_cdt: dict[str, tuple[list[dict[str, Any]], bool]] = {}
+_cycle_cdt_locks: dict[str, threading.Lock] = {}
+_cycle_ecs: dict[tuple[str, str, str], "InstanceInfo"] = {}
+
+
+@contextlib.contextmanager
+def reconcile_cache() -> Iterator[None]:
+    """开启一轮巡检共享缓存（可嵌套、线程安全）。
+
+    同一轮内：
+    - 同账号的多台机器共用一次 ListCdtInternetTraffic 返回结果；
+    - 同账号同地域的多台机器通过 prefetch_instances 合并成一次 DescribeInstances。
+    退出上下文立即清空，绝不跨轮残留，不影响单测及下次实时状态判定。
+    """
+    global _cycle_depth
+    with _cycle_lock:
+        _cycle_depth += 1
+    try:
+        yield
+    finally:
+        with _cycle_lock:
+            _cycle_depth = max(0, _cycle_depth - 1)
+            if _cycle_depth == 0:
+                _cycle_cdt.clear()
+                _cycle_cdt_locks.clear()
+                _cycle_ecs.clear()
+
+
+def _in_cycle_cache() -> bool:
+    with _cycle_lock:
+        return _cycle_depth > 0
 
 
 class InstanceInfo:
-    __slots__ = ("status", "stopped_mode", "public_ip", "region_id")
+    __slots__ = ("status", "stopped_mode", "public_ip", "region_id", "public_ipv6")
 
-    def __init__(self, status: str, stopped_mode: str, public_ip: str, region_id: str = "") -> None:
+    def __init__(
+        self,
+        status: str,
+        stopped_mode: str,
+        public_ip: str,
+        region_id: str = "",
+        public_ipv6: str = "",
+    ) -> None:
         self.status = status
         self.stopped_mode = stopped_mode
         self.public_ip = public_ip
         self.region_id = region_id
+        self.public_ipv6 = public_ipv6
 
     def to_dict(self) -> dict[str, str]:
         return {
             "status": self.status,
             "stopped_mode": self.stopped_mode,
             "public_ip": self.public_ip,
+            "public_ipv6": self.public_ipv6,
             "region_id": self.region_id,
         }
+
+
+def _extract_public_ipv6(instance: dict[str, Any]) -> str:
+    """从 ECS DescribeInstances 响应中提取首个公网 IPv6 地址（忽略链路本地与私网地址）。"""
+    candidates: list[str] = []
+    nis = (instance.get("NetworkInterfaces") or {}).get("NetworkInterface") or []
+    for ni in nis:
+        if not isinstance(ni, dict):
+            continue
+        ipv6_sets = (ni.get("Ipv6Sets") or {}).get("Ipv6Address") or []
+        if isinstance(ipv6_sets, list):
+            for entry in ipv6_sets:
+                if isinstance(entry, dict):
+                    addr = str(entry.get("Ipv6Address") or "").strip()
+                else:
+                    addr = str(entry or "").strip()
+                if addr:
+                    candidates.append(addr)
+    for addr in candidates:
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if ip.version == 6 and ip.is_global and not (ip.is_private or ip.is_link_local or ip.is_loopback):
+            return str(ip)
+    return ""
+
+
+def _parse_instance_info(instance: dict[str, Any]) -> InstanceInfo:
+    status = str(instance.get("Status") or "")
+    mode = str(instance.get("StoppedMode") or "")
+    region = str(instance.get("RegionId") or instance.get("ZoneId") or "").strip()
+    eip = (instance.get("EipAddress") or {}).get("IpAddress")
+    if eip:
+        public_ip = str(eip)
+    else:
+        addresses = (instance.get("PublicIpAddress") or {}).get("IpAddress") or []
+        public_ip = str(addresses[0]) if addresses else ""
+    public_ipv6 = _extract_public_ipv6(instance)
+    return InstanceInfo(status, mode, public_ip, region, public_ipv6)
+
+
+def prefetch_instances(accounts: list[dict[str, Any]]) -> int:
+    """对同账号同地域的 ≥2 台实例执行批量 DescribeInstances（每批最多 100 台），结果写入本轮缓存。
+
+    仅在 reconcile_cache() 激活、非 DRY_RUN 且 get_instance 未被测试 monkeypatch 时生效。
+    失败时静默降级，由后续单机 get_instance 独立处理与上报各自错误。
+    """
+    if settings.DRY_RUN or not _SDK_READY or not _in_cycle_cache():
+        return 0
+    if get_instance is not _ORIG_GET_INSTANCE:
+        return 0
+
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for acc in accounts:
+        ak = str(acc.get("access_key_id") or "").strip()
+        sk = str(acc.get("access_key_secret") or "").strip()
+        reg = str(acc.get("region_id") or "").strip()
+        iid = str(acc.get("instance_id") or "").strip()
+        if not (ak and sk and reg and iid):
+            continue
+        groups.setdefault((_ak_hash(acc), reg), []).append(acc)
+
+    prefetched = 0
+    for (ak_key, reg), items in groups.items():
+        if len(items) < 2:
+            continue
+        seen_ids: list[str] = []
+        for acc in items:
+            iid = str(acc["instance_id"]).strip()
+            if iid not in seen_ids:
+                seen_ids.append(iid)
+        sample = items[0]
+        for offset in range(0, len(seen_ids), 100):
+            chunk = seen_ids[offset : offset + 100]
+            try:
+                client = _client(sample, reg)
+                request = DescribeInstancesRequest.DescribeInstancesRequest()
+                request.set_InstanceIds(json.dumps(chunk))
+                request.set_PageSize(100)
+                raw = client.do_action_with_exception(request)
+                data = json.loads(raw.decode("utf-8"))
+                instances = (data.get("Instances") or {}).get("Instance") or []
+                with _cycle_lock:
+                    if _cycle_depth <= 0:
+                        return prefetched
+                    for inst in instances:
+                        iid = str(inst.get("InstanceId") or "").strip()
+                        if iid:
+                            _cycle_ecs[(ak_key, reg, iid)] = _parse_instance_info(inst)
+                            prefetched += 1
+            except Exception as exc:  # noqa: BLE001 - 批量预取失败时静默回退到单机查询
+                log.debug("批量预取 ECS 状态失败 region=%s count=%s: %s", reg, len(chunk), brief_error(exc))
+    return prefetched
 
 
 def sdk_ready() -> bool:
@@ -547,9 +710,25 @@ def get_traffic_gb(account: dict) -> float | None:
     """
     if settings.DRY_RUN:
         return float(_mock(account)["traffic"])
-    client = _client(account, CDT_REGION)
+    use_cache = _in_cycle_cache()
+    ak_key = _ak_hash(account) if use_cache else ""
     try:
-        details, complete = _cdt_traffic_details(client)
+        if use_cache:
+            with _cycle_lock:
+                per_ak_lock = _cycle_cdt_locks.setdefault(ak_key, threading.Lock())
+            with per_ak_lock:
+                cached = _cycle_cdt.get(ak_key)
+                if cached is not None:
+                    details, complete = cached
+                else:
+                    client = _client(account, CDT_REGION)
+                    details, complete = _cdt_traffic_details(client)
+                    with _cycle_lock:
+                        if _cycle_depth > 0:
+                            _cycle_cdt[ak_key] = (details, complete)
+        else:
+            client = _client(account, CDT_REGION)
+            details, complete = _cdt_traffic_details(client)
     except Exception as exc:
         raise AliyunError(f"CDT 流量查询失败：{brief_error(exc)}") from exc
     if not details:
@@ -585,7 +764,18 @@ def get_instance(account: dict) -> InstanceInfo:
                 state["stopped_mode"],
                 state["public_ip"],
                 str(account.get("region_id") or ""),
+                str(state.get("public_ipv6") or ""),
             )
+    if _in_cycle_cache():
+        cache_key = (
+            _ak_hash(account),
+            str(account.get("region_id") or "").strip(),
+            str(account.get("instance_id") or "").strip(),
+        )
+        with _cycle_lock:
+            cached = _cycle_ecs.pop(cache_key, None)
+        if cached is not None:
+            return cached
     client = _client(account)
     request = DescribeInstancesRequest.DescribeInstancesRequest()
     request.set_InstanceIds(json.dumps([account["instance_id"]]))
@@ -605,16 +795,7 @@ def get_instance(account: dict) -> InstanceInfo:
     except Exception as exc:
         raise AliyunError(f"实例状态查询失败：{brief_error(exc)}") from exc
 
-    status = str(instance.get("Status") or "")
-    mode = str(instance.get("StoppedMode") or "")
-    region = str(instance.get("RegionId") or instance.get("ZoneId") or "").strip()
-    eip = (instance.get("EipAddress") or {}).get("IpAddress")
-    if eip:
-        public_ip = str(eip)
-    else:
-        addresses = (instance.get("PublicIpAddress") or {}).get("IpAddress") or []
-        public_ip = str(addresses[0]) if addresses else ""
-    return InstanceInfo(status, mode, public_ip, region)
+    return _parse_instance_info(instance)
 
 
 def _error_code(exc: Exception) -> str:
@@ -670,17 +851,25 @@ def start_instance(account: dict) -> None:
         raise AliyunError(f"启动实例失败：{brief_error(exc)}", kind=classify_error(exc)) from exc
 
 
-def stop_instance(account: dict, mode: str = "StopCharging", fallback: bool = False) -> str:
+def stop_instance(
+    account: dict,
+    mode: str = "StopCharging",
+    fallback: bool = False,
+    force: bool = False,
+) -> str:
     """mode=StopCharging 为「节省停机」，不计实例规格费用。
 
     fallback=True 时，如果实例不支持节省停机（部分规格 / 包年包月按固定价），
     自动退化成普通停机，避免手动关机直接报错没法用。
 
+    force=True 时携带 ForceStop=True 强制停机，适合流量超限/全局熔断等紧急场景，
+    避免系统高负载卡死导致软关机长时间不生效、继续烧流量。
+
     返回**实际生效**的停机模式（走了 fallback 就是 "Stop"），调用方据此写文案 ——
     退化成普通停机还报「已节省停机」是在骗人，那台机器照常收规格费。
     """
     if settings.DRY_RUN:
-        log.info("[dry-run] stop %s mode=%s", account.get("instance_id"), mode)
+        log.info("[dry-run] stop %s mode=%s force=%s", account.get("instance_id"), mode, force)
         with _MOCK_LOCK:
             state = _mock(account)
             delay = _mock_op_delay()
@@ -699,6 +888,8 @@ def stop_instance(account: dict, mode: str = "StopCharging", fallback: bool = Fa
     request = StopInstancesRequest.StopInstancesRequest()
     request.set_InstanceIds([account["instance_id"]])
     request.set_StoppedMode(mode)
+    if force:
+        request.set_ForceStop(True)
     try:
         client.do_action_with_exception(request)
         return mode
@@ -714,6 +905,8 @@ def stop_instance(account: dict, mode: str = "StopCharging", fallback: bool = Fa
         if fallback and mode != "Stop":
             log.warning("节省停机失败，退化为普通停机: %s", brief_error(exc))
             request.set_StoppedMode("Stop")
+            if force:
+                request.set_ForceStop(True)
             try:
                 client.do_action_with_exception(request)
                 return "Stop"
@@ -722,3 +915,28 @@ def stop_instance(account: dict, mode: str = "StopCharging", fallback: bool = Fa
                     f"停止实例失败：{brief_error(retry_exc)}", kind=classify_error(retry_exc)
                 ) from retry_exc
         raise AliyunError(f"停止实例失败：{brief_error(exc)}", kind=classify_error(exc)) from exc
+
+
+def call_stop_instance(
+    account: dict,
+    mode: str = "StopCharging",
+    fallback: bool = False,
+    force: bool = False,
+) -> str:
+    """兼容调用 stop_instance：仅在目标实现支持 force 参数时透传 force，避免破坏旧单测桩。"""
+    if force:
+        if stop_instance is _ORIG_STOP_INSTANCE:
+            return stop_instance(account, mode, fallback=fallback, force=True)
+        try:
+            sig = inspect.signature(stop_instance)
+            if "force" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return stop_instance(account, mode, fallback=fallback, force=True)
+        except (TypeError, ValueError):
+            pass
+    return stop_instance(account, mode, fallback=fallback)
+
+
+_ORIG_GET_INSTANCE = get_instance
+_ORIG_STOP_INSTANCE = stop_instance

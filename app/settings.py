@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "cdt-management"
-VERSION = "1.8.6"
+VERSION = "2.0.0"
 
 DATA_DIR = Path(os.environ.get("CDT_DATA_DIR", "./data")).resolve()
 DB_PATH = DATA_DIR / "cdt-management.db"
@@ -23,10 +23,16 @@ BOOTSTRAP_PASSWORD = os.environ.get("CDT_ADMIN_PASSWORD", "").strip()
 BRAND = os.environ.get("CDT_BRAND", "CDT-Management")
 
 # 「关于」里检查更新用的仓库
-REPO = os.environ.get("CDT_REPO", "BeacherZ/cdt-management")
+REPO = os.environ.get("CDT_REPO", "Tumara411/cdt-management")
 
 # 对账间隔（秒）。低于 30 秒会打爆阿里云 API 配额。
 RECONCILE_INTERVAL = max(30, int(os.environ.get("CDT_RECONCILE_INTERVAL", "60")))
+
+# 并发刷新线程池大小（多实例场景并行拉取 ECS / CDT / 账单）
+REFRESH_WORKERS = max(1, min(16, int(os.environ.get("CDT_REFRESH_WORKERS", "6"))))
+
+# 会话 Cookie Secure 标志：auto（识别 HTTPS / X-Forwarded-Proto）/ 1 / 0
+SECURE_COOKIE = os.environ.get("CDT_SECURE_COOKIE", "auto").strip().lower()
 
 # 单次阿里云 / HTTP 调用超时
 HTTP_TIMEOUT = float(os.environ.get("CDT_HTTP_TIMEOUT", "12"))

@@ -1,6 +1,16 @@
-# CDT-Management
+# CDT-Management (Enhanced v2.0)
 
-**Docker 搭建的网页管理面板：阿里云 CDT 实例的单机保活 + 多机联合换班 + 多机流量均衡 + DDNS + 通知。**
+**Docker 搭建的网页管理面板：阿里云 CDT 实例的单机保活 + 多机联合换班 + 多机流量均衡 + 多服务商双栈 DDNS + 预警通知。**
+
+> 基于 [BeacherZ/cdt-management](https://github.com/BeacherZ/cdt-management)（MIT）深度强化优化，保留全部原有稳定性设计并大幅增强性能、防烧钱、DDNS、安全与运维能力。
+
+### 🚀 v2.0 强力优化亮点
+
+- **并发巡检与 API 合并**：保活、闲散、换班组、流量均衡与账单均升级为有界线程池并发刷新（`CDT_REFRESH_WORKERS`）；单轮巡检内自动合并同账号 CDT 流量查询与同地域 `DescribeInstances` 批量预取（100 台/批），并缓存复用 `AcsClient` 连接池。
+- **防烧钱增强**：支持单实例与超限/熔断紧急场景自动启用 **`ForceStop=true` 强制停机**；新增**多级流量预警**（达停机阈值 N% 提前告警）、**低余额预警（CNY/USD）**与**月账单预算预警**。
+- **DDNS 与通知全面升级**：新增**阿里云 DNS（Alidns）**支持与 **IPv6（`AAAA`）**双栈同步；修复 `.com.cn` / `.co.uk` / `.eu.org` 等多级后缀自动识别；Cloudflare 新增 Zone/Record ID 缓存与**缺失记录自动创建**；Telegram 支持自定义反代 API 地址（免代理直连 CF Worker）。
+- **安全加固与运维工具**：自动识别 HTTPS / 反代设置 Cookie `Secure` 标志并附加全套安全响应头；新增**只读/管理外部 API Token**、**Prometheus `/metrics` 指标端点**、**PBKDF2+AES-256-GCM 一键加密配置备份/跨机恢复**，以及 **CSV/JSON 批量导入实例**。
+- **工程架构瘦身**：将重复维护的 `web/` 与 `web-glass/` 合并为单套前端工程（单次构建，双皮肤即时切换），迁移至 FastAPI `lifespan`，GitHub Actions 集成全量单测与自动多架构镜像发布。
 
 四个模块各管一段，互不干扰：
 
@@ -165,13 +175,13 @@
 ### 方式一：一键脚本（最省事）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/BeacherZ/cdt-management/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Tumara411/cdt-management/main/install.sh | bash
 ```
 
 内部走方式三的 `docker run`；没装 Docker 会自动装。换端口或目录加环境变量：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/BeacherZ/cdt-management/main/install.sh | PORT=18282 DIR=/srv/cdt bash
+curl -fsSL https://raw.githubusercontent.com/Tumara411/cdt-management/main/install.sh | PORT=18282 DIR=/srv/cdt bash
 ```
 
 **升级**：重跑同一条命令。已是最新就不动容器，有新版本才重建，数据不动。
@@ -181,7 +191,7 @@ curl -fsSL https://raw.githubusercontent.com/BeacherZ/cdt-management/main/instal
 ```yaml
 services:
   cdt-management:
-    image: ghcr.io/beacherz/cdt-management:latest
+    image: ghcr.io/tumara411/cdt-management:latest
     container_name: cdt-management
     restart: unless-stopped
     init: true
@@ -217,13 +227,13 @@ docker run -d --name cdt-management --restart unless-stopped --init \
   -e TZ=Asia/Shanghai \
   -e CDT_DATA_DIR=/data \
   -v /opt/docker/cdt-management:/data \
-  ghcr.io/beacherz/cdt-management:latest
+  ghcr.io/tumara411/cdt-management:latest
 ```
 
 **升级**：
 
 ```bash
-docker pull ghcr.io/beacherz/cdt-management:latest
+docker pull ghcr.io/tumara411/cdt-management:latest
 docker rm -f cdt-management
 # 再把上面那条 docker run 原样粘一次，挂载目录不动，数据不会丢
 ```
@@ -234,10 +244,10 @@ Windows 挂载路径写成 `-v D:/docker/cdt-management:/data`。
 
 ```bash
 # 只删本项目（容器、镜像和数据目录一起删）
-curl -fsSL https://raw.githubusercontent.com/BeacherZ/cdt-management/main/install.sh | UNINSTALL=1 bash
+curl -fsSL https://raw.githubusercontent.com/Tumara411/cdt-management/main/install.sh | UNINSTALL=1 bash
 
 # 连 Docker 一起卸（本机所有容器和镜像都会没）
-curl -fsSL https://raw.githubusercontent.com/BeacherZ/cdt-management/main/install.sh | UNINSTALL=docker bash
+curl -fsSL https://raw.githubusercontent.com/Tumara411/cdt-management/main/install.sh | UNINSTALL=docker bash
 ```
 
 两条都会再确认一次 `yes`。

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import json
 import logging
 import os
 from pathlib import Path
+from typing import AsyncIterator
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -38,22 +40,47 @@ def create_app() -> FastAPI:
     db.init_db()
     _bootstrap_admin()
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        # 老版本把域名直接写在换班组上，启动时接进绑定表（只接还没绑过的）
+        try:
+            config = repo.get_settings()
+            dns.sync_registry(config)
+            dns.adopt_legacy(config)
+        except Exception:  # noqa: BLE001
+            log.exception("DNS 绑定初始化失败，等待下次对账重试")
+        scheduler.start()
+        log.info("%s v%s 已启动，数据目录 %s", settings.BRAND, settings.VERSION, settings.DATA_DIR)
+        try:
+            yield
+        finally:
+            scheduler.stop()
+
     app = FastAPI(
         title=settings.BRAND,
         version=settings.VERSION,
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=lifespan,
     )
+
+    @app.middleware("http")
+    async def _security_headers(request: Request, call_next):  # noqa: ANN001, ANN202
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        return response
+
     api.register(app)
 
     static = _static_dir()
     if static is not None:
-        # 两套皮肤各自带 assets：classic 在 static/assets，glass 在 static/glass/assets。
-        # 都挂出来，index.html 按皮肤引用各自那份（/assets/... 或 /glass/assets/...）
-        for prefix, folder in (("/assets", static / "assets"), ("/glass/assets", static / "glass" / "assets")):
-            if folder.exists():
-                app.mount(prefix, StaticFiles(directory=str(folder)), name=prefix.strip("/").replace("/", "_"))
+        assets_dir = static / "assets"
+        if assets_dir.exists():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
         def _boot_script() -> str:
             """把后端真实设置注入 index.html，首屏直接用它，避免刷新时主题/皮肤闪一下。"""
@@ -80,15 +107,8 @@ def create_app() -> FastAPI:
             # is_relative_to 才是真正的目录包含判断；字符串 startswith 会放过 static2/ 这类同前缀目录
             if full_path and candidate.is_file() and candidate.is_relative_to(static.resolve()):
                 return FileResponse(candidate)
-            # SPA 入口：按后端 skin 设置选 classic 或 glass 那份 index.html，
-            # 并注入 __BOOT_THEME__ / __BOOT_SKIN__ 供首屏防闪
-            try:
-                skin = repo.get_settings().get("skin") or "classic"
-            except Exception:
-                skin = "classic"
-            entry = static / "glass" / "index.html" if skin == "glass" else static / "index.html"
-            if not entry.exists():
-                entry = static / "index.html"
+            # 统一单套前端构建：由 window.__BOOT_SKIN__ 在首屏直接切换 classic / glass 皮肤
+            entry = static / "index.html"
             html = entry.read_text(encoding="utf-8")
             return HTMLResponse(html.replace("<head>", "<head>" + _boot_script(), 1))
     else:
@@ -102,22 +122,6 @@ def create_app() -> FastAPI:
                 },
                 status_code=503,
             )
-
-    @app.on_event("startup")
-    def _startup() -> None:  # noqa: ANN202
-        # 老版本把域名直接写在换班组上，启动时接进绑定表（只接还没绑过的）
-        try:
-            config = repo.get_settings()
-            dns.sync_registry(config)
-            dns.adopt_legacy(config)
-        except Exception:  # noqa: BLE001
-            log.exception("DNS 绑定初始化失败，等待下次对账重试")
-        scheduler.start()
-        log.info("%s v%s 已启动，数据目录 %s", settings.BRAND, settings.VERSION, settings.DATA_DIR)
-
-    @app.on_event("shutdown")
-    def _shutdown() -> None:  # noqa: ANN202
-        scheduler.stop()
 
     return app
 
