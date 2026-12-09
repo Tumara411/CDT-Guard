@@ -464,9 +464,10 @@ export default function SettingsView({
                     role="tab"
                     aria-selected={tab === item.key}
                     className={tab === item.key ? 'on' : ''}
-                    onClick={() => {
+                    onClick={(e) => {
                       setTab(item.key)
                       setTestResult('')
+                      e.currentTarget.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' })
                     }}
                   >
                     <Icon size={14} />
@@ -2856,11 +2857,13 @@ function AboutPanel({
             </span>
           ) : info ? (
             <span className={`about-latest ${info.has_update ? 'newer' : 'latest'}`}>
-              <span className="about-dot" />
-              <span className="tnum">v{info.latest_version}</span>
-              {info.has_update ? '（有新版本）' : '（已是最新）'}
+              <span className="about-latest-meta">
+                <span className="about-dot" />
+                <span className="tnum">v{info.latest_version}</span>
+                <span>{info.has_update ? '（有新版本）' : '（已是最新）'}</span>
+              </span>
               {info.bundle_size > 0 && (
-                <span style={{ opacity: 0.75, fontSize: 11, marginLeft: 4 }}>
+                <span className="about-latest-meta" style={{ opacity: 0.75, fontSize: 11 }}>
                   · 升级包 {formatBytes(info.bundle_size)}
                 </span>
               )}
@@ -2869,7 +2872,7 @@ function AboutPanel({
                   href={info.release_url}
                   target="_blank"
                   rel="noopener noreferrer"
-                  style={{ marginLeft: 6, display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
                   title="查看 GitHub Release"
                 >
                   <ExternalLink size={11} />
@@ -3015,7 +3018,7 @@ function AboutPanel({
 
       {/* 在线升级设置与 Docker 兜底命令 */}
       <div className="account-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <div className="about-card-head">
           <strong style={{ fontSize: 13 }}>在线升级机制与加速设置</strong>
           <span className="hint" style={{ margin: 0 }}>SHA-256 校验 · 崩溃自动回滚</span>
         </div>
