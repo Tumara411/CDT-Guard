@@ -25,20 +25,25 @@ from urllib.parse import urlparse
 
 import requests
 
-from . import guard
+from . import guard, repo
 
 log = logging.getLogger("cdt-guard.probe")
 
 SPEED_WINDOW_SEC = 600  # 首屏 10 分钟实时双线网速波纹窗口
 HISTORY_CACHE_TTL = 45.0  # 节点历史指标 / 延迟缓存秒数
-CDT_LAG_WINDOW_SEC = 900  # 阿里云 CDT 账单滞后窗口（15 分钟），避免同步 CDT 时洗掉在途未入账流量
-PROBE_HOLD_SEC = 900  # 探针辅助预停机临时锁时长（15 分钟），待官方账单落地后再由官方裁决
+CDT_LAG_WINDOW_SEC = 24 * 3600  # 阿里云 CDT 账单超长滞后窗口（24 小时），覆盖高峰期 5–6h+ 延迟并约束长期漂移
+PROBE_HOLD_SEC = 24 * 3600  # 探针辅助预停机临时锁上限（24 小时），官方追平/跨月/手动开机立即自动解锁
+SETTLE_IDLE_SEC = 8 * 3600  # 停机/低速静默满 8 小时视为滞后账单开始落定，触发自动归零校准
+SETTLE_CDT_QUIET_SEC = 2 * 3600  # 官方 CDT 连续 2 小时不再上涨，确认滞后账单已全部落定
+CALIBRATION_SAVE_SEC = 300  # 校准状态落盘 SQLite 最小节流间隔（5 分钟），关键变更立即落盘
+RING_PERSIST_STEP_SEC = 600  # 持久化到 SQLite 的采样环时间步长（10 分钟，24h 仅 ~150 点）
 ADAPTIVE_CRUISE_SEC = 300  # 动态变频校准：安全巡航间隔（5 分钟）
 ADAPTIVE_FAST_SEC = 30  # 动态变频校准：逼近警戒加密间隔（30 秒）
 BURST_COOLDOWN_SEC = 1800  # 同一实例突发带宽告警冷却（30 分钟）
 ASSIST_STOP_COOLDOWN_SEC = 900  # 同一实例探针辅助预停机冷却（15 分钟）
 LOGIN_FAIL_BACKOFF_SEC = 300.0  # 登录失败退避 5 分钟，避免触发 Monitor 5次/15min 锁定
 GIB = float(1024**3)
+_BILL_TZ = dt.timezone(dt.timedelta(hours=8))
 
 # Monitor Hub 并发历史查询上限为 4（第 5 个返回 503），这里严格限制为 2
 _history_sem = threading.Semaphore(2)
@@ -73,9 +78,11 @@ _state: dict[str, Any] = {
 # 近 10 分钟速率环形缓冲：元素为 (ts_float, {node_id: (rx_bps, tx_bps)})
 _speed_ring: deque[tuple[float, dict[int, tuple[float, float]]]] = deque(maxlen=400)
 
-# CDT 滞后窗单调水位：server_id -> {node_id, cdt_gb, checked_at, watermark_gb, recorded_at}
+# CDT 24h 长滞后校准与单调水位（内存热缓存，同步持久化至 SQLite probe_calibrations）
+# server_id -> {node_id, month_key, bias_gb, last_cdt_gb, last_cdt_change_ts, last_tx_gb,
+#               last_tx_active_ts, watermark_gb, calibrated_at, calibration_kind, last_saved_ts, ...}
 _anchors: dict[int, dict[str, Any]] = {}
-# 每台实例单调出向计数与 30 分钟环形快照：server_id -> {node_id, last_raw_tx, last_ts, mono_gb, ring}
+# 每台实例单调出向计数与 24h+ 环形快照：server_id -> {node_id, last_raw_tx, last_ts, mono_gb, ring}
 _tx_tracks: dict[int, dict[str, Any]] = {}
 
 # 突发带宽持续计时与冷却：server_id -> timestamp
@@ -97,8 +104,8 @@ _BLOCKED_METADATA_IPS = {
 _NORM_RE = re.compile(r"[\s\-_·•/\\()\[\]{}（）【】]+")
 
 
-def reset_runtime_state() -> None:
-    """清空内存缓存（用于配置变更或单元测试隔离）。"""
+def reset_runtime_state(*, clear_db: bool = False) -> None:
+    """清空内存缓存（用于配置变更、重启模拟或单元测试隔离）。"""
     with _lock:
         _state.update(
             {
@@ -125,6 +132,11 @@ def reset_runtime_state() -> None:
         _burst_alerted_at.clear()
         _assist_stopped_at.clear()
         _history_cache.clear()
+    if clear_db:
+        try:
+            repo.clear_probe_calibrations()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -675,6 +687,97 @@ def _node_tx_counter(node: dict[str, Any]) -> float:
     return _safe_float(m.get("total_tx"))
 
 
+def _node_has_month_tx(node: dict[str, Any]) -> bool:
+    if _safe_float(node.get("month_tx")) > 0:
+        return True
+    m = node.get("metrics") or {}
+    return _safe_float(m.get("month_tx")) > 0
+
+
+def _bill_month_key(ts: float) -> str:
+    return dt.datetime.fromtimestamp(ts, _BILL_TZ).strftime("%Y-%m")
+
+
+def _compact_ring_for_db(ring: deque[tuple[float, float]], ts: float, max_age: int = CDT_LAG_WINDOW_SEC + 7200) -> str:
+    """将采样环压缩为紧凑 JSON（约 10 分钟一步，最多 ~180 点），控制单行 SQLite 体积。"""
+    if not ring:
+        return "[]"
+    cutoff = ts - max_age
+    pts = [(float(rt), float(rv)) for rt, rv in ring if float(rt) >= cutoff]
+    if not pts:
+        pts = [(float(ring[-1][0]), float(ring[-1][1]))]
+    kept: list[list[float]] = []
+    for idx, (rt, rv) in enumerate(pts):
+        is_edge = idx == 0 or idx == len(pts) - 1
+        if is_edge or not kept:
+            kept.append([int(round(rt)), round(rv, 4)])
+        else:
+            prev_t, prev_v = kept[-1]
+            if (rt - prev_t) >= RING_PERSIST_STEP_SEC or abs(rv - prev_v) >= 0.08:
+                kept.append([int(round(rt)), round(rv, 4)])
+    if len(kept) > 200:
+        step = len(kept) / 199.0
+        sampled = [kept[min(len(kept) - 1, int(i * step))] for i in range(199)]
+        if sampled[-1] != kept[-1]:
+            sampled.append(kept[-1])
+        kept = sampled
+    return json.dumps(kept, separators=(",", ":"))
+
+
+def _parse_ring_from_db(raw: str) -> deque[tuple[float, float]]:
+    ring: deque[tuple[float, float]] = deque(maxlen=1500)
+    if not raw:
+        return ring
+    try:
+        items = json.loads(raw)
+        if isinstance(items, list):
+            for it in items:
+                if isinstance(it, (list, tuple)) and len(it) >= 2:
+                    ring.append((float(it[0]), float(it[1])))
+    except Exception:  # noqa: BLE001
+        pass
+    return ring
+
+
+def _persist_calibration(sid: int, anchor: dict[str, Any], track: dict[str, Any], ts: float, *, force: bool = False) -> None:
+    last_saved = float(anchor.get("last_saved_ts") or 0.0)
+    if not force and (ts - last_saved) < CALIBRATION_SAVE_SEC:
+        return
+    try:
+        repo.upsert_probe_calibration(
+            sid,
+            {
+                "node_id": int(anchor["node_id"]),
+                "month_key": str(anchor.get("month_key") or _bill_month_key(ts)),
+                "bias_gb": round(float(anchor.get("bias_gb") or 0.0), 4),
+                "last_cdt_gb": round(float(anchor.get("cdt_gb") or 0.0), 4),
+                "last_cdt_change_ts": int(anchor.get("last_cdt_change_ts") or ts),
+                "last_tx_gb": round(float(track.get("last_raw_tx") or 0.0) / GIB, 4),
+                "last_tx_active_ts": int(anchor.get("last_tx_active_ts") or ts),
+                "watermark_gb": round(float(anchor.get("watermark_gb") or 0.0), 4),
+                "calibrated_at": int(anchor.get("calibrated_at") or ts),
+                "calibration_kind": str(anchor.get("calibration_kind") or "init"),
+                "ring_json": _compact_ring_for_db(track["ring"], ts),
+                "updated_at": int(ts),
+            },
+        )
+        anchor["last_saved_ts"] = ts
+    except Exception as exc:  # noqa: BLE001
+        log.debug("持久化探针校准状态失败（server=%s）：%s", sid, exc)
+
+
+def _compute_drift_pct(bias_gb: float, cdt_gb: float, watermark_gb: float, has_month_tx: bool) -> float | None:
+    """计算可读的探针相对官方偏差率（%）；月中新装探针产生巨大负基线时返回 None 避免误导。"""
+    if not has_month_tx:
+        return None
+    ref = max(cdt_gb, watermark_gb, 0.0)
+    if ref < 1.0:
+        return None
+    if abs(bias_gb) > ref * 0.5:
+        return None
+    return round((bias_gb / ref) * 100.0, 1)
+
+
 def _is_mainland_region(region_id: str) -> bool:
     reg = (region_id or "").strip().lower()
     return reg.startswith("cn-") and reg not in ("cn-hongkong", "cn-macao", "cn-taiwan")
@@ -722,8 +825,15 @@ def is_probe_held(server_id: int, *, now_ts: float | None = None) -> bool:
     return probe_hold_remaining(server_id, now_ts=now_ts) > 0
 
 
-def _advance_tx_track(sid: int, nid: int, cur_tx: float, ts: float) -> tuple[str, float, dict[str, Any]]:
-    """维护每台实例单调递增的探针出向累计 GB 与 30 分钟环形历史快照。
+def _advance_tx_track(
+    sid: int,
+    nid: int,
+    cur_tx: float,
+    ts: float,
+    *,
+    lag_sec: int = CDT_LAG_WINDOW_SEC,
+) -> tuple[str, float, dict[str, Any]]:
+    """维护每台实例单调递增的探针出向累计 GB 与 24h+ 环形历史快照。
 
     返回 (status, step_gb, track):
       - status == 'init'  : 首次观测或切换了绑定节点
@@ -733,7 +843,7 @@ def _advance_tx_track(sid: int, nid: int, cur_tx: float, ts: float) -> tuple[str
     """
     track = _tx_tracks.get(sid)
     if track is None or track["node_id"] != nid:
-        ring: deque[tuple[float, float]] = deque(maxlen=240)
+        ring: deque[tuple[float, float]] = deque(maxlen=1500)
         ring.append((ts, 0.0))
         track = {
             "node_id": nid,
@@ -749,7 +859,7 @@ def _advance_tx_track(sid: int, nid: int, cur_tx: float, ts: float) -> tuple[str
     elapsed = max(1.0, ts - float(track["last_ts"]))
     if raw_step < 0:
         # 计数器归零（重启网卡 / 跨月重置）：安全重锚，不产生负数或尖峰
-        ring = deque(maxlen=240)
+        ring = deque(maxlen=1500)
         ring.append((ts, float(track["mono_gb"])))
         track["last_raw_tx"] = cur_tx
         track["last_ts"] = ts
@@ -770,9 +880,10 @@ def _advance_tx_track(sid: int, nid: int, cur_tx: float, ts: float) -> tuple[str
 
     ring = track["ring"]
     mono_now = float(track["mono_gb"])
-    if not ring or (ts - ring[-1][0]) >= 10.0 or (mono_now - ring[-1][1]) >= 0.005:
+    min_step_sec = 10.0 if (lag_sec <= 1800 or len(ring) < 30) else 120.0
+    if not ring or (ts - ring[-1][0]) >= min_step_sec or (mono_now - ring[-1][1]) >= 0.02:
         ring.append((ts, mono_now))
-        keep_before = ts - CDT_LAG_WINDOW_SEC * 2
+        keep_before = ts - max(CDT_LAG_WINDOW_SEC, int(lag_sec)) - 7200
         while len(ring) > 2 and ring[1][0] <= keep_before:
             ring.popleft()
     return "ok", step_gb, track
@@ -803,6 +914,61 @@ def _recent_tx_in_window(track: dict[str, Any], ts: float, window_sec: int = CDT
     return max(0.0, mono_now - base_val)
 
 
+def _restore_persisted_state(
+    sid: int,
+    nid: int,
+    cur_tx: float,
+    cdt_gb: float,
+    ts: float,
+    month_key: str,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """容器重启后从 SQLite probe_calibrations 恢复校准偏置、单调水位与 24h 采样环。"""
+    try:
+        saved = repo.get_probe_calibration(sid)
+    except Exception:  # noqa: BLE001
+        return None
+    if not saved or int(saved.get("node_id") or 0) != nid:
+        return None
+    if str(saved.get("month_key") or "") != month_key:
+        return None
+    saved_cdt = float(saved.get("last_cdt_gb") or 0.0)
+    if cdt_gb < saved_cdt - 1.0:
+        return None
+    saved_tx_gb = float(saved.get("last_tx_gb") or 0.0)
+    cur_tx_gb = cur_tx / GIB
+    if cur_tx_gb < saved_tx_gb - 0.01:
+        return None
+    saved_ts = float(saved.get("updated_at") or ts)
+    ring = _parse_ring_from_db(str(saved.get("ring_json") or "[]"))
+    mono_gb = float(ring[-1][1]) if ring else max(0.0, saved_tx_gb)
+    if not ring:
+        ring.append((saved_ts, mono_gb))
+    track: dict[str, Any] = {
+        "node_id": nid,
+        "last_raw_tx": saved_tx_gb * GIB,
+        "last_ts": saved_ts,
+        "mono_gb": mono_gb,
+        "ring": ring,
+    }
+    anchor: dict[str, Any] = {
+        "node_id": nid,
+        "month_key": month_key,
+        "bias_gb": float(saved.get("bias_gb") or 0.0),
+        "checked_at": 0,
+        "cdt_gb": saved_cdt,
+        "last_cdt_change_ts": float(saved.get("last_cdt_change_ts") or saved_ts),
+        "last_tx_active_ts": float(saved.get("last_tx_active_ts") or saved_ts),
+        "watermark_gb": max(saved_cdt, float(saved.get("watermark_gb") or saved_cdt)),
+        "calibrated_at": int(saved.get("calibrated_at") or saved_ts),
+        "calibration_kind": str(saved.get("calibration_kind") or "restored"),
+        "recorded_at": saved_ts,
+        "last_saved_ts": saved_ts,
+    }
+    _tx_tracks[sid] = track
+    _anchors[sid] = anchor
+    return anchor, track
+
+
 def compute_unbilled_delta(
     server: dict[str, Any],
     node: dict[str, Any] | None,
@@ -810,20 +976,22 @@ def compute_unbilled_delta(
     now_ts: float | None = None,
     lag_sec: int = CDT_LAG_WINDOW_SEC,
 ) -> dict[str, Any]:
-    """基于「滞后窗单调水位」估算未入账公网出向增量（GB）。
+    """基于「持久化月度 month_tx 偏置校准 + 24h 超长滞后窗」估算未入账公网出向增量（GB）。
 
-    与朴素「一查 CDT 就归零探针」不同：
-      - 官方 CDT 刷新但尚未包含近 15 分钟在途流量时，保留滞后窗内的探针增量不被洗掉；
-      - 官方 CDT 反超水位时立刻上拉补齐（覆盖未装探针的同池机器）；
-      - 若 15 分钟静默后官方仍未上涨（如内网流量虚高），水位随滞后窗自然平滑回落到官方读数；
-      - 跨月清零（官方读数大幅回落）或计数器重启归零时安全重锚。
+    3 条自校准规则确保既扛住阿里云 5–6h+ 出账延迟、又不随 30 天滚雪球漂移：
+      1. 官方追平下界（official_catchup）：官方 CDT 超过估算时立刻贴齐官方并收紧 bias，绝不低估；
+      2. 停机/静默落定归零（settled_auto）：停机或低速静默满 8h 且官方 2h 不再上涨，自动归零偏差；
+      3. 24h 超长滞后上限（window_cap）：保留完整 24h 在途流量，超过 24h 仍未入账的虚高自动吸收进 bias；
+      4. 持久化至 SQLite `probe_calibrations`，容器重启/升级零丢失。
     """
     ts = float(now_ts if now_ts is not None else time.time())
     sid = int(server["id"])
     cdt_val = server.get("traffic_used")
     cdt_gb = float(cdt_val) if cdt_val is not None else 0.0
+    quota_gb = float(server.get("quota_gb") or 200.0)
     checked_at = _safe_int(server.get("traffic_checked_at"), 0)
     since_cdt = max(0, int(ts - checked_at)) if checked_at > 0 else 0
+    lag_hours = max(1, int(round(max(60, int(lag_sec)) / 3600.0)))
 
     if node is None:
         return {
@@ -831,61 +999,164 @@ def compute_unbilled_delta(
             "estimated_total_gb": round(cdt_gb, 3),
             "since_cdt_sec": since_cdt,
             "plausible": False,
+            "bias_gb": 0.0,
+            "drift_pct": None,
+            "calibrated_at": 0,
+            "calibration_kind": "",
+            "lag_window_hours": lag_hours,
         }
 
     cur_tx = _node_tx_counter(node)
+    cur_tx_gb = cur_tx / GIB
+    has_month_tx = _node_has_month_tx(node)
     nid = int(node["id"])
+    month_key = _bill_month_key(ts)
+    inst_status = str(server.get("instance_status") or "")
+    m = node.get("metrics") or {}
+    net_tx_bps = _safe_float(m.get("net_tx"))
 
     with _lock:
-        status, step_gb, track = _advance_tx_track(sid, nid, cur_tx, ts)
+        # 若内存中尚未建立该实例缓存（例如容器刚重启），优先尝试从 SQLite 恢复持久化校准
+        if sid not in _anchors or _anchors[sid].get("node_id") != nid:
+            _restore_persisted_state(sid, nid, cur_tx, cdt_gb, ts, month_key)
+
+        status, step_gb, track = _advance_tx_track(sid, nid, cur_tx, ts, lag_sec=lag_sec)
         anchor = _anchors.get(sid)
 
         if anchor is None or anchor["node_id"] != nid or status in ("init", "reset"):
-            _anchors[sid] = {
+            # 冷启动智能初始化：
+            # 若 Monitor 已报出本月真实 month_tx 且略高于官方 CDT（典型场景：升级重启时阿里云滞后 5-6h），
+            # 直接保留这段在途差值（上限取配额 25% 或 30 GB，避免极端内网虚高误触发），其余情况以官方齐平起步。
+            max_cold_gap = max(30.0, quota_gb * 0.25)
+            cold_gap = cur_tx_gb - cdt_gb
+            if status == "init" and has_month_tx and 0.05 <= cold_gap <= max_cold_gap:
+                init_bias = 0.0
+                init_wm = cur_tx_gb
+                init_kind = "init_month_tx"
+                track["mono_gb"] = cold_gap
+                ring_seed: deque[tuple[float, float]] = deque(maxlen=1500)
+                ring_seed.append((ts - 60.0, 0.0))
+                ring_seed.append((ts, cold_gap))
+                track["ring"] = ring_seed
+            else:
+                init_bias = cur_tx_gb - cdt_gb
+                init_wm = cdt_gb
+                init_kind = "reset" if status == "reset" else "init"
+
+            anchor = {
                 "node_id": nid,
+                "month_key": month_key,
+                "bias_gb": init_bias,
                 "checked_at": checked_at,
                 "cdt_gb": cdt_gb,
-                "watermark_gb": cdt_gb,
+                "last_cdt_change_ts": ts,
+                "last_tx_active_ts": ts,
+                "watermark_gb": init_wm,
+                "calibrated_at": int(ts),
+                "calibration_kind": init_kind,
                 "recorded_at": ts,
+                "last_saved_ts": 0.0,
             }
+            _anchors[sid] = anchor
+            _persist_calibration(sid, anchor, track, ts, force=True)
+            unbilled_init = round(max(0.0, init_wm - cdt_gb), 3)
             return {
-                "unbilled_tx_gb": 0.0,
-                "estimated_total_gb": round(cdt_gb, 3),
+                "unbilled_tx_gb": unbilled_init,
+                "estimated_total_gb": round(cdt_gb + unbilled_init, 3),
                 "since_cdt_sec": since_cdt,
                 "plausible": False,
+                "bias_gb": round(init_bias, 2),
+                "drift_pct": _compute_drift_pct(init_bias, cdt_gb, init_wm, has_month_tx),
+                "calibrated_at": int(ts),
+                "calibration_kind": init_kind,
+                "lag_window_hours": lag_hours,
             }
 
         if status == "jump":
+            bias_cur = float(anchor.get("bias_gb") or 0.0)
             return {
                 "unbilled_tx_gb": 0.0,
                 "estimated_total_gb": round(cdt_gb, 3),
                 "since_cdt_sec": since_cdt,
                 "plausible": False,
+                "bias_gb": round(bias_cur, 2),
+                "drift_pct": _compute_drift_pct(bias_cur, cdt_gb, cdt_gb, has_month_tx),
+                "calibrated_at": int(anchor.get("calibrated_at") or 0),
+                "calibration_kind": str(anchor.get("calibration_kind") or ""),
+                "lag_window_hours": lag_hours,
             }
 
         prev_cdt = float(anchor["cdt_gb"])
         watermark = float(anchor["watermark_gb"])
+        bias_gb = float(anchor.get("bias_gb") or 0.0)
+        force_save = False
+
+        if abs(cdt_gb - prev_cdt) >= 0.005:
+            anchor["last_cdt_change_ts"] = ts
+            force_save = True
+        if step_gb >= 0.005 or (inst_status == "Running" and net_tx_bps >= 10_000.0):
+            anchor["last_tx_active_ts"] = ts
 
         # 跨月流量池重置（官方 CDT 显著回落）
         if cdt_gb < prev_cdt - 1.0:
-            watermark = cdt_gb
-            track["ring"] = deque([(ts, float(track["mono_gb"]))], maxlen=240)
+            if has_month_tx and 0.05 <= cur_tx_gb - cdt_gb <= 5.0:
+                new_gap = cur_tx_gb - cdt_gb
+                bias_gb = 0.0
+                watermark = cur_tx_gb
+                mono_now = float(track["mono_gb"])
+                track["ring"] = deque([(ts - 60.0, mono_now - new_gap), (ts, mono_now)], maxlen=1500)
+            else:
+                bias_gb = cur_tx_gb - cdt_gb
+                watermark = cdt_gb
+                track["ring"] = deque([(ts, float(track["mono_gb"]))], maxlen=1500)
+            anchor["month_key"] = month_key
+            anchor["calibrated_at"] = int(ts)
+            anchor["calibration_kind"] = "month_reset"
+            anchor["last_cdt_change_ts"] = ts
+            force_save = True
         else:
             # 1) 探针新增出向实时推高水位
             watermark += step_gb
-            # 2) 官方反超则立即上拉至官方真值
-            if cdt_gb > watermark:
+            # 2) 规则 1 · 官方追平下界：官方反超估算时立刻贴齐官方并收紧偏置，绝不累积低估
+            if cdt_gb > watermark + 1e-6:
                 watermark = cdt_gb
-            # 3) 滞后窗上限校准：官方读数至多滞后 lag_sec 秒，故真实水位不会高于 cdt_gb + 近 lag_sec 秒探针增量
-            recent_gb = _recent_tx_in_window(track, ts, lag_sec)
-            ceiling = cdt_gb + recent_gb
-            if watermark > ceiling:
-                watermark = max(cdt_gb, ceiling)
+                bias_gb = cur_tx_gb - cdt_gb
+                anchor["calibrated_at"] = int(ts)
+                anchor["calibration_kind"] = "official_catchup"
+                force_save = True
+            # 3) 规则 2 · 停机 / 静默落定自动归零：停机或低速静默满 8h 且官方 2h 无变动，彻底抹平漂移
+            idle_sec = ts - float(anchor.get("last_tx_active_ts") or ts)
+            cdt_quiet_sec = ts - float(anchor.get("last_cdt_change_ts") or ts)
+            if (
+                watermark > cdt_gb + 0.005
+                and (inst_status == "Stopped" or idle_sec >= SETTLE_IDLE_SEC)
+                and idle_sec >= SETTLE_IDLE_SEC
+                and cdt_quiet_sec >= SETTLE_CDT_QUIET_SEC
+            ):
+                watermark = cdt_gb
+                bias_gb = cur_tx_gb - cdt_gb
+                track["ring"] = deque([(ts, float(track["mono_gb"]))], maxlen=1500)
+                anchor["calibrated_at"] = int(ts)
+                anchor["calibration_kind"] = "settled_auto"
+                force_save = True
+            else:
+                # 4) 规则 3 · 24h 超长滞后上限：保留完整 24h 在途流量，超窗仍未入账的虚高自动吸收进偏置
+                recent_gb = _recent_tx_in_window(track, ts, lag_sec)
+                ceiling = cdt_gb + recent_gb
+                if watermark > ceiling + 1e-6:
+                    watermark = max(cdt_gb, ceiling)
+                    bias_gb = cur_tx_gb - watermark
+                    anchor["calibrated_at"] = int(ts)
+                    anchor["calibration_kind"] = "window_cap"
+                    force_save = True
 
         anchor["cdt_gb"] = cdt_gb
         anchor["checked_at"] = checked_at
+        anchor["month_key"] = month_key
+        anchor["bias_gb"] = bias_gb
         anchor["watermark_gb"] = watermark
         anchor["recorded_at"] = ts
+        _persist_calibration(sid, anchor, track, ts, force=force_save)
 
         elapsed = max(1.0, ts - float(track["last_ts"]))
         eff_since = since_cdt if checked_at > 0 else int(elapsed)
@@ -896,7 +1167,105 @@ def compute_unbilled_delta(
             "estimated_total_gb": round(cdt_gb + safe_delta, 3),
             "since_cdt_sec": eff_since,
             "plausible": plausible,
+            "bias_gb": round(bias_gb, 2),
+            "drift_pct": _compute_drift_pct(bias_gb, cdt_gb, watermark, has_month_tx),
+            "calibrated_at": int(anchor.get("calibrated_at") or 0),
+            "calibration_kind": str(anchor.get("calibration_kind") or ""),
+            "lag_window_hours": lag_hours,
         }
+
+
+def align_server_calibration(
+    server: dict[str, Any],
+    config: dict[str, str],
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """人工一键按当前官方 CDT 对齐校准：立即将探针偏置对齐当前官方值并清理虚高在途增量。"""
+    ts = float(now_ts if now_ts is not None else time.time())
+    sid = int(server["id"])
+    auto_match = config.get("probe_auto_match", "1") == "1"
+    with _lock:
+        nodes = list(_state["nodes"])
+    node, _ = match_server_node(server, nodes, auto_match=auto_match)
+    if node is None:
+        raise ValueError("该实例尚未关联在线 Monitor 探针节点，无法执行对齐校准")
+
+    cdt_gb = float(server.get("traffic_used") or 0.0)
+    cur_tx = _node_tx_counter(node)
+    cur_tx_gb = cur_tx / GIB
+    nid = int(node["id"])
+    month_key = _bill_month_key(ts)
+    has_month_tx = _node_has_month_tx(node)
+    new_bias = cur_tx_gb - cdt_gb
+
+    with _lock:
+        ring: deque[tuple[float, float]] = deque(maxlen=1500)
+        ring.append((ts, 0.0))
+        track: dict[str, Any] = {
+            "node_id": nid,
+            "last_raw_tx": cur_tx,
+            "last_ts": ts,
+            "mono_gb": 0.0,
+            "ring": ring,
+        }
+        anchor: dict[str, Any] = {
+            "node_id": nid,
+            "month_key": month_key,
+            "bias_gb": new_bias,
+            "checked_at": _safe_int(server.get("traffic_checked_at"), 0),
+            "cdt_gb": cdt_gb,
+            "last_cdt_change_ts": ts,
+            "last_tx_active_ts": ts,
+            "watermark_gb": cdt_gb,
+            "calibrated_at": int(ts),
+            "calibration_kind": "manual",
+            "recorded_at": ts,
+            "last_saved_ts": 0.0,
+        }
+        _tx_tracks[sid] = track
+        _anchors[sid] = anchor
+        _persist_calibration(sid, anchor, track, ts, force=True)
+
+    # 若当前官方读数未超停机阈值，手工对齐顺手解除探针预停机临时锁
+    thr = float(server.get("threshold_gb") or 0.0)
+    if thr <= 0 or cdt_gb < thr:
+        clear_probe_hold(sid)
+
+    return {
+        "ok": True,
+        "server_id": sid,
+        "node_id": nid,
+        "official_cdt_gb": round(cdt_gb, 3),
+        "month_tx_gb": round(cur_tx_gb, 2),
+        "bias_gb": round(new_bias, 2),
+        "drift_pct": _compute_drift_pct(new_bias, cdt_gb, cdt_gb, has_month_tx),
+        "unbilled_tx_gb": 0.0,
+        "estimated_total_gb": round(cdt_gb, 3),
+        "calibrated_at": int(ts),
+        "calibration_kind": "manual",
+    }
+
+
+def refresh_calibrations(
+    servers: list[dict[str, Any]],
+    config: dict[str, str],
+    *,
+    now_ts: float | None = None,
+) -> None:
+    """后台推进全量实例（含停机中实例）的 24h 滞后窗记录与 8h 落定自动校准。"""
+    if config.get("probe_enabled") != "1":
+        return
+    ts = float(now_ts if now_ts is not None else time.time())
+    auto_match = config.get("probe_auto_match", "1") == "1"
+    with _lock:
+        nodes = list(_state["nodes"])
+    if not nodes:
+        return
+    for srv in servers:
+        node, _ = match_server_node(srv, nodes, auto_match=auto_match)
+        if node is not None:
+            compute_unbilled_delta(srv, node, now_ts=ts)
 
 
 def _apply_pool_aggregation(
@@ -998,6 +1367,11 @@ def build_server_probe_overlay(
         "estimated_total_gb": est["estimated_total_gb"],
         "since_cdt_sec": est["since_cdt_sec"],
         "est_plausible": est["plausible"],
+        "bias_gb": est["bias_gb"],
+        "drift_pct": est["drift_pct"],
+        "calibrated_at": est["calibrated_at"],
+        "calibration_kind": est["calibration_kind"],
+        "lag_window_hours": est["lag_window_hours"],
         "pool_shared": False,
         "hold_remaining": probe_hold_remaining(int(server["id"]), now_ts=now_ts),
     }
@@ -1199,10 +1573,16 @@ def recommended_reconcile_interval(
                 overlays[int(srv["id"])] = ov
         _apply_pool_aggregation(servers, overlays)
 
-    # 任一实例处于探针临时锁期 → 加密校准，尽快等待官方 CDT 追平裁决
+    # 任一实例处于探针临时锁期（刚锁定 15 分钟内、临近到期或尚未停机到位）→ 加密校准等待官方确认；
+    # 已安全停机超过 15 分钟的长滞后锁期不刷高频接口，回归巡航/基础周期平稳等待阿里云补账
     for srv in servers:
         sid = int(srv["id"])
-        if is_probe_held(sid, now_ts=ts):
+        rem_hold = probe_hold_remaining(sid, now_ts=ts)
+        if rem_hold > 0 and (
+            str(srv.get("instance_status") or "") != "Stopped"
+            or rem_hold <= 900
+            or rem_hold >= max(0, PROBE_HOLD_SEC - 900)
+        ):
             return {
                 "interval": max(30, min(base, ADAPTIVE_FAST_SEC)),
                 "mode": "fast",

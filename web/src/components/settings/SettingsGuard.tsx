@@ -156,7 +156,7 @@ export default function SettingsGuard({ form, patch, onJumpIntegrations }: Props
               {preset === 'max' && <Badge tone="amber">当前</Badge>}
             </div>
             <p className="preset-card-desc">
-              叠加 Monitor 滞后窗估算 + 15 分钟临时锁与动态变频校准（300s 巡航 / 30s 冲刺），吃满每一 GB。
+              叠加 Monitor 24h 长滞后自校准 + 防误拉起锁与动态变频（300s 巡航 / 30s 冲刺），抗住数小时出账延迟。
             </p>
             <div className="preset-card-specs tnum">
               <span>默认阈值 96%（192 GB）</span>
@@ -366,7 +366,7 @@ export default function SettingsGuard({ form, patch, onJumpIntegrations }: Props
             )}
 
             <div className="hint" style={{ margin: 0 }}>
-              内置最优默认：超限自动强制停机（ForceStop）、探针 5s 采样自动匹配 IP/别名、DDNS 自动补建缺失记录、15 分钟防误拉起临时锁。
+              内置最优默认：超限自动强制停机（ForceStop）、探针 5s 采样自动匹配与 24h 滞后自校准（停机 8h 落定自动归零）、DDNS 自动补建缺失记录。
             </div>
           </div>
         )}

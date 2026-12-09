@@ -372,7 +372,17 @@ def _check_traffic_warn(server: dict[str, Any]) -> None:
 # --------------------------------------------------------------------------
 
 
+def _format_hold_duration(seconds: int) -> str:
+    sec = max(60, int(seconds))
+    if sec >= 3600 and sec % 3600 == 0:
+        return f"{sec // 3600} 小时"
+    if sec >= 3600:
+        return f"{sec / 3600:.1f} 小时"
+    return f"{max(1, sec // 60)} 分钟"
+
+
 def _refresh(server: dict[str, Any], with_traffic: bool = True) -> None:
+    prev_traffic = server.get("traffic_used")
     if with_traffic:
         real_traffic = aliyun.get_traffic_gb(server)
         empty_reading = real_traffic is None
@@ -408,6 +418,12 @@ def _refresh(server: dict[str, Any], with_traffic: bool = True) -> None:
     if info.region_id:
         server["region_id"] = info.region_id
     if with_traffic and not empty_reading and traffic is not None:
+        if prev_traffic is not None and float(traffic) < float(prev_traffic) - 1.0:
+            # 跨月流量池清零：立刻释放旧账期预停机临时锁，保证月初自动恢复
+            clear_hold(int(server["id"]))
+        elif _over_threshold(server):
+            # 官方 CDT 已追平达线：无缝移交给官方永久判停，清空冗余临时锁
+            clear_hold(int(server["id"]))
         _check_traffic_warn(server)
 
 
@@ -603,6 +619,7 @@ def request_prestop(
 
         # 2) 挂上底座通用临时锁
         set_hold(sid, seconds=hold_sec, now_ts=now_ts)
+        hold_text = _format_hold_duration(hold_sec)
 
         # 3) 归属组有健康备用机 → 走无感故障转移，不裸停断服
         owner_map = managed if managed is not None else owners.managed_map()
@@ -611,7 +628,7 @@ def request_prestop(
             eid = repo.add_event(
                 "limit_stop",
                 f"探针预触发故障转移（{label}）",
-                f"官方 {official_gb:.2f} GB + 探针在途 +{unbilled_gb:.2f} GB ≈ {est_gb:.2f} / {thr_gb:g} GB，已锁定 15 分钟并调度备用机接管",
+                f"官方 {official_gb:.2f} GB + 探针在途 +{unbilled_gb:.2f} GB ≈ {est_gb:.2f} / {thr_gb:g} GB，已锁定 {hold_text}并调度备用机接管",
                 level="warn",
                 server_id=sid,
                 group_id=int(owner.get("group_id") or 0) or None,
@@ -635,7 +652,7 @@ def request_prestop(
             eid = repo.add_event(
                 "limit_stop",
                 f"探针辅助预停机 · 等待停机（{label}）",
-                f"官方 {official_gb:.2f} GB + 探针在途 +{unbilled_gb:.2f} GB ≈ {est_gb:.2f} / {thr_gb:g} GB（临时锁 15 分钟待官方核验）",
+                f"官方 {official_gb:.2f} GB + 探针在途 +{unbilled_gb:.2f} GB ≈ {est_gb:.2f} / {thr_gb:g} GB（临时锁 {hold_text}，待官方核验/跨月自动解锁）",
                 level="warn",
                 server_id=sid,
                 status="running",

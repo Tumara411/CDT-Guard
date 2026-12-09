@@ -1071,6 +1071,29 @@ def register(app: FastAPI) -> None:
             **hist,
         }
 
+    @app.post("/api/v1/servers/{server_id}/probe-calibrate")
+    def server_probe_calibrate(
+        server_id: int,
+        request: Request,
+        user: str = Depends(require_admin),  # noqa: ANN202, ARG001
+    ):
+        """手工一键将指定实例的探针校准偏置对齐至当前官方 CDT 读数（同时清理虚高在途增量）。"""
+        require_csrf(request)
+        config = repo.get_settings()
+        if config.get("probe_enabled") != "1" or not (config.get("probe_url") or "").strip():
+            raise HTTPException(status_code=400, detail="尚未启用 Monitor 探针")
+        srv = repo.get_server(server_id)
+        if srv is None:
+            raise HTTPException(status_code=404, detail="实例不存在")
+        try:
+            result = probe.align_server_calibration(srv, config)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        nodes = probe.list_cached_nodes()
+        auto_match = config.get("probe_auto_match", "1") == "1"
+        overlay = probe.build_server_probe_overlay(srv, nodes, auto_match=auto_match)
+        return {**result, "probe": overlay}
+
     # -- 单机保活 -------------------------------------------------------
     @app.get("/api/v1/keepalives")
     def keepalives(user: str = Depends(require_admin)):  # noqa: ANN202, ARG001

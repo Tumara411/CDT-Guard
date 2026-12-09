@@ -578,6 +578,12 @@ def run_probe_guard_tick(config: dict[str, str] | None = None, *, poll: bool = T
         return {"nodes": 0, "bursts": 0, "stops": 0}
     servers = repo.list_servers()
 
+    # 后台推进所有已匹配实例（含停机轮班机）的 24h 滞后窗记录与 8h 落定自动校准
+    try:
+        probe.refresh_calibrations(servers, cfg)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("推进探针后台校准失败：%s", exc)
+
     # 0) 动态变频监测：若从低频巡航突然进入逼近警戒（fast），立刻唤醒主循环避免干等巡航周期
     if cfg.get("probe_adaptive_poll") == "1":
         rec = probe.recommended_reconcile_interval(servers, cfg)

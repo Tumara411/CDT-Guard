@@ -5845,6 +5845,73 @@ input[type='number']::-webkit-inner-spin-button {
   white-space: nowrap;
 }
 
+.th-cal-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.th-cal-metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.th-cal-metrics strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.th-cal-sep {
+  opacity: 0.45;
+}
+
+.th-cal-tag {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.th-cal-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  height: 24px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink-soft);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 150ms var(--ease), color 150ms var(--ease), background 150ms var(--ease);
+}
+
+.th-cal-btn:hover:not(:disabled) {
+  border-color: var(--ink-soft);
+  color: var(--ink);
+  background: var(--bg-soft);
+}
+
+.th-cal-btn.is-done {
+  border-color: var(--green);
+  color: var(--green);
+}
+
+.th-cal-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .th-band-swatch {
   display: inline-block;
   width: 9px;

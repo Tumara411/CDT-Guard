@@ -533,13 +533,15 @@ def upsert_server(payload: dict[str, Any]) -> int:
                 server_id,
             ),
         )
+        if billing_changed or monitor_node_id != int(existing["monitor_node_id"] or 0):
+            delete_probe_calibration(server_id)
         return server_id
 
     if not ak:
         raise ValueError("AccessKey ID 不能为空")
     if not sk:
         raise ValueError("新建服务器必须填写 AccessKey Secret")
-    return db.insert(
+    new_id = db.insert(
         "INSERT INTO servers(label, access_key_id, access_key_secret, region_id, site, instance_id, "
         "quota_gb, threshold_gb, remark, stop_mode, force_stop, monitor_node_id, created_at) "
         "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -559,6 +561,8 @@ def upsert_server(payload: dict[str, Any]) -> int:
             int(time.time()),
         ),
     )
+    delete_probe_calibration(new_id)
+    return new_id
 
 
 def reorder_servers(ordered_ids: list[int]) -> None:
@@ -596,6 +600,7 @@ def delete_server(server_id: int) -> None:
         conn.execute("DELETE FROM servers WHERE id=?", (server_id,))
         conn.execute("DELETE FROM keepalives WHERE server_id=?", (server_id,))
         conn.execute("DELETE FROM traffic_samples WHERE server_id=?", (server_id,))
+        conn.execute("DELETE FROM probe_calibrations WHERE server_id=?", (server_id,))
         # 这台机器专属的一次性标记一并清掉。SQLite 的 AUTOINCREMENT 不复用 id，
         # 留着不会被新机器撞上，但也没人再去清 —— 只能等 90 天的兜底清理，白占表。
         conn.execute(
@@ -776,6 +781,60 @@ def latest_samples(server_id: int) -> dict[str, Any] | None:
         (server_id,),
     )
     return dict(row) if row else None
+
+
+# --------------------------------------------------------------------------
+# Monitor 探针长滞后校准持久化（Layer 0 存储原语，供 app/probe.py 使用）
+# --------------------------------------------------------------------------
+
+def get_probe_calibration(server_id: int) -> dict[str, Any] | None:
+    row = db.query_one(
+        "SELECT server_id, node_id, month_key, bias_gb, last_cdt_gb, last_cdt_change_ts, "
+        "last_tx_gb, last_tx_active_ts, watermark_gb, calibrated_at, calibration_kind, "
+        "ring_json, updated_at FROM probe_calibrations WHERE server_id=?",
+        (int(server_id),),
+    )
+    return dict(row) if row is not None else None
+
+
+def upsert_probe_calibration(server_id: int, data: dict[str, Any]) -> None:
+    db.execute(
+        "INSERT INTO probe_calibrations("
+        "server_id, node_id, month_key, bias_gb, last_cdt_gb, last_cdt_change_ts, "
+        "last_tx_gb, last_tx_active_ts, watermark_gb, calibrated_at, calibration_kind, "
+        "ring_json, updated_at"
+        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(server_id) DO UPDATE SET "
+        "node_id=excluded.node_id, month_key=excluded.month_key, bias_gb=excluded.bias_gb, "
+        "last_cdt_gb=excluded.last_cdt_gb, last_cdt_change_ts=excluded.last_cdt_change_ts, "
+        "last_tx_gb=excluded.last_tx_gb, last_tx_active_ts=excluded.last_tx_active_ts, "
+        "watermark_gb=excluded.watermark_gb, calibrated_at=excluded.calibrated_at, "
+        "calibration_kind=excluded.calibration_kind, ring_json=excluded.ring_json, "
+        "updated_at=excluded.updated_at",
+        (
+            int(server_id),
+            int(data.get("node_id") or 0),
+            str(data.get("month_key") or ""),
+            float(data.get("bias_gb") or 0.0),
+            float(data.get("last_cdt_gb") or 0.0),
+            int(data.get("last_cdt_change_ts") or 0),
+            float(data.get("last_tx_gb") or 0.0),
+            int(data.get("last_tx_active_ts") or 0),
+            float(data.get("watermark_gb") or 0.0),
+            int(data.get("calibrated_at") or 0),
+            str(data.get("calibration_kind") or ""),
+            str(data.get("ring_json") or "[]"),
+            int(data.get("updated_at") or int(time.time())),
+        ),
+    )
+
+
+def delete_probe_calibration(server_id: int) -> None:
+    db.execute("DELETE FROM probe_calibrations WHERE server_id=?", (int(server_id),))
+
+
+def clear_probe_calibrations() -> None:
+    db.execute("DELETE FROM probe_calibrations")
 
 
 def traffic_trend(

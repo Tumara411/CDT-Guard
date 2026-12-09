@@ -145,12 +145,22 @@ export type ServerProbe = {
   self_unbilled_tx_gb?: number
   /** 是否与同账号同 CDT 流量池的其他运行中实例合并累加了未入账流量 */
   pool_shared?: boolean
-  /** 探针预停机 15 分钟临时锁剩余秒数（0 表示未锁定） */
+  /** 探针预停机防误拉起临时锁剩余秒数（0 表示未锁定） */
   hold_remaining?: number
   /** 官方 CDT + 探针未入账估算合计（GB） */
   estimated_total_gb: number
   since_cdt_sec: number
   est_plausible: boolean
+  /** 探针相对官方 CDT 的自动校准偏置（GB，正值表示探针计数偏高） */
+  bias_gb?: number
+  /** 探针相对官方的偏差百分比（%；月中装探针大基线差时为 null） */
+  drift_pct?: number | null
+  /** 最近一次偏差校准时间戳（Unix 秒） */
+  calibrated_at?: number
+  /** 最近一次校准类型：init / init_month_tx / official_catchup / settled_auto / window_cap / manual / month_reset */
+  calibration_kind?: string
+  /** 当前生效的滞后窗上限（小时，默认 24） */
+  lag_window_hours?: number
 }
 
 export type ProbeSpeedPoint = {

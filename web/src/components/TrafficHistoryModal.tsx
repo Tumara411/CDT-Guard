@@ -132,6 +132,25 @@ function formatEtaDuration(hours: number): string {
   return remH > 0 ? `约 ${days} 天 ${remH}h` : `约 ${days} 天`
 }
 
+function calibrationKindLabel(kind?: string): string {
+  switch (kind) {
+    case 'settled_auto':
+      return '落定归零'
+    case 'official_catchup':
+      return '官方追平'
+    case 'window_cap':
+      return '24h 纠偏'
+    case 'manual':
+      return '手动对齐'
+    case 'month_reset':
+      return '跨月重置'
+    case 'init_month_tx':
+      return '月累计锚定'
+    default:
+      return '自动校准'
+  }
+}
+
 export default function TrafficHistoryModal({
   server,
   servers,
@@ -197,6 +216,27 @@ export default function TrafficHistoryModal({
   const [probeRefreshing, setProbeRefreshing] = useState(false)
   const [probeError, setProbeError] = useState('')
   const [probeHistory, setProbeHistory] = useState<ProbeHistoryResponse | null>(null)
+  const [calibrating, setCalibrating] = useState(false)
+  const [calDone, setCalDone] = useState(false)
+
+  const handleAlignCalibration = useCallback(async () => {
+    if (calibrating) return
+    setCalibrating(true)
+    setCalDone(false)
+    try {
+      const res = await api<{ ok: boolean; probe?: ServerProbe | null }>(
+        `/api/v1/servers/${serverId}/probe-calibrate`,
+        { method: 'POST' },
+      )
+      if (res.probe) setLiveProbe(res.probe)
+      setCalDone(true)
+      window.setTimeout(() => setCalDone(false), 2200)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '对齐校准失败')
+    } finally {
+      setCalibrating(false)
+    }
+  }, [calibrating, serverId])
 
   // 会话内内存缓存 + 请求序号防竞态：切窗口/切 Tab 零闪白，后台静默更新
   const cdtCacheRef = useRef<Map<string, { data: ServerTrafficSummary; ts: number }>>(new Map())
@@ -792,6 +832,48 @@ export default function TrafficHistoryModal({
                         {(summary.threshold_used_pct ?? 0).toFixed(0)}%）
                       </span>
                     </div>
+                    {liveProbe && (
+                      <div className="th-cal-row tnum">
+                        <div className="th-cal-metrics">
+                          <span>
+                            探针本月 <strong>{liveProbe.month_tx_gb.toFixed(2)} GB</strong>
+                          </span>
+                          <span className="th-cal-sep">·</span>
+                          <span>
+                            偏置{' '}
+                            <strong>
+                              {(() => {
+                                const b = liveProbe.bias_gb ?? 0
+                                const sign = b > 0.005 ? '+' : ''
+                                const pct =
+                                  liveProbe.drift_pct !== null &&
+                                  liveProbe.drift_pct !== undefined
+                                    ? ` (${liveProbe.drift_pct > 0 ? '+' : ''}${liveProbe.drift_pct.toFixed(1)}%)`
+                                    : ''
+                                return `${sign}${b.toFixed(2)} GB${pct}`
+                              })()}
+                            </strong>
+                          </span>
+                          <span className="th-cal-sep">·</span>
+                          <span className="th-cal-tag">
+                            {liveProbe.lag_window_hours ?? 24}h 窗 ·{' '}
+                            {calibrationKindLabel(liveProbe.calibration_kind)}
+                            {liveProbe.calibrated_at
+                              ? ` ${clockText(liveProbe.calibrated_at)}`
+                              : ''}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className={`th-cal-btn${calDone ? ' is-done' : ''}`}
+                          disabled={calibrating}
+                          title="将探针校准偏置立即对齐到当前阿里云官方读数（例如刚跑完大流量内网拷贝时）"
+                          onClick={() => void handleAlignCalibration()}
+                        >
+                          {calibrating ? '对齐中…' : calDone ? '已对齐官方' : '按官方对齐'}
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   {/* 3) 4 格精炼指标 */}

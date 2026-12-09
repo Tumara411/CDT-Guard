@@ -63,6 +63,7 @@ def _reset_db() -> None:
         "flags",
         "revoked_sessions",
         "traffic_samples",
+        "probe_calibrations",
         "api_tokens",
         "settings",
     ):
@@ -226,6 +227,17 @@ class TestGuardDecoupling(unittest.TestCase):
             self.assertTrue(guard.is_held(sid))
             self.assertTrue(balance.over_limit(srv_solo))
             self.assertEqual(guard.hold_remaining(sid), 780)
+
+        # 2b) 跨月流量清零时，guard._refresh 必须立刻释放长滞后临时锁
+        srv_solo_fresh = repo.get_server(sid, decrypt_secret=True)
+        assert srv_solo_fresh is not None
+        with mock.patch.object(aliyun, "get_traffic_gb", return_value=0.15), mock.patch.object(
+            aliyun,
+            "get_instance",
+            return_value=aliyun.InstanceInfo(status="Stopped", stopped_mode="StopCharging", public_ip="47.243.1.1"),
+        ):
+            guard._refresh(srv_solo_fresh, with_traffic=True)
+        self.assertEqual(repo.get_server_hold_until(sid), 0)
 
         # 3) 归属换班组且有健康备用机 -> 只唤醒主对账走无感故障转移，绝不裸停
         srv_duty = _add_server("轮班主", used_gb=179.0, threshold_gb=180.0, status="Running")

@@ -84,6 +84,7 @@ def _reset_all() -> None:
         "dns_records",
         "events",
         "traffic_samples",
+        "probe_calibrations",
         "api_tokens",
         "flags",
     ):
@@ -621,12 +622,12 @@ class TestProbeIntegration(unittest.TestCase):
         self.assertAlmostEqual(r2["estimated_total_gb"], 185.0, places=2)
         self.assertAlmostEqual(r2["unbilled_tx_gb"], 13.0, places=2)
 
-        # 3) 持续静默超过 15 分钟（900s），若官方仍停留在 172 GB（例如那 13 GB 是内网虚高）
+        # 3) 持续静默超过给定滞后窗（如 900s），若官方仍停留在 172 GB（例如那 13 GB 是内网虚高）
         #    水位应随滞后窗平滑自愈回落到官方读数 172 GB
-        r_mid = probe.compute_unbilled_delta(srv_lag, n1, now_ts=t0 + 960)
+        r_mid = probe.compute_unbilled_delta(srv_lag, n1, now_ts=t0 + 960, lag_sec=900)
         self.assertGreater(r_mid["estimated_total_gb"], 172.0)
         self.assertLess(r_mid["estimated_total_gb"], 185.0)
-        r_heal = probe.compute_unbilled_delta(srv_lag, n1, now_ts=t0 + 1260)
+        r_heal = probe.compute_unbilled_delta(srv_lag, n1, now_ts=t0 + 1260, lag_sec=900)
         self.assertAlmostEqual(r_heal["estimated_total_gb"], 172.0, places=2)
         self.assertEqual(r_heal["unbilled_tx_gb"], 0.0)
 
@@ -939,6 +940,119 @@ class TestProbeIntegration(unittest.TestCase):
         gen_off = fuse.build_fuse_script(srv, guard_url="https://guard.example.com", action="poweroff", trigger_mode="timeout")
         self.assertIn("TRIGGER_MODE='timeout'", gen_off["script"])
         self.assertIn("poweroff", gen_off["script"])
+
+    def test_13_long_lag_24h_persistence_settled_calibration_and_manual_align(self) -> None:
+        """覆盖阿里云 5-6h+ 出账延迟、容器重启持久化、8h 停机落定归零、24h 防漂移上限与一键校准 API。"""
+        t0 = 1_765_000_000.0
+
+        # 1) 冷启动直接捕获 HK-CDT-2 真实场景：官方 2.00 GB，探针本月 10.15 GB（延迟 6h 未入账）
+        srv = _add_server(
+            label="HK-CDT-2",
+            ip="8.218.144.159",
+            instance_id="i-hk-2",
+            used_gb=2.00,
+            quota_gb=200.0,
+            threshold_gb=192.0,
+            status="Running",
+            checked_at=int(t0),
+        )
+        n_cold = probe.normalize_node(_sample_node(2, "香港 CDT 2", "8.218.144.159", month_tx_gb=10.15, tx_bps=2_500_000))
+        r_cold = probe.compute_unbilled_delta(srv, n_cold, now_ts=t0)
+        self.assertAlmostEqual(r_cold["unbilled_tx_gb"], 8.15, places=2)
+        self.assertAlmostEqual(r_cold["estimated_total_gb"], 10.15, places=2)
+        self.assertEqual(r_cold["calibration_kind"], "init_month_tx")
+        self.assertEqual(r_cold["lag_window_hours"], 24)
+        self.assertFalse(r_cold["plausible"])
+
+        # 2) 持续 6 小时阿里云未结算（分小时持续跑流 +6.0 GB -> 16.15 GB），24h 窗口绝不蒸发早期流量
+        t_cur = t0
+        cur_month_tx = 10.15
+        for h in range(1, 7):
+            t_cur = t0 + h * 3600
+            cur_month_tx += 1.0
+            srv_tick = dict(srv, traffic_used=2.00, traffic_checked_at=int(t_cur))
+            n_tick = probe.normalize_node(
+                _sample_node(2, "香港 CDT 2", "8.218.144.159", month_tx_gb=cur_month_tx, tx_bps=500_000)
+            )
+            r_tick = probe.compute_unbilled_delta(srv_tick, n_tick, now_ts=t_cur)
+        self.assertAlmostEqual(r_tick["estimated_total_gb"], 16.15, places=2)
+        self.assertAlmostEqual(r_tick["unbilled_tx_gb"], 14.15, places=2)
+        self.assertTrue(r_tick["plausible"])
+
+        # 3) 模拟容器重启/升级（清空内存缓存，保留 SQLite probe_calibrations）
+        probe.reset_runtime_state()
+        t_restart = t_cur + 600
+        srv_restart = dict(srv, traffic_used=2.50, traffic_checked_at=int(t_restart))
+        n_restart = probe.normalize_node(
+            _sample_node(2, "香港 CDT 2", "8.218.144.159", month_tx_gb=16.65, tx_bps=500_000)
+        )
+        r_restart = probe.compute_unbilled_delta(srv_restart, n_restart, now_ts=t_restart)
+        self.assertAlmostEqual(r_restart["estimated_total_gb"], 16.65, places=2)
+        self.assertAlmostEqual(r_restart["unbilled_tx_gb"], 14.15, places=2)
+        self.assertTrue(r_restart["plausible"])
+
+        # 4) 轮班停机 8 小时落定自动归零校准：
+        #    停机后阿里云追平到 15.45 GB（说明探针 16.65 GB 中含 +1.20 GB 内网/重传虚高）
+        t_stop_6h = t_restart + 6 * 3600
+        srv_settling = dict(srv, instance_status="Stopped", traffic_used=15.45, traffic_checked_at=int(t_stop_6h))
+        n_stopped = probe.normalize_node(
+            _sample_node(2, "香港 CDT 2", "8.218.144.159", online=False, month_tx_gb=16.65, tx_bps=0)
+        )
+        r_wait = probe.compute_unbilled_delta(srv_settling, n_stopped, now_ts=t_stop_6h)
+        # 尚未满 8h 静默且官方刚变动 -> 暂不提前归零
+        self.assertAlmostEqual(r_wait["unbilled_tx_gb"], 1.20, places=2)
+
+        t_stop_8h30 = t_restart + 8 * 3600 + 1800  # 距最后活动 8.5h，距最后官方变动 2.5h >= 2h
+        srv_settled = dict(srv, instance_status="Stopped", traffic_used=15.45, traffic_checked_at=int(t_stop_8h30))
+        r_settled = probe.compute_unbilled_delta(srv_settled, n_stopped, now_ts=t_stop_8h30)
+        self.assertEqual(r_settled["unbilled_tx_gb"], 0.0)
+        self.assertAlmostEqual(r_settled["estimated_total_gb"], 15.45, places=2)
+        self.assertAlmostEqual(r_settled["bias_gb"], 1.20, places=2)
+        self.assertEqual(r_settled["calibration_kind"], "settled_auto")
+        self.assertIsNotNone(r_settled["drift_pct"])
+        self.assertGreater(float(r_settled["drift_pct"]), 5.0)
+
+        # 5) 24h 超长窗防累积漂移（不关机 24/7 单机）：
+        #    先在 t_day1 产生 +4.0 GB 虚高（官方始终停在 15.45），26 小时后该虚高自动被 24h 上限吸收进 bias
+        t_day1 = t_stop_8h30 + 600
+        srv_run = dict(srv, instance_status="Running", traffic_used=15.45, traffic_checked_at=int(t_day1))
+        n_vpc = probe.normalize_node(
+            _sample_node(2, "香港 CDT 2", "8.218.144.159", month_tx_gb=20.65, tx_bps=200_000)
+        )
+        r_vpc = probe.compute_unbilled_delta(srv_run, n_vpc, now_ts=t_day1)
+        self.assertAlmostEqual(r_vpc["unbilled_tx_gb"], 4.0, places=2)
+
+        # 25 小时后仍在跑低速（期间仅新增 0.2 GB），老的 4.0 GB 虚高应被自动吸收，只剩 0.2 GB
+        t_day2 = t_day1 + 25 * 3600
+        srv_run2 = dict(srv, instance_status="Running", traffic_used=15.45, traffic_checked_at=int(t_day2))
+        n_vpc2 = probe.normalize_node(
+            _sample_node(2, "香港 CDT 2", "8.218.144.159", month_tx_gb=20.85, tx_bps=50_000)
+        )
+        r_cap = probe.compute_unbilled_delta(srv_run2, n_vpc2, now_ts=t_day2)
+        self.assertLessEqual(r_cap["unbilled_tx_gb"], 0.25)
+        self.assertEqual(r_cap["calibration_kind"], "window_cap")
+        self.assertGreater(r_cap["bias_gb"], 5.0)
+
+        # 6) 手动一键对齐 API（POST /api/v1/servers/{id}/probe-calibrate）+ 立即解开误锁
+        client = TestClient(main.app)
+        self.assertEqual(
+            client.post("/api/v1/auth/login", json={"username": "admin", "password": "AdminPass12345"}).status_code,
+            200,
+        )
+        hdrs = {"X-CDT-CSRF": client.cookies.get("cdt_mgmt_csrf", "")}
+        repo.set_settings({"probe_enabled": "1", "probe_url": "https://monitor.example.com", "probe_auto_match": "1"})
+        probe.inject_snapshot([_sample_node(2, "香港 CDT 2", "8.218.144.159", month_tx_gb=25.0)], now_ts=t_day2 + 60)
+        probe.set_probe_hold(srv["id"], seconds=probe.PROBE_HOLD_SEC, now_ts=t_day2 + 60)
+        self.assertTrue(probe.is_probe_held(srv["id"], now_ts=t_day2 + 65))
+
+        cal_res = client.post(f"/api/v1/servers/{srv['id']}/probe-calibrate", headers=hdrs)
+        self.assertEqual(cal_res.status_code, 200, cal_res.text)
+        cal_data = cal_res.json()
+        self.assertTrue(cal_data["ok"])
+        self.assertEqual(cal_data["unbilled_tx_gb"], 0.0)
+        self.assertEqual(cal_data["calibration_kind"], "manual")
+        self.assertAlmostEqual(cal_data["bias_gb"], 23.0, places=2)
+        self.assertFalse(probe.is_probe_held(srv["id"], now_ts=t_day2 + 70))
 
 
 if __name__ == "__main__":

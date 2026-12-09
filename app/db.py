@@ -293,6 +293,23 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     created_at   INTEGER NOT NULL DEFAULT 0,
     last_used_at INTEGER NOT NULL DEFAULT 0
 );
+
+-- Monitor 探针长滞后校准持久化表（每实例仅 1 行，覆盖 24h 滞后窗与容器重启恢复）
+CREATE TABLE IF NOT EXISTS probe_calibrations (
+    server_id          INTEGER PRIMARY KEY,
+    node_id            INTEGER NOT NULL DEFAULT 0,
+    month_key          TEXT    NOT NULL DEFAULT '',
+    bias_gb            REAL    NOT NULL DEFAULT 0,
+    last_cdt_gb        REAL    NOT NULL DEFAULT 0,
+    last_cdt_change_ts INTEGER NOT NULL DEFAULT 0,
+    last_tx_gb         REAL    NOT NULL DEFAULT 0,
+    last_tx_active_ts  INTEGER NOT NULL DEFAULT 0,
+    watermark_gb       REAL    NOT NULL DEFAULT 0,
+    calibrated_at      INTEGER NOT NULL DEFAULT 0,
+    calibration_kind   TEXT    NOT NULL DEFAULT '',
+    ring_json          TEXT    NOT NULL DEFAULT '[]',
+    updated_at         INTEGER NOT NULL DEFAULT 0
+);
 """
 
 DEFAULTS: dict[str, str] = {
