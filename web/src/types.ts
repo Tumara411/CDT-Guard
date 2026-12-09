@@ -139,9 +139,15 @@ export type ServerProbe = {
   month_tx_gb: number
   total_rx_gb: number
   total_tx_gb: number
-  /** 自上次阿里云 CDT 官方同步以来的探针未入账公网出向估算（GB） */
+  /** 自上次阿里云 CDT 官方同步以来的探针未入账公网出向估算（GB，含同账号同池合计） */
   unbilled_tx_gb: number
-  /** 官方 CDT + 探针未入账估算合计（GB，仅供参考，默认不替代官方停机判定） */
+  /** 本机自身估算的未入账公网出向（GB） */
+  self_unbilled_tx_gb?: number
+  /** 是否与同账号同 CDT 流量池的其他运行中实例合并累加了未入账流量 */
+  pool_shared?: boolean
+  /** 探针预停机 15 分钟临时锁剩余秒数（0 表示未锁定） */
+  hold_remaining?: number
+  /** 官方 CDT + 探针未入账估算合计（GB） */
   estimated_total_gb: number
   since_cdt_sec: number
   est_plausible: boolean
@@ -174,6 +180,10 @@ export type ProbeOverview = {
   ping_hours: number
   burst_mbps: number
   assist_stop: boolean
+  adaptive_poll?: boolean
+  adaptive_mode?: 'cruise' | 'base' | 'fast'
+  adaptive_interval?: number
+  adaptive_reason?: string
 }
 
 export type ProbePingSlot = {
@@ -270,6 +280,7 @@ export type ProbeSettings = {
   burst_mbps: string
   burst_seconds: string
   assist_stop: boolean
+  adaptive_poll?: boolean
   ping_hours: string
 }
 

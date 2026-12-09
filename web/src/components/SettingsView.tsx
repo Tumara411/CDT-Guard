@@ -121,6 +121,7 @@ const DEFAULT_PROBE: ProbeSettings = {
   burst_mbps: '0',
   burst_seconds: '60',
   assist_stop: false,
+  adaptive_poll: false,
   ping_hours: '6',
 }
 
@@ -349,6 +350,7 @@ export default function SettingsView({
               burst_mbps: Number(form.probe.burst_mbps || 0),
               burst_seconds: Number(form.probe.burst_seconds || 60),
               assist_stop: Boolean(form.probe.assist_stop),
+              adaptive_poll: Boolean(form.probe.adaptive_poll),
               ping_hours: Number(form.probe.ping_hours || 6),
             }
           : undefined,
@@ -1872,13 +1874,25 @@ export default function SettingsView({
                   </div>
 
                   <Switch
-                    label="启用探针辅助预停机护盾（可选高级）"
-                    hint="当「官方 CDT 已用 + 探针未入账出向增量」达到停机阈值且通过 250 MB/s 物理合理性校验时提前停机（单机 15 分钟冷却）。"
+                    label="启用探针辅助预停机护盾（滞后窗双轨校准）"
+                    hint="按 15 分钟滞后窗保留在途未入账流量并合并同账号同池多机增量；撞线瞬间立刻向阿里云 CDT 实时复核，挂 15 分钟临时锁防保活拉起，换班/均衡组自动无感故障转移。"
                     checked={probeCfg.assist_stop}
                     onChange={(value) =>
                       patch((draft) => {
                         if (!draft.probe) draft.probe = { ...DEFAULT_PROBE }
                         draft.probe.assist_stop = value
+                      })
+                    }
+                  />
+
+                  <Switch
+                    label="按余量动态变频校准官方 CDT"
+                    hint="探针在线且全员余量充裕时拉长至 5 分钟低频巡航；余量进入警戒区、高速出向（预计 30 分钟内触顶）或触发临时锁时自动加密至 30 秒高频校准。"
+                    checked={Boolean(probeCfg.adaptive_poll)}
+                    onChange={(value) =>
+                      patch((draft) => {
+                        if (!draft.probe) draft.probe = { ...DEFAULT_PROBE }
+                        draft.probe.adaptive_poll = value
                       })
                     }
                   />

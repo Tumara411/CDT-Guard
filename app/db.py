@@ -393,6 +393,7 @@ DEFAULTS: dict[str, str] = {
     "probe_burst_mbps": "0",
     "probe_burst_seconds": "60",
     "probe_assist_stop": "0",
+    "probe_adaptive_poll": "0",
     "probe_ping_hours": "6",
 }
 

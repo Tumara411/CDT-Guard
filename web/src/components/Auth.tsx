@@ -87,7 +87,7 @@ export default function Auth({ mode, brand, onDone }: Props) {
               className="input"
               value={username}
               autoComplete="username"
-              autoFocus
+              autoFocus={typeof window !== 'undefined' && window.matchMedia('(pointer: fine)').matches}
               onChange={(event) => setUsername(event.target.value)}
               placeholder={isSetup ? '例如 admin' : ''}
               required

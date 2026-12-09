@@ -188,6 +188,7 @@ body {
   margin: 0;
   padding: 0;
   min-height: 100%;
+  overflow-x: clip;
   /* 手机浏览器在横竖屏切换、或系统字号偏大时会把正文放大一档，
      字形跟着拉扯发虚。锁死 100% 让字号只由我们的档位决定 */
   -webkit-text-size-adjust: 100%;
@@ -4020,6 +4021,7 @@ input[type='number']::-webkit-inner-spin-button {
   place-items: center;
   padding: 24px;
   position: relative;
+  overflow: hidden;
 }
 
 /* 卡片背后一团很淡的品牌色光晕，让登录页和概览页的环境光一个气质；
@@ -4029,8 +4031,8 @@ input[type='number']::-webkit-inner-spin-button {
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 680px;
-  height: 680px;
+  width: min(680px, 100vw);
+  height: min(680px, 100vw);
   transform: translate(-50%, -52%);
   border-radius: 50%;
   background:
@@ -7427,6 +7429,16 @@ input[type='number']::-webkit-inner-spin-button {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 触屏 / 手机端输入框统一 ≥16px，彻底阻止 iOS Safari 聚焦自动放大视口 */
+@media (max-width: 768px), (hover: none) and (pointer: coarse) {
+  .input,
+  .select,
+  .textarea,
+  .auth-form .input {
+    font-size: 16px;
+  }
 }
 
 .np-code {

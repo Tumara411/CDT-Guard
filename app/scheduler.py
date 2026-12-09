@@ -7,7 +7,7 @@ import logging
 import threading
 import time
 
-from . import aliyun, balance, billing, dns, messages, notify, probe, repo, settings
+from . import aliyun, balance, billing, dns, messages, notify, owners, probe, repo, settings
 from .shift import engine, keepalive_window, _timezone
 
 log = logging.getLogger("cdt-guard.scheduler")
@@ -42,6 +42,12 @@ _wake_probe = threading.Event()
 
 # 「立刻跑一轮」的唤醒信号：让 _wait 不必睡满 interval
 _wake = threading.Event()
+_last_adaptive_mode = "base"
+
+
+def trigger_now() -> None:
+    """立即唤醒主对账循环（如探针撞线复核、模式切入高频加密或故障转移）。"""
+    _wake.set()
 
 
 def wake_probe() -> None:
@@ -182,7 +188,12 @@ def _loop() -> None:
 
 def _interval() -> int:
     try:
-        return max(30, int(repo.get_setting("reconcile_interval", str(settings.RECONCILE_INTERVAL))))
+        cfg = repo.get_settings()
+        base = max(30, int(cfg.get("reconcile_interval") or settings.RECONCILE_INTERVAL))
+        if cfg.get("probe_enabled") == "1" and cfg.get("probe_adaptive_poll") == "1":
+            rec = probe.recommended_reconcile_interval(repo.list_servers(), cfg)
+            return max(30, int(rec["interval"]))
+        return base
     except Exception:
         return settings.RECONCILE_INTERVAL
 
@@ -551,8 +562,40 @@ def _maybe_daily_report() -> None:
         _last_report_day = today
 
 
+def _has_group_standby(owner: dict[str, Any], server_id: int) -> bool:
+    """判断换班组 / 均衡组是否开启故障转移且存在可接班的健康备用成员。"""
+    kind = owner.get("kind")
+    gid = int(owner.get("group_id") or 0)
+    if not owner.get("active") or not gid:
+        return False
+    if kind == owners.SHIFT:
+        group = repo.get_group(gid)
+    elif kind == owners.BALANCE:
+        group = repo.get_balance_group(gid)
+    else:
+        return False
+    if not group or not group.get("enabled") or not group.get("failover_enabled"):
+        return False
+    for m in group.get("members") or []:
+        mid = int(m.get("server_id") or 0)
+        if mid == server_id or not m.get("enabled"):
+            continue
+        srv = repo.get_server(mid)
+        if not srv:
+            continue
+        used = srv.get("traffic_used")
+        thr = float(srv.get("threshold_gb") or 0)
+        if used is not None and thr > 0 and float(used) >= thr:
+            continue
+        if probe.is_probe_held(mid):
+            continue
+        return True
+    return False
+
+
 def run_probe_guard_tick(config: dict[str, str] | None = None, *, poll: bool = True) -> dict[str, int]:
-    """执行一轮 Monitor 探针采样、突发带宽告警与可选辅助预停机护盾。"""
+    """执行一轮 Monitor 探针采样、突发带宽告警、动态变频唤醒与滞后窗辅助预停机护盾。"""
+    global _last_adaptive_mode
     cfg = config if config is not None else repo.get_settings()
     if cfg.get("probe_enabled") != "1" or not (cfg.get("probe_url") or "").strip():
         return {"nodes": 0, "bursts": 0, "stops": 0}
@@ -560,6 +603,16 @@ def run_probe_guard_tick(config: dict[str, str] | None = None, *, poll: bool = T
     if not nodes:
         return {"nodes": 0, "bursts": 0, "stops": 0}
     servers = repo.list_servers()
+
+    # 0) 动态变频监测：若从低频巡航突然进入逼近警戒（fast），立刻唤醒主循环避免干等巡航周期
+    if cfg.get("probe_adaptive_poll") == "1":
+        rec = probe.recommended_reconcile_interval(servers, cfg)
+        mode = str(rec.get("mode") or "base")
+        if mode == "fast" and _last_adaptive_mode != "fast":
+            trigger_now()
+        _last_adaptive_mode = mode
+    else:
+        _last_adaptive_mode = "base"
 
     # 1) 突发带宽实时预警（不触发停机）
     bursts = probe.evaluate_bursts(servers, cfg)
@@ -583,8 +636,9 @@ def run_probe_guard_tick(config: dict[str, str] | None = None, *, poll: bool = T
             )
             notify.note_notify(eid, results)
 
-    # 2) 可选高级开关：探针辅助预停机（默认关闭，强停仍以官方 CDT 为唯一默认权威）
+    # 2) 可选高级开关：探针辅助预停机（撞线即时官方复核 + 15 分钟 probe_hold 临时锁 + 换班/均衡无缝故障转移）
     stops = 0
+    managed = owners.managed_map()
     for srv, ov in probe.evaluate_assist_stop(servers, cfg):
         sid = int(srv["id"])
         official_gb = float(srv.get("traffic_used") or 0.0)
@@ -593,20 +647,71 @@ def run_probe_guard_tick(config: dict[str, str] | None = None, *, poll: bool = T
         thr_gb = float(srv.get("threshold_gb") or 0.0)
         stop_mode = repo.normalize_stop_mode(srv.get("stop_mode"))
         force_stop = bool(srv.get("force_stop")) or cfg.get("force_stop_on_limit", "1") == "1"
+        full_srv = repo.get_server(sid, decrypt_secret=True) or srv
+
+        # 撞线瞬间立即向阿里云官方 CDT 发起一次实时复核（Double-Check）
+        month_reset = False
+        if not settings.DRY_RUN:
+            try:
+                fresh_gb = aliyun.get_traffic_gb(full_srv)
+                if fresh_gb is not None:
+                    repo.update_server_runtime(sid, traffic=fresh_gb)
+                    if fresh_gb < official_gb - 1.0:
+                        # 跨月清零已发生，撤销预停机并释放任何旧锁
+                        probe.clear_probe_hold(sid)
+                        month_reset = True
+                    elif fresh_gb > official_gb:
+                        official_gb = float(fresh_gb)
+                        est_gb = max(est_gb, official_gb)
+                        unbilled_gb = round(max(0.0, est_gb - official_gb), 3)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("探针撞线官方 CDT 复核失败（server=%s）：%s", sid, exc)
+        if month_reset:
+            continue
+
+        # 挂上 15 分钟探针临时锁（防保活/换班在官方账单落地前立即拉起）
+        probe.set_probe_hold(sid, seconds=probe.PROBE_HOLD_SEC)
+
+        owner = managed.get(sid)
+        # 若属启用中的换班组/均衡组且有健康备用机，唤醒主对账立即无感故障转移（先启新机 → 同步 DDNS → 停旧机）
+        if owner and _has_group_standby(owner, sid):
+            stops += 1
+            eid = repo.add_event(
+                "limit_stop",
+                f"探针预触发故障转移（{srv.get('label') or sid}）",
+                f"官方 {official_gb:.2f} GB + 探针在途 +{unbilled_gb:.2f} GB ≈ {est_gb:.2f} / {thr_gb:g} GB，已锁定 15 分钟并调度备用机接管",
+                level="warn",
+                server_id=sid,
+                group_id=int(owner.get("group_id") or 0) or None,
+                status="done",
+            )
+            trigger_now()
+            if cfg.get("notify_on_limit_stop", "1") == "1":
+                results = notify.send_all(
+                    cfg,
+                    messages.probe_assist_stop(
+                        srv, official_gb, unbilled_gb, est_gb, thr_gb, force_stop=force_stop
+                    ),
+                )
+                notify.note_notify(eid, results)
+            continue
+
+        # 单机保活 / 闲散手动 / 组内无备用机：立刻执行强制节省停机 + 临时锁
         try:
-            full_srv = repo.get_server(sid, decrypt_secret=True) or srv
             aliyun.stop_instance(full_srv, mode=stop_mode, force=force_stop)
             stops += 1
             eid = repo.add_event(
                 "limit_stop",
                 f"探针辅助预停机 · 等待停机（{srv.get('label') or sid}）",
-                f"官方 {official_gb:.2f} GB + 探针未入账 +{unbilled_gb:.2f} GB ≈ {est_gb:.2f} / {thr_gb:g} GB",
+                f"官方 {official_gb:.2f} GB + 探针在途 +{unbilled_gb:.2f} GB ≈ {est_gb:.2f} / {thr_gb:g} GB（临时锁 15 分钟待官方核验）",
                 level="warn",
                 server_id=sid,
                 status="running",
                 pending_status="Stopped",
                 pending_kind="limit_stop",
             )
+            if owner and owner.get("kind") in (owners.SHIFT, owners.BALANCE):
+                trigger_now()
             if cfg.get("notify_on_limit_stop", "1") == "1":
                 results = notify.send_all(
                     cfg,

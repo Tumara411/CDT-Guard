@@ -15,7 +15,7 @@ import threading
 import time
 from typing import Any
 
-from . import aliyun, db as dbmod, ddns, dns, messages, notify, repo, settings
+from . import aliyun, db as dbmod, ddns, dns, messages, notify, probe, repo, settings
 
 log = logging.getLogger("cdt-guard.engine")
 
@@ -968,12 +968,18 @@ class Engine:
             # 碰它（否则下轮又被拉起）；流量回落到阈值以下（包重置 / 调高阈值）后
             # 自动清标记、恢复保活。
             if _over_threshold(server):
+                probe.clear_probe_hold(server_id)
                 if self._limit_stop_server(server_id, server, config, messages.SCOPE_KEEPALIVE):
                     results.append({"keepalive": server_id, "over_limit": True})
                 # 超限期间保活是暂停的：正在转的「保活拉起」必须当场收掉，否则它
                 # 永远 running（确认器对保活不设超时），流量回落后还会被继续续写。
                 _close_keepalive_event(server_id, label, "流量超限，已停机并暂停保活")
                 # 超限停机的机器不再走「停了就拉」：流量回落前它就该保持停机。
+                continue
+            # 探针辅助预停机 15 分钟临时锁：防止官方 CDT 尚未出账时保活把刚关掉的实例又拉起来
+            if probe.is_probe_held(server_id):
+                _close_keepalive_event(server_id, label, "探针临时锁生效中，暂缓拉起待官方账单核验")
+                results.append({"keepalive": server_id, "probe_held": True})
                 continue
             # 流量回落到阈值以下（流量包重置 / 调高阈值）：清掉超限标记，
             # 恢复正常的「停了就拉」。否则标记会永久钉住这台机器。
@@ -1394,12 +1400,18 @@ class Engine:
                 tz_name=tz_name,
             )
 
-        # 2) 当班超限 → 找一台没超的接班；找不到就停机，绝不让超限的当班继续跑
+        # 2) 当班超限（或处于探针 15 分钟临时锁）→ 找一台没超的接班；找不到就停机，绝不让超限的当班继续跑
         failover = False
         breaker = False
         breaker_reason = ""
-        if _over_threshold(duty) and group.get("failover_enabled") and not duty_error:
-            candidates = [s for s in healthy_others if not _over_threshold(s)]
+        duty_held = probe.is_probe_held(int(duty["id"]))
+        duty_over = _over_threshold(duty) or duty_held
+        if duty_over and group.get("failover_enabled") and not duty_error:
+            candidates = [
+                s
+                for s in healthy_others
+                if not _over_threshold(s) and not probe.is_probe_held(int(s["id"]))
+            ]
             if candidates:
                 replacement = min(candidates, key=lambda s: float(s.get("traffic_used") or 0))
                 # 决策和结果写进同一条事件：这条先以「进行中」建出来，后续启动、
@@ -1417,9 +1429,10 @@ class Engine:
                 )
                 # 摘要结算时会被改写成结论（当班 B / 待机 N 台），「谁烧超了、换给谁」
                 # 这件事必须留在展开的步骤里，否则事件点开就只剩结果、没有原因。
+                held_tag = "（探针预停机临时锁）" if duty_held and not _over_threshold(duty) else ""
                 repo.add_event_progress(
                     decision_event,
-                    f"当班 {duty.get('label')} 流量超限（{_used_gb(duty):.2f} GB / "
+                    f"当班 {duty.get('label')} 流量超限{held_tag}（{_used_gb(duty):.2f} GB / "
                     f"阈值 {float(duty.get('threshold_gb') or 0):g} GB），改由 "
                     f"{replacement.get('label')} 接班",
                 )
@@ -1469,7 +1482,7 @@ class Engine:
                 group, config, now, slot_key, duty, others, notify_enabled, breaker_reason
             )
 
-        if _over_threshold(duty) and not failover:
+        if duty_over and not failover:
             self._clear_awaiting(group_id)
             return self._handle_limit_stop(group, config, now, slot_key, duty, others, notify_enabled)
 

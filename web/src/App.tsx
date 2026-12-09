@@ -1183,12 +1183,20 @@ export default function App() {
                   连不上后端，数据可能已过期
                 </Badge>
               )}
-              <span className="tnum">
-                {`同步间隔 ${settings.reconcile_interval}s${
-                  Number(settings.reconcile_offset) > 0
-                    ? `（第 ${settings.reconcile_offset}s）`
-                    : ''
-                } · ${overview.timezone}`}
+              <span className="tnum" title={overview.probe?.adaptive_reason || undefined}>
+                {overview.probe?.enabled && overview.probe?.adaptive_poll && overview.probe.adaptive_interval
+                  ? `动态校准 ${overview.probe.adaptive_interval}s（${
+                      overview.probe.adaptive_mode === 'cruise'
+                        ? '巡航'
+                        : overview.probe.adaptive_mode === 'fast'
+                          ? '加密'
+                          : '常规'
+                    }） · ${overview.timezone}`
+                  : `同步间隔 ${settings.reconcile_interval}s${
+                      Number(settings.reconcile_offset) > 0
+                        ? `（第 ${settings.reconcile_offset}s）`
+                        : ''
+                    } · ${overview.timezone}`}
               </span>
             </div>
             <div className="ink-footer-group tnum">

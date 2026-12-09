@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import atexit
+import datetime as dt
 import os
 import shutil
 import sys
@@ -36,7 +37,7 @@ if str(ROOT) not in sys.path:
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import aliyun, db, main, notify, ops, probe, repo, scheduler, security  # noqa: E402
+from app import aliyun, balance, db, main, notify, ops, probe, repo, scheduler, security, shift  # noqa: E402
 
 
 def _cleanup_tmp() -> None:
@@ -84,6 +85,7 @@ def _reset_all() -> None:
         "events",
         "traffic_samples",
         "api_tokens",
+        "flags",
     ):
         conn.execute(f"DELETE FROM {tbl}")
     conn.execute("DELETE FROM settings")
@@ -490,7 +492,9 @@ class TestProbeIntegration(unittest.TestCase):
         self.assertEqual(probe.evaluate_assist_stop([srv], cfg_off, now_ts=t0 + 90), [])
 
         # 若显式开启，经 scheduler.run_probe_guard_tick 调用 aliyun.stop_instance
-        with mock.patch.object(aliyun, "stop_instance", autospec=True) as mock_stop, mock.patch.object(
+        with mock.patch.object(aliyun, "get_traffic_gb", return_value=178.8), mock.patch.object(
+            aliyun, "stop_instance", autospec=True
+        ) as mock_stop, mock.patch.object(
             notify, "send_all", return_value={}
         ) as mock_notify, mock.patch("app.probe.time.time", return_value=t0 + 90):
             scheduler.run_probe_guard_tick(cfg_on, poll=False)
@@ -605,6 +609,209 @@ class TestProbeIntegration(unittest.TestCase):
         restored = repo.list_servers()
         self.assertEqual(len(restored), 1)
         self.assertEqual(int(restored[0]["monitor_node_id"]), 42)
+
+    def test_10_lag_aware_watermark_pool_aggregation_and_adaptive_poll(self) -> None:
+        t0 = 1_700_040_000.0
+        srv = _add_server(label="香港-主", ip="47.243.12.32", instance_id="i-hk-lag", used_gb=170.0, threshold_gb=190.0, checked_at=int(t0))
+
+        # 1) 滞后窗单调水位：t0 建锚，t0+300 探针跑出 +15 GB -> 估算 185 GB
+        n0 = probe.normalize_node(_sample_node(1, "香港 CDT 1", "47.243.12.32", month_tx_gb=50.0, tx_bps=500_000))
+        probe.compute_unbilled_delta(srv, n0, now_ts=t0)
+        n1 = probe.normalize_node(_sample_node(1, "香港 CDT 1", "47.243.12.32", month_tx_gb=65.0, tx_bps=500_000))
+        r1 = probe.compute_unbilled_delta(srv, n1, now_ts=t0 + 300)
+        self.assertAlmostEqual(r1["estimated_total_gb"], 185.0, places=2)
+
+        # 2) 官方 CDT 刷新只涨了 2 GB（170 -> 172，另外 13 GB 仍在 15 分钟账单滞后窗内）
+        #    滞后窗单调水位绝不能洗掉在途增量，仍应保持 185 GB！
+        srv_lag = dict(srv, traffic_used=172.0, traffic_checked_at=int(t0 + 360))
+        r2 = probe.compute_unbilled_delta(srv_lag, n1, now_ts=t0 + 360)
+        self.assertAlmostEqual(r2["estimated_total_gb"], 185.0, places=2)
+        self.assertAlmostEqual(r2["unbilled_tx_gb"], 13.0, places=2)
+
+        # 3) 持续静默超过 15 分钟（900s），若官方仍停留在 172 GB（例如那 13 GB 是内网虚高）
+        #    水位应随滞后窗平滑自愈回落到官方读数 172 GB
+        r_mid = probe.compute_unbilled_delta(srv_lag, n1, now_ts=t0 + 960)
+        self.assertGreater(r_mid["estimated_total_gb"], 172.0)
+        self.assertLess(r_mid["estimated_total_gb"], 185.0)
+        r_heal = probe.compute_unbilled_delta(srv_lag, n1, now_ts=t0 + 1260)
+        self.assertAlmostEqual(r_heal["estimated_total_gb"], 172.0, places=2)
+        self.assertEqual(r_heal["unbilled_tx_gb"], 0.0)
+
+        # 4) 跨月重置：官方 CDT 从 172 GB 回落到 0.2 GB -> 水位安全重置为 0.2 GB
+        srv_month = dict(srv_lag, traffic_used=0.2, traffic_checked_at=int(t0 + 1300))
+        r_month = probe.compute_unbilled_delta(srv_month, n1, now_ts=t0 + 1300)
+        self.assertAlmostEqual(r_month["estimated_total_gb"], 0.2, places=2)
+        self.assertEqual(r_month["unbilled_tx_gb"], 0.0)
+
+        # 5) 同阿里云账号、同 CDT 流量池的多机未入账聚合（且同 node_id 去重）
+        probe.reset_runtime_state()
+        srv_a = _add_server(label="香港-A", ip="47.243.12.41", instance_id="i-hk-a", used_gb=100.0, threshold_gb=190.0, checked_at=int(t0))
+        srv_b = _add_server(label="新加坡-B", ip="47.243.12.42", instance_id="i-sg-b", used_gb=100.0, threshold_gb=190.0, checked_at=int(t0))
+        # 第三台测试实例手动绑定到与 srv_a 相同的节点 11，验证不重复累加
+        srv_dup = _add_server(label="测试-重复绑定", ip="47.243.12.43", instance_id="i-dup", used_gb=100.0, threshold_gb=190.0, monitor_node_id=11, checked_at=int(t0))
+        cfg = {
+            "probe_enabled": "1",
+            "probe_url": "https://monitor.example.com",
+            "probe_auto_match": "1",
+            "probe_adaptive_poll": "1",
+            "reconcile_interval": "60",
+        }
+        probe.inject_snapshot(
+            [
+                _sample_node(11, "香港-A", "47.243.12.41", month_tx_gb=10.0, tx_bps=100_000),
+                _sample_node(12, "新加坡-B", "47.243.12.42", month_tx_gb=20.0, tx_bps=100_000),
+            ],
+            now_ts=t0,
+        )
+        # 建立初始锚点
+        probe.overview_snapshot([srv_a, srv_b, srv_dup], cfg, now_ts=t0)
+        # 各自跑出 +7 GB 与 +5 GB -> 池内未入账总计应为 12.0 GB（而非 7+5+7=19 GB）
+        probe.inject_snapshot(
+            [
+                _sample_node(11, "香港-A", "47.243.12.41", month_tx_gb=17.0, tx_bps=100_000),
+                _sample_node(12, "新加坡-B", "47.243.12.42", month_tx_gb=25.0, tx_bps=100_000),
+            ],
+            now_ts=t0 + 200,
+        )
+        summary, overlays = probe.overview_snapshot([srv_a, srv_b, srv_dup], cfg, now_ts=t0 + 200)
+        self.assertAlmostEqual(overlays[srv_a["id"]]["self_unbilled_tx_gb"], 7.0, places=2)
+        self.assertAlmostEqual(overlays[srv_b["id"]]["self_unbilled_tx_gb"], 5.0, places=2)
+        self.assertAlmostEqual(overlays[srv_a["id"]]["unbilled_tx_gb"], 12.0, places=2)
+        self.assertAlmostEqual(overlays[srv_b["id"]]["estimated_total_gb"], 112.0, places=2)
+        self.assertTrue(overlays[srv_a["id"]]["pool_shared"])
+
+        # 6) 按余量动态变频推荐：
+        #    当前余量 190 - 112 = 78 GB，低速率 -> cruise (300s)
+        self.assertEqual(summary["adaptive_mode"], "cruise")
+        self.assertEqual(summary["adaptive_interval"], 300)
+
+        #    加入一台未关联探针的运行中实例，余量仍充裕 -> 回退 base (60s)
+        srv_unmatched = _add_server(label="无探针机", ip="8.8.8.8", instance_id="i-unmatched", used_gb=50.0, threshold_gb=180.0, monitor_node_id=-1, checked_at=int(t0))
+        rec_base = probe.recommended_reconcile_interval([srv_unmatched, srv_a], cfg, now_ts=t0 + 210)
+        self.assertEqual(rec_base["mode"], "base")
+        self.assertEqual(rec_base["interval"], 60)
+
+        #    即使前面有无探针实例，只要任一运行实例逼近余量（<= 15 GB），也必须立刻升级 fast (30s)！
+        srv_near = dict(srv_a, traffic_used=180.0)
+        rec_fast = probe.recommended_reconcile_interval([srv_unmatched, srv_near], cfg, now_ts=t0 + 220)
+        self.assertEqual(rec_fast["mode"], "fast")
+        self.assertEqual(rec_fast["interval"], 30)
+
+        #    低已用但高速出向（预计 <= 30 分钟触顶）-> 升级 fast (30s)
+        #    余量 78 GB，以 60 MB/s (~3.35 GB/min) 跑 -> ETA ≈ 23 分钟 <= 30 分钟
+        probe.inject_snapshot(
+            [
+                _sample_node(11, "香港-A", "47.243.12.41", month_tx_gb=17.5, tx_bps=60 * 1024 * 1024),
+                _sample_node(12, "新加坡-B", "47.243.12.42", month_tx_gb=25.0, tx_bps=100_000),
+            ],
+            now_ts=t0 + 230,
+        )
+        rec_eta = probe.recommended_reconcile_interval([srv_a, srv_b], cfg, now_ts=t0 + 230)
+        self.assertEqual(rec_eta["mode"], "fast")
+        self.assertEqual(rec_eta["interval"], 30)
+
+    def test_11_probe_hold_keepalive_failover_double_check_and_manual_unlock(self) -> None:
+        t0 = 1_700_050_000.0
+        # 1) probe_hold 持久化至 SQLite flags、查询剩余秒数、到期自动释放
+        srv_ka = _add_server(label="保活机", ip="47.243.12.51", instance_id="i-ka-1", used_gb=178.0, threshold_gb=180.0, status="Stopped", checked_at=int(t0))
+        probe.set_probe_hold(srv_ka["id"], seconds=900, now_ts=t0)
+        self.assertTrue(probe.is_probe_held(srv_ka["id"], now_ts=t0 + 100))
+        self.assertEqual(probe.probe_hold_remaining(srv_ka["id"], now_ts=t0 + 100), 800)
+        self.assertFalse(probe.is_probe_held(srv_ka["id"], now_ts=t0 + 905))
+
+        # 2) 保活防反弹：官方读数仍 < 180 GB，但实例处于 probe_hold 期且已停机 -> 保活绝不能拉起它！
+        probe.set_probe_hold(srv_ka["id"], seconds=900, now_ts=t0)
+        repo.add_keepalive(srv_ka["id"])
+        # balance.over_limit 也应识别 probe_hold
+        with mock.patch("app.probe.time.time", return_value=t0 + 60):
+            self.assertTrue(balance.over_limit(srv_ka))
+            eng = shift.Engine()
+            with mock.patch.object(shift, "parallel_refresh", return_value={}), mock.patch.object(
+                aliyun, "start_instance"
+            ) as mock_start:
+                res = eng.reconcile_keepalives(repo.get_settings(), dt.datetime.fromtimestamp(t0 + 60), set())
+                mock_start.assert_not_called()
+                self.assertTrue(any(r.get("probe_held") for r in res))
+
+        # 3) 手动开机 API 立即解除 probe_hold，不让用户干等 15 分钟
+        client = TestClient(main.app)
+        login_res = client.post("/api/v1/auth/login", json={"username": "admin", "password": "AdminPass12345"})
+        self.assertEqual(login_res.status_code, 200)
+        hdrs = {"X-CDT-CSRF": client.cookies.get("cdt_mgmt_csrf", "")}
+        with mock.patch.object(aliyun, "start_instance", return_value=None), mock.patch.object(
+            aliyun, "get_traffic_gb", return_value=178.0
+        ):
+            act = client.post(f"/api/v1/servers/{srv_ka['id']}/actions/start", headers=hdrs)
+            self.assertEqual(act.status_code, 200, act.text)
+        self.assertFalse(probe.is_probe_held(srv_ka["id"], now_ts=t0 + 65))
+
+        # 4) /api/v1/settings 读写 probe_adaptive_poll
+        sv_res = client.post(
+            "/api/v1/settings",
+            headers=hdrs,
+            json={"probe": {"enabled": True, "url": "https://monitor.example.com", "adaptive_poll": True}},
+        )
+        self.assertEqual(sv_res.status_code, 200, sv_res.text)
+        got_cfg = client.get("/api/v1/settings").json()
+        self.assertTrue(got_cfg["probe"]["adaptive_poll"])
+
+        # 5) 换班组健康备用机场景：探针撞线 -> 即时官方复核 + 挂 15 分钟锁 + 唤醒主对账走无感故障转移（不裸停）
+        probe.reset_runtime_state()
+        srv_duty = _add_server(label="香港-主力", ip="47.243.12.61", instance_id="i-duty", used_gb=178.5, threshold_gb=180.0, status="Running", checked_at=int(t0))
+        srv_bak = _add_server(label="香港-备用", ip="47.243.12.62", instance_id="i-bak", used_gb=40.0, threshold_gb=180.0, status="Stopped", checked_at=int(t0))
+        repo.upsert_group(
+            {
+                "name": "港新轮班",
+                "enabled": True,
+                "failover_enabled": True,
+                "cycle": "day",
+                "members": [
+                    {"server_id": srv_duty["id"], "position": 0, "hours": 12, "enabled": True},
+                    {"server_id": srv_bak["id"], "position": 1, "hours": 12, "enabled": True},
+                ],
+            }
+        )
+        cfg_on = dict(
+            repo.get_settings(),
+            probe_enabled="1",
+            probe_url="https://monitor.example.com",
+            probe_auto_match="1",
+            probe_assist_stop="1",
+            notify_on_limit_stop="1",
+        )
+        probe.inject_snapshot([_sample_node(61, "香港-主力", "47.243.12.61", month_tx_gb=30.0)], now_ts=t0)
+        probe.evaluate_assist_stop([srv_duty, srv_bak], cfg_on, now_ts=t0 + 5)
+        # 探针出向 +2.0 GB -> 180.5 >= 180.0
+        probe.inject_snapshot([_sample_node(61, "香港-主力", "47.243.12.61", month_tx_gb=32.0)], now_ts=t0 + 95)
+
+        with mock.patch.object(aliyun, "get_traffic_gb", return_value=179.1) as mock_check, mock.patch.object(
+            aliyun, "stop_instance"
+        ) as mock_stop, mock.patch.object(scheduler, "trigger_now") as mock_wake, mock.patch.object(
+            notify, "send_all", return_value={}
+        ), mock.patch("app.probe.time.time", return_value=t0 + 95):
+            tick = scheduler.run_probe_guard_tick(cfg_on, poll=False)
+            mock_check.assert_called_once()
+            mock_stop.assert_not_called()  # 有健康备用机时走无感故障转移，不裸停断服
+            mock_wake.assert_called()
+            self.assertEqual(tick["stops"], 1)
+            self.assertTrue(probe.is_probe_held(srv_duty["id"], now_ts=t0 + 100))
+
+        # 6) Double-Check 发现跨月已清零（179.0 -> 0.3 GB）-> 自动撤销误停，不锁机不停机
+        probe.reset_runtime_state()
+        srv_roll = _add_server(label="跨月机", ip="47.243.12.71", instance_id="i-roll", used_gb=179.0, threshold_gb=180.0, status="Running", checked_at=int(t0))
+        probe.inject_snapshot([_sample_node(71, "跨月机", "47.243.12.71", month_tx_gb=10.0)], now_ts=t0)
+        probe.evaluate_assist_stop([srv_roll], cfg_on, now_ts=t0 + 5)
+        probe.inject_snapshot([_sample_node(71, "跨月机", "47.243.12.71", month_tx_gb=11.8)], now_ts=t0 + 95)
+        with mock.patch.object(aliyun, "get_traffic_gb", return_value=0.3), mock.patch.object(
+            aliyun, "stop_instance"
+        ) as mock_stop, mock.patch("app.probe.time.time", return_value=t0 + 95):
+            tick = scheduler.run_probe_guard_tick(cfg_on, poll=False)
+            mock_stop.assert_not_called()
+            self.assertEqual(tick["stops"], 0)
+            self.assertFalse(probe.is_probe_held(srv_roll["id"], now_ts=t0 + 100))
+            refreshed = repo.get_server(srv_roll["id"])
+            assert refreshed is not None
+            self.assertAlmostEqual(float(refreshed["traffic_used"]), 0.3, places=2)
 
 
 if __name__ == "__main__":

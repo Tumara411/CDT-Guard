@@ -184,11 +184,11 @@ export default function ServerDialog({
       return
     }
     if (!Number.isFinite(threshold) || threshold <= 0) {
-      fail('threshold', '限流阈值必须是大于 0 的数字')
+      fail('threshold', '停机阈值必须是大于 0 的数字')
       return
     }
     if (threshold > quota) {
-      fail('threshold', '限流阈值不能超过总配额')
+      fail('threshold', '停机阈值不能超过总配额')
       return
     }
     // 从节省停机改成普通停机要二次确认：这一改动会让每次关机都开始计规格费，
@@ -343,7 +343,7 @@ export default function ServerDialog({
         </div>
         <div className="field">
           <label htmlFor="threshold">
-            限流阈值（GB）<span className="req" aria-hidden="true">*</span>
+            停机阈值（GB）<span className="req" aria-hidden="true">*</span>
           </label>
           <input
             id="threshold"
@@ -355,6 +355,7 @@ export default function ServerDialog({
             value={form.threshold_gb}
             onChange={(event) => update('threshold_gb', Number(event.target.value))}
           />
+          <div className="hint">达线自动停机或故障转移（探针预停机开启时可安全上调至 192–196 GB）</div>
         </div>
       </div>
 

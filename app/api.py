@@ -203,6 +203,7 @@ SETTING_LABELS = {
     "probe_burst_mbps": "突发带宽告警阈值",
     "probe_burst_seconds": "突发带宽持续秒数",
     "probe_assist_stop": "探针辅助预停机",
+    "probe_adaptive_poll": "动态变频校准 CDT",
     "probe_ping_hours": "延迟色块窗口",
     "admin_username": "用户名",
     "admin_password": "登录密码",
@@ -324,6 +325,7 @@ def _config_from_draft(payload: dict[str, Any]) -> dict[str, str]:
         put("probe_burst_mbps", pr.get("burst_mbps"))
         put("probe_burst_seconds", pr.get("burst_seconds"))
         put_bool("probe_assist_stop", pr.get("assist_stop"))
+        put_bool("probe_adaptive_poll", pr.get("adaptive_poll"))
         put("probe_ping_hours", pr.get("ping_hours"))
         if pr.get("password"):
             cfg["probe_password"] = str(pr["password"])
@@ -1013,6 +1015,9 @@ def register(app: FastAPI) -> None:
     @app.post("/api/v1/servers/{server_id}/actions/{action}")
     def server_action(request: Request, server_id: int, action: str, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
+        if action == "start":
+            # 人工显式开机拥有最高决策权，立即释放探针 15 分钟临时锁
+            probe.clear_probe_hold(server_id)
         return engine.manual_action(server_id, action)
 
     @app.get("/api/v1/servers/{server_id}/samples")
@@ -1463,6 +1468,7 @@ def register(app: FastAPI) -> None:
                 "burst_mbps": config.get("probe_burst_mbps") or "0",
                 "burst_seconds": config.get("probe_burst_seconds") or "60",
                 "assist_stop": config.get("probe_assist_stop") == "1",
+                "adaptive_poll": config.get("probe_adaptive_poll") == "1",
                 "ping_hours": config.get("probe_ping_hours") or "6",
             },
             "channels": notify.enabled_channels(config),
@@ -1723,6 +1729,7 @@ def register(app: FastAPI) -> None:
                     raise ValueError("突发持续秒数应在 15–600 秒之间")
                 updates["probe_burst_seconds"] = str(bs)
             put_bool("probe_assist_stop", pr.get("assist_stop"))
+            put_bool("probe_adaptive_poll", pr.get("adaptive_poll"))
             if pr.get("ping_hours") is not None:
                 ph = _as_int(pr["ping_hours"], "延迟色块窗口")
                 if ph not in (1, 6, 24):

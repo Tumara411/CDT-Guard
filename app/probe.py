@@ -29,6 +29,10 @@ log = logging.getLogger("cdt-guard.probe")
 
 SPEED_WINDOW_SEC = 600  # 首屏 10 分钟实时双线网速波纹窗口
 HISTORY_CACHE_TTL = 45.0  # 节点历史指标 / 延迟缓存秒数
+CDT_LAG_WINDOW_SEC = 900  # 阿里云 CDT 账单滞后窗口（15 分钟），避免同步 CDT 时洗掉在途未入账流量
+PROBE_HOLD_SEC = 900  # 探针辅助预停机临时锁时长（15 分钟），待官方账单落地后再由官方裁决
+ADAPTIVE_CRUISE_SEC = 300  # 动态变频校准：安全巡航间隔（5 分钟）
+ADAPTIVE_FAST_SEC = 30  # 动态变频校准：逼近警戒加密间隔（30 秒）
 BURST_COOLDOWN_SEC = 1800  # 同一实例突发带宽告警冷却（30 分钟）
 ASSIST_STOP_COOLDOWN_SEC = 900  # 同一实例探针辅助预停机冷却（15 分钟）
 LOGIN_FAIL_BACKOFF_SEC = 300.0  # 登录失败退避 5 分钟，避免触发 Monitor 5次/15min 锁定
@@ -41,7 +45,7 @@ _lock = threading.RLock()
 _http = requests.Session()
 _http.headers.update(
     {
-        "User-Agent": "CDT-Guard/3.0 (+https://github.com/Tumara411/CDT-Guard)",
+        "User-Agent": "CDT-Guard/1.1 (+https://github.com/Tumara411/CDT-Guard)",
         "Accept": "application/json",
     }
 )
@@ -67,8 +71,10 @@ _state: dict[str, Any] = {
 # 近 10 分钟速率环形缓冲：元素为 (ts_float, {node_id: (rx_bps, tx_bps)})
 _speed_ring: deque[tuple[float, dict[int, tuple[float, float]]]] = deque(maxlen=400)
 
-# CDT 官方同步锚点：server_id -> {checked_at, cdt_gb, probe_tx_bytes, node_id, recorded_at}
+# CDT 滞后窗单调水位：server_id -> {node_id, cdt_gb, checked_at, watermark_gb, recorded_at}
 _anchors: dict[int, dict[str, Any]] = {}
+# 每台实例单调出向计数与 30 分钟环形快照：server_id -> {node_id, last_raw_tx, last_ts, mono_gb, ring}
+_tx_tracks: dict[int, dict[str, Any]] = {}
 
 # 突发带宽持续计时与冷却：server_id -> timestamp
 _burst_since: dict[int, float] = {}
@@ -112,6 +118,7 @@ def reset_runtime_state() -> None:
         )
         _speed_ring.clear()
         _anchors.clear()
+        _tx_tracks.clear()
         _burst_since.clear()
         _burst_alerted_at.clear()
         _assist_stopped_at.clear()
@@ -488,6 +495,7 @@ def poll_once(config: dict[str, str], *, now_ts: float | None = None) -> list[di
             if _state.get("url") and _state.get("url") != hub_url:
                 _speed_ring.clear()
                 _anchors.clear()
+                _tx_tracks.clear()
                 _history_cache.clear()
             _state["url"] = hub_url
             _state["connected"] = True
@@ -665,27 +673,185 @@ def _node_tx_counter(node: dict[str, Any]) -> float:
     return _safe_float(m.get("total_tx"))
 
 
+def _is_mainland_region(region_id: str) -> bool:
+    reg = (region_id or "").strip().lower()
+    return reg.startswith("cn-") and reg not in ("cn-hongkong", "cn-macao", "cn-taiwan")
+
+
+def _server_pool_key(server: dict[str, Any]) -> tuple[str, str]:
+    """按「阿里云账号 + CDT 共享池（内地 / 非内地）」分组。"""
+    ak = str(
+        server.get("access_key_id")
+        or server.get("access_key_masked")
+        or f"srv:{server.get('id')}"
+    ).strip()
+    pool = "mainland" if _is_mainland_region(str(server.get("region_id") or "")) else "global"
+    return (ak, pool)
+
+
+def _probe_hold_key(server_id: int) -> str:
+    return f"probe_hold:{int(server_id)}"
+
+
+def set_probe_hold(
+    server_id: int,
+    *,
+    seconds: int = PROBE_HOLD_SEC,
+    now_ts: float | None = None,
+) -> int:
+    """挂上探针辅助预停机临时锁（持久化至 SQLite flags，重启不丢）。返回解锁时间戳。"""
+    from . import db
+
+    ts = float(now_ts if now_ts is not None else time.time())
+    expire_at = int(ts + max(60, int(seconds)))
+    db.execute(
+        "INSERT INTO flags(key, created_at) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET created_at=excluded.created_at",
+        (_probe_hold_key(server_id), expire_at),
+    )
+    return expire_at
+
+
+def clear_probe_hold(server_id: int) -> None:
+    """清除指定实例的探针临时锁（手动开机 / 跨月清零 / 过期自动释放）。"""
+    from . import repo
+
+    repo.clear_flag(_probe_hold_key(server_id))
+
+
+def probe_hold_remaining(server_id: int, *, now_ts: float | None = None) -> int:
+    """返回探针临时锁剩余秒数；过期则自动清理并返回 0。"""
+    from . import db, repo
+
+    row = db.query_one("SELECT created_at FROM flags WHERE key=?", (_probe_hold_key(server_id),))
+    if not row:
+        return 0
+    try:
+        expire_at = int(row["created_at"])
+    except (TypeError, ValueError, KeyError):
+        repo.clear_flag(_probe_hold_key(server_id))
+        return 0
+    ts = float(now_ts if now_ts is not None else time.time())
+    rem = int(expire_at - ts)
+    if rem <= 0:
+        repo.clear_flag(_probe_hold_key(server_id))
+        return 0
+    return rem
+
+
+def is_probe_held(server_id: int, *, now_ts: float | None = None) -> bool:
+    """判断实例是否处于探针预停机临时锁期内。"""
+    return probe_hold_remaining(server_id, now_ts=now_ts) > 0
+
+
+def _advance_tx_track(sid: int, nid: int, cur_tx: float, ts: float) -> tuple[str, float, dict[str, Any]]:
+    """维护每台实例单调递增的探针出向累计 GB 与 30 分钟环形历史快照。
+
+    返回 (status, step_gb, track):
+      - status == 'init'  : 首次观测或切换了绑定节点
+      - status == 'reset' : 网卡计数器归零（重启 / 跨月重置），安全重锚
+      - status == 'jump'  : 单步跳变超过 250 MB/s 物理上限，拒绝污染水位
+      - status == 'ok'    : 正常观测
+    """
+    track = _tx_tracks.get(sid)
+    if track is None or track["node_id"] != nid:
+        ring: deque[tuple[float, float]] = deque(maxlen=240)
+        ring.append((ts, 0.0))
+        track = {
+            "node_id": nid,
+            "last_raw_tx": cur_tx,
+            "last_ts": ts,
+            "mono_gb": 0.0,
+            "ring": ring,
+        }
+        _tx_tracks[sid] = track
+        return "init", 0.0, track
+
+    raw_step = cur_tx - float(track["last_raw_tx"])
+    elapsed = max(1.0, ts - float(track["last_ts"]))
+    if raw_step < 0:
+        # 计数器归零（重启网卡 / 跨月重置）：安全重锚，不产生负数或尖峰
+        ring = deque(maxlen=240)
+        ring.append((ts, float(track["mono_gb"])))
+        track["last_raw_tx"] = cur_tx
+        track["last_ts"] = ts
+        track["ring"] = ring
+        return "reset", 0.0, track
+
+    step_gb = raw_step / GIB
+    max_plausible_gb = max(5.0, elapsed * 0.25)
+    if step_gb > max_plausible_gb:
+        return "jump", 0.0, track
+
+    if step_gb > 0:
+        track["mono_gb"] = float(track["mono_gb"]) + step_gb
+        track["last_raw_tx"] = cur_tx
+        track["last_ts"] = ts
+    elif ts > float(track["last_ts"]):
+        track["last_ts"] = ts
+
+    ring = track["ring"]
+    mono_now = float(track["mono_gb"])
+    if not ring or (ts - ring[-1][0]) >= 10.0 or (mono_now - ring[-1][1]) >= 0.005:
+        ring.append((ts, mono_now))
+        keep_before = ts - CDT_LAG_WINDOW_SEC * 2
+        while len(ring) > 2 and ring[1][0] <= keep_before:
+            ring.popleft()
+    return "ok", step_gb, track
+
+
+def _recent_tx_in_window(track: dict[str, Any], ts: float, window_sec: int = CDT_LAG_WINDOW_SEC) -> float:
+    """计算过去 window_sec 秒内探针累计新增的出向流量（GB）。"""
+    ring: deque[tuple[float, float]] = track["ring"]
+    mono_now = float(track["mono_gb"])
+    if not ring:
+        return 0.0
+    cutoff = ts - max(60, int(window_sec))
+    if ring[0][0] >= cutoff:
+        return max(0.0, mono_now - ring[0][1])
+    base_val = ring[0][1]
+    prev_t, prev_v = ring[0]
+    for rt, rv in ring:
+        if rt <= cutoff:
+            prev_t, prev_v = rt, rv
+            base_val = rv
+        else:
+            # 线性插值到 cutoff 时刻，让静默回调平滑无阶跃
+            span = rt - prev_t
+            if span > 1e-6:
+                frac = (cutoff - prev_t) / span
+                base_val = prev_v + (rv - prev_v) * frac
+            break
+    return max(0.0, mono_now - base_val)
+
+
 def compute_unbilled_delta(
     server: dict[str, Any],
     node: dict[str, Any] | None,
     *,
     now_ts: float | None = None,
+    lag_sec: int = CDT_LAG_WINDOW_SEC,
 ) -> dict[str, Any]:
-    """估算自上次阿里云 CDT 官方同步以来，探针记录到的未入账公网出向增量（GB）。
+    """基于「滞后窗单调水位」估算未入账公网出向增量（GB）。
 
-    仅作延迟盲区补齐参考；不会修改官方 traffic_used。
+    与朴素「一查 CDT 就归零探针」不同：
+      - 官方 CDT 刷新但尚未包含近 15 分钟在途流量时，保留滞后窗内的探针增量不被洗掉；
+      - 官方 CDT 反超水位时立刻上拉补齐（覆盖未装探针的同池机器）；
+      - 若 15 分钟静默后官方仍未上涨（如内网流量虚高），水位随滞后窗自然平滑回落到官方读数；
+      - 跨月清零（官方读数大幅回落）或计数器重启归零时安全重锚。
     """
     ts = float(now_ts if now_ts is not None else time.time())
     sid = int(server["id"])
     cdt_val = server.get("traffic_used")
     cdt_gb = float(cdt_val) if cdt_val is not None else 0.0
     checked_at = _safe_int(server.get("traffic_checked_at"), 0)
+    since_cdt = max(0, int(ts - checked_at)) if checked_at > 0 else 0
 
     if node is None:
         return {
             "unbilled_tx_gb": 0.0,
             "estimated_total_gb": round(cdt_gb, 3),
-            "since_cdt_sec": max(0, int(ts - checked_at)) if checked_at > 0 else 0,
+            "since_cdt_sec": since_cdt,
             "plausible": False,
         }
 
@@ -693,58 +859,109 @@ def compute_unbilled_delta(
     nid = int(node["id"])
 
     with _lock:
+        status, step_gb, track = _advance_tx_track(sid, nid, cur_tx, ts)
         anchor = _anchors.get(sid)
-        # 每次 CDT 官方同步时间戳更新、或更换了绑定节点、或首次观测，刷新锚点
-        if (
-            anchor is None
-            or anchor["node_id"] != nid
-            or (checked_at > 0 and anchor["checked_at"] != checked_at)
-            or (abs(anchor["cdt_gb"] - cdt_gb) > 1e-6)
-        ):
+
+        if anchor is None or anchor["node_id"] != nid or status in ("init", "reset"):
             _anchors[sid] = {
                 "node_id": nid,
                 "checked_at": checked_at,
                 "cdt_gb": cdt_gb,
-                "probe_tx": cur_tx,
+                "watermark_gb": cdt_gb,
                 "recorded_at": ts,
             }
             return {
                 "unbilled_tx_gb": 0.0,
                 "estimated_total_gb": round(cdt_gb, 3),
-                "since_cdt_sec": max(0, int(ts - checked_at)) if checked_at > 0 else 0,
+                "since_cdt_sec": since_cdt,
                 "plausible": False,
             }
 
-        raw_delta = cur_tx - float(anchor["probe_tx"])
-        # 计数器归零（重启网卡 / 跨月重置）：安全重锚，不产生负数或尖峰
-        if raw_delta < 0:
-            anchor["probe_tx"] = cur_tx
-            anchor["recorded_at"] = ts
+        if status == "jump":
             return {
                 "unbilled_tx_gb": 0.0,
                 "estimated_total_gb": round(cdt_gb, 3),
-                "since_cdt_sec": max(0, int(ts - checked_at)) if checked_at > 0 else 0,
+                "since_cdt_sec": since_cdt,
                 "plausible": False,
             }
 
-        elapsed = max(1.0, ts - float(anchor["recorded_at"]))
-        since_cdt = max(0, int(ts - checked_at)) if checked_at > 0 else int(elapsed)
-        delta_gb = raw_delta / GIB
-        # 物理合理性护栏：单机 250 MB/s 持续上限（+5 GB 缓冲），且 CDT 同步未过期（≤1h）
-        max_plausible_gb = max(5.0, elapsed * 0.25)
-        plausible = bool(
-            node.get("online")
-            and cdt_val is not None
-            and delta_gb <= max_plausible_gb
-            and since_cdt <= 3600
-        )
-        safe_delta = round(delta_gb, 3) if delta_gb <= max_plausible_gb else 0.0
+        prev_cdt = float(anchor["cdt_gb"])
+        watermark = float(anchor["watermark_gb"])
+
+        # 跨月流量池重置（官方 CDT 显著回落）
+        if cdt_gb < prev_cdt - 1.0:
+            watermark = cdt_gb
+            track["ring"] = deque([(ts, float(track["mono_gb"]))], maxlen=240)
+        else:
+            # 1) 探针新增出向实时推高水位
+            watermark += step_gb
+            # 2) 官方反超则立即上拉至官方真值
+            if cdt_gb > watermark:
+                watermark = cdt_gb
+            # 3) 滞后窗上限校准：官方读数至多滞后 lag_sec 秒，故真实水位不会高于 cdt_gb + 近 lag_sec 秒探针增量
+            recent_gb = _recent_tx_in_window(track, ts, lag_sec)
+            ceiling = cdt_gb + recent_gb
+            if watermark > ceiling:
+                watermark = max(cdt_gb, ceiling)
+
+        anchor["cdt_gb"] = cdt_gb
+        anchor["checked_at"] = checked_at
+        anchor["watermark_gb"] = watermark
+        anchor["recorded_at"] = ts
+
+        elapsed = max(1.0, ts - float(track["last_ts"]))
+        eff_since = since_cdt if checked_at > 0 else int(elapsed)
+        safe_delta = round(max(0.0, watermark - cdt_gb), 3)
+        plausible = bool(node.get("online") and cdt_val is not None and eff_since <= 3600)
         return {
             "unbilled_tx_gb": safe_delta,
             "estimated_total_gb": round(cdt_gb + safe_delta, 3),
-            "since_cdt_sec": since_cdt,
+            "since_cdt_sec": eff_since,
             "plausible": plausible,
         }
+
+
+def _apply_pool_aggregation(
+    servers: list[dict[str, Any]],
+    overlays: dict[int, dict[str, Any]],
+) -> None:
+    """将同阿里云账号、同 CDT 流量池下多台实例的未入账探针增量合并累加。"""
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for srv in servers:
+        sid = int(srv["id"])
+        if sid not in overlays:
+            continue
+        groups.setdefault(_server_pool_key(srv), []).append(srv)
+
+    for members in groups.values():
+        # 按 node_id 去重，避免两台测试实例绑定同一节点被重复叠加
+        by_node: dict[int, float] = {}
+        any_plausible = False
+        official_vals: list[float] = []
+        for srv in members:
+            ov = overlays[int(srv["id"])]
+            nid = int(ov["node_id"])
+            self_delta = float(ov.get("self_unbilled_tx_gb", ov["unbilled_tx_gb"]))
+            ov["self_unbilled_tx_gb"] = round(self_delta, 3)
+            if nid not in by_node or self_delta > by_node[nid]:
+                by_node[nid] = self_delta
+            if ov.get("est_plausible"):
+                any_plausible = True
+            if srv.get("traffic_used") is not None:
+                official_vals.append(float(srv["traffic_used"]))
+        if len(by_node) < 2:
+            for srv in members:
+                ov = overlays[int(srv["id"])]
+                ov["pool_shared"] = False
+            continue
+        pool_delta = round(sum(by_node.values()), 3)
+        pool_official = max(official_vals) if official_vals else 0.0
+        for srv in members:
+            ov = overlays[int(srv["id"])]
+            ov["unbilled_tx_gb"] = pool_delta
+            ov["estimated_total_gb"] = round(pool_official + pool_delta, 3)
+            ov["est_plausible"] = any_plausible
+            ov["pool_shared"] = True
 
 
 def build_server_probe_overlay(
@@ -799,9 +1016,12 @@ def build_server_probe_overlay(
         "total_rx_gb": round(node["total_rx"] / GIB, 2),
         "total_tx_gb": round(node["total_tx"] / GIB, 2),
         "unbilled_tx_gb": est["unbilled_tx_gb"],
+        "self_unbilled_tx_gb": est["unbilled_tx_gb"],
         "estimated_total_gb": est["estimated_total_gb"],
         "since_cdt_sec": est["since_cdt_sec"],
         "est_plausible": est["plausible"],
+        "pool_shared": False,
+        "hold_remaining": probe_hold_remaining(int(server["id"]), now_ts=now_ts),
     }
 
 
@@ -878,6 +1098,9 @@ def overview_snapshot(
                 "ping_hours": _safe_int(config.get("probe_ping_hours"), 6) or 6,
                 "burst_mbps": _safe_float(config.get("probe_burst_mbps")),
                 "assist_stop": config.get("probe_assist_stop") == "1",
+                "adaptive_poll": config.get("probe_adaptive_poll") == "1",
+                "adaptive_mode": "base",
+                "adaptive_interval": max(30, _safe_int(config.get("reconcile_interval"), 60) or 60),
             },
             {},
         )
@@ -926,8 +1149,12 @@ def overview_snapshot(
                         "cpu": ov["cpu"],
                     }
 
+    # 合并同阿里云账号、同 CDT 流量池的多机未入账增量
+    _apply_pool_aggregation(servers, overlays)
+
     # 若暂未匹配到任何实例但 Hub 有节点，不误算其它无关机器速率
     speed_points = _aggregate_speed_points(matched_nids, max_points=60)
+    adaptive = recommended_reconcile_interval(servers, config, overlays=overlays, now_ts=now_ts)
     summary = {
         "enabled": True,
         "connected": connected,
@@ -949,8 +1176,100 @@ def overview_snapshot(
         "ping_hours": max(1, min(24, _safe_int(config.get("probe_ping_hours"), 6) or 6)),
         "burst_mbps": _safe_float(config.get("probe_burst_mbps")),
         "assist_stop": config.get("probe_assist_stop") == "1",
+        "adaptive_poll": config.get("probe_adaptive_poll") == "1",
+        "adaptive_mode": adaptive["mode"],
+        "adaptive_interval": adaptive["interval"],
+        "adaptive_reason": adaptive["reason"],
     }
     return summary, overlays
+
+
+def recommended_reconcile_interval(
+    servers: list[dict[str, Any]],
+    config: dict[str, str],
+    *,
+    overlays: dict[int, dict[str, Any]] | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """按流量余量与探针实时出向速率，推荐官方 CDT 校准周期（秒）。
+
+    三档策略（仅在 probe_enabled=1 且 probe_adaptive_poll=1 且 Hub 在线时生效）：
+      - fast   （30s）：任一运行中实例余量 ≤ 警戒线（200G 池 15 GB / 20G 池 2.5 GB）、
+                       按当前实时上行速率预计 ≤ 30 分钟触顶、处于突发告警或探针临时锁期；
+      - cruise（300s）：所有运行中实例均已匹配在线探针且余量充裕（> 20 GB / 15%）、
+                       预计 > 60 分钟触顶、无突发与临时锁；
+      - base  （用户设定）：其余过渡区、未开启变频、探针断连或存在未匹配探针的运行中实例。
+    """
+    base = max(30, _safe_int(config.get("reconcile_interval"), 60) or 60)
+    if config.get("probe_enabled") != "1" or config.get("probe_adaptive_poll") != "1":
+        return {"interval": base, "mode": "base", "reason": "固定周期"}
+
+    ts = float(now_ts if now_ts is not None else time.time())
+    auto_match = config.get("probe_auto_match", "1") == "1"
+    with _lock:
+        connected = bool(_state["connected"])
+        nodes = list(_state["nodes"])
+        bursting_ids = set(_burst_since.keys())
+    if not connected:
+        return {"interval": base, "mode": "base", "reason": "探针离线，回退固定周期"}
+
+    if overlays is None:
+        overlays = {}
+        for srv in servers:
+            ov = build_server_probe_overlay(srv, nodes, auto_match=auto_match, now_ts=ts)
+            if ov is not None:
+                overlays[int(srv["id"])] = ov
+        _apply_pool_aggregation(servers, overlays)
+
+    # 任一实例处于探针临时锁期 → 加密校准，尽快等待官方 CDT 追平裁决
+    for srv in servers:
+        sid = int(srv["id"])
+        if is_probe_held(sid, now_ts=ts):
+            return {
+                "interval": max(30, min(base, ADAPTIVE_FAST_SEC)),
+                "mode": "fast",
+                "reason": "探针临时锁待官方核验",
+            }
+
+    running = [s for s in servers if str(s.get("instance_status") or "") == "Running"]
+    if not running:
+        cruise = min(600, max(base, ADAPTIVE_CRUISE_SEC))
+        return {"interval": cruise, "mode": "cruise", "reason": "无运行中实例"}
+
+    all_cruise_safe = True
+    unmatched_running = False
+    for srv in running:
+        sid = int(srv["id"])
+        ov = overlays.get(sid)
+        if ov is None or not ov.get("online"):
+            all_cruise_safe = False
+            unmatched_running = True
+            continue
+        thr = float(srv.get("threshold_gb") or 0)
+        if thr <= 0 or srv.get("traffic_used") is None:
+            all_cruise_safe = False
+            continue
+        est = float(ov.get("estimated_total_gb") or srv.get("traffic_used") or 0)
+        rem = thr - est
+        fast_margin = max(2.5, min(15.0, thr * 0.10))
+        cruise_margin = max(4.0, min(20.0, thr * 0.15))
+        tx_gb_per_min = (float(ov.get("net_tx_bps") or 0) / GIB) * 60.0
+        eta_min = (rem / tx_gb_per_min) if tx_gb_per_min > 1e-4 else 99999.0
+
+        if rem <= fast_margin or eta_min <= 30.0 or sid in bursting_ids:
+            return {
+                "interval": max(30, min(base, ADAPTIVE_FAST_SEC)),
+                "mode": "fast",
+                "reason": "逼近阈值或高速出向，高频校准",
+            }
+        if rem <= cruise_margin or eta_min <= 60.0:
+            all_cruise_safe = False
+
+    if all_cruise_safe:
+        cruise = min(600, max(base, ADAPTIVE_CRUISE_SEC))
+        return {"interval": cruise, "mode": "cruise", "reason": "余量充裕，低频巡航"}
+    reason = "存在未关联在线探针的运行实例" if unmatched_running else "常规校准"
+    return {"interval": base, "mode": "base", "reason": reason}
 
 
 def _block_tier(val: float | None, typical: float | None) -> tuple[str, int]:
@@ -1315,6 +1634,14 @@ def evaluate_assist_stop(
     with _lock:
         nodes = list(_state["nodes"])
 
+    # 先对全部实例构建叠加对象并合并同账号同池未入账增量
+    overlays: dict[int, dict[str, Any]] = {}
+    for srv in servers:
+        ov = build_server_probe_overlay(srv, nodes, auto_match=auto_match, now_ts=ts)
+        if ov is not None:
+            overlays[int(srv["id"])] = ov
+    _apply_pool_aggregation(servers, overlays)
+
     candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for srv in servers:
         if str(srv.get("instance_status") or "") != "Running":
@@ -1326,14 +1653,14 @@ def evaluate_assist_stop(
         official_gb = float(cdt_raw)
         if official_gb >= thr:
             continue  # 官方 CDT 已达阈值，交由主对账引擎处理
-        ov = build_server_probe_overlay(srv, nodes, auto_match=auto_match, now_ts=ts)
+        sid = int(srv["id"])
+        ov = overlays.get(sid)
         if ov is None or not ov["online"] or not ov["est_plausible"]:
             continue
         if ov["unbilled_tx_gb"] < 0.05:
             continue
         if ov["estimated_total_gb"] < thr:
             continue
-        sid = int(srv["id"])
         with _lock:
             last_stop = float(_assist_stopped_at.get(sid, 0.0))
             if (ts - last_stop) < ASSIST_STOP_COOLDOWN_SEC:

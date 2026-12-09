@@ -21,7 +21,7 @@ import threading
 import time
 from typing import Any
 
-from . import aliyun, dns, messages, notify, repo, settings, shift
+from . import aliyun, dns, messages, notify, probe, repo, settings, shift
 
 log = logging.getLogger(__name__)
 
@@ -130,7 +130,10 @@ def _threshold(server: dict[str, Any]) -> float:
 
 
 def over_limit(server: dict[str, Any]) -> bool:
-    """这台是否已经吃到阈值。读不到流量不算超限，避免把「没读上来」当成「用完了」。"""
+    """这台是否已经吃到阈值（或处于探针 15 分钟临时锁期）。读不到流量不算超限。"""
+    sid = int(server.get("id") or 0)
+    if sid > 0 and probe.is_probe_held(sid):
+        return True
     used = _used(server)
     threshold = _threshold(server)
     return used is not None and threshold > 0 and used >= threshold
