@@ -25,6 +25,8 @@ from urllib.parse import urlparse
 
 import requests
 
+from . import guard
+
 log = logging.getLogger("cdt-guard.probe")
 
 SPEED_WINDOW_SEC = 600  # 首屏 10 分钟实时双线网速波纹窗口
@@ -699,48 +701,24 @@ def set_probe_hold(
     seconds: int = PROBE_HOLD_SEC,
     now_ts: float | None = None,
 ) -> int:
-    """挂上探针辅助预停机临时锁（持久化至 SQLite flags，重启不丢）。返回解锁时间戳。"""
-    from . import db
-
+    """挂上预停机临时锁（单向委托给底座 app/guard.py 持久化至 servers.hold_until）。"""
     ts = float(now_ts if now_ts is not None else time.time())
-    expire_at = int(ts + max(60, int(seconds)))
-    db.execute(
-        "INSERT INTO flags(key, created_at) VALUES(?, ?) "
-        "ON CONFLICT(key) DO UPDATE SET created_at=excluded.created_at",
-        (_probe_hold_key(server_id), expire_at),
-    )
-    return expire_at
+    return guard.set_hold(server_id, seconds=seconds, now_ts=ts)
 
 
 def clear_probe_hold(server_id: int) -> None:
-    """清除指定实例的探针临时锁（手动开机 / 跨月清零 / 过期自动释放）。"""
-    from . import repo
-
-    repo.clear_flag(_probe_hold_key(server_id))
+    """清除指定实例的预停机临时锁（委托给底座 app/guard.py）。"""
+    guard.clear_hold(server_id)
 
 
 def probe_hold_remaining(server_id: int, *, now_ts: float | None = None) -> int:
-    """返回探针临时锁剩余秒数；过期则自动清理并返回 0。"""
-    from . import db, repo
-
-    row = db.query_one("SELECT created_at FROM flags WHERE key=?", (_probe_hold_key(server_id),))
-    if not row:
-        return 0
-    try:
-        expire_at = int(row["created_at"])
-    except (TypeError, ValueError, KeyError):
-        repo.clear_flag(_probe_hold_key(server_id))
-        return 0
+    """返回预停机临时锁剩余秒数（委托给底座 app/guard.py）。"""
     ts = float(now_ts if now_ts is not None else time.time())
-    rem = int(expire_at - ts)
-    if rem <= 0:
-        repo.clear_flag(_probe_hold_key(server_id))
-        return 0
-    return rem
+    return guard.hold_remaining(server_id, now_ts=ts)
 
 
 def is_probe_held(server_id: int, *, now_ts: float | None = None) -> bool:
-    """判断实例是否处于探针预停机临时锁期内。"""
+    """判断实例是否处于预停机临时锁期内（委托给底座 app/guard.py）。"""
     return probe_hold_remaining(server_id, now_ts=now_ts) > 0
 
 

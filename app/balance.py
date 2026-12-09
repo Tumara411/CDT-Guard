@@ -21,7 +21,7 @@ import threading
 import time
 from typing import Any
 
-from . import aliyun, dns, messages, notify, probe, repo, settings, shift
+from . import aliyun, dns, guard, messages, notify, owners, repo, settings
 
 log = logging.getLogger(__name__)
 
@@ -59,7 +59,7 @@ AWAITING_PHASES = ("starting", "switching", "settling")
 # 所以这里只列「开着的」三种。DNS 巡检靠这份清单判断「此刻别动解析」：
 # 漏一个（比如新建组的 balance_new、掉线拉起的 balance_recover），巡检就会在
 # 切换中途抢先把域名指过去，结算时再写一句「IP 未变化」，前后矛盾。
-RUNNING_EVENT_KINDS = ("balance_switch", "balance_new", "balance_recover")
+RUNNING_EVENT_KINDS = owners.BALANCE_RUNNING_EVENT_KINDS
 
 # 「当班超限、但组里关了故障转移」这条熔断的原因标记。
 # 它和「全员到阈值」共用 phase=exhausted，但解除条件完全不同，靠这句话分辨。
@@ -130,13 +130,8 @@ def _threshold(server: dict[str, Any]) -> float:
 
 
 def over_limit(server: dict[str, Any]) -> bool:
-    """这台是否已经吃到阈值（或处于探针 15 分钟临时锁期）。读不到流量不算超限。"""
-    sid = int(server.get("id") or 0)
-    if sid > 0 and probe.is_probe_held(sid):
-        return True
-    used = _used(server)
-    threshold = _threshold(server)
-    return used is not None and threshold > 0 and used >= threshold
+    """这台是否已经吃到阈值（或处于底座临时锁期）。读不到流量不算超限。"""
+    return guard.is_over_limit(server)
 
 
 def _least(
@@ -296,7 +291,7 @@ def reconcile_all(config: dict[str, str] | None = None, now: float | None = None
                 # 保留原阶段，下一轮（加速通道 10 秒）继续推进，超时逻辑自己会兜底；
                 # 出错原因只记进 note（脱敏后），界面能看见，但不影响状态机。
                 repo.upsert_balance_state(
-                    int(group["id"]), note=f"对账失败：{shift._brief_exc(exc)}"[:200]
+                    int(group["id"]), note=f"对账失败：{guard._brief_exc(exc)}"[:200]
                 )
     return out
 
@@ -389,7 +384,7 @@ def _reconcile(
         return {"group": group_id, "state": "idle"}
 
     interval = max(60, int(group.get("interval_minutes") or 60)) * 60
-    tz = shift._timezone(config.get("timezone") or "Asia/Shanghai")
+    tz = guard._timezone(config.get("timezone") or "Asia/Shanghai")
     cycle = _month_key(now, tz)
     state = repo.get_balance_state(group_id) or {}
 
@@ -458,7 +453,7 @@ def _reconcile(
             return _no_candidate(group, rows, config, now, set())
         return _begin(group, state, rows, config, now, pick, "first", verify=not fast)
 
-    shift._refresh(duty, with_traffic=not fast)
+    guard._refresh(duty, with_traffic=not fast)
 
     # 刚在换人时按设置停掉的待机成员：补读一次真实状态。
     # 待机成员的日常状态只在评估点读（最长的组是 24 小时），不补的话卡片会一直
@@ -471,7 +466,7 @@ def _reconcile(
         if not repo.get_flag(flag):
             continue
         try:
-            shift._refresh(row, with_traffic=False)
+            guard._refresh(row, with_traffic=False)
         except Exception:  # noqa: BLE001 - 读不到就下一轮再试
             continue
         if str(row.get("instance_status") or "") not in ("Starting", "Pending", "Stopping"):
@@ -501,7 +496,7 @@ def _reconcile(
     # ③ 到评估点：并行读所有非当班成员，比较差值
     if now >= float(state.get("next_eval_at") or 0):
         non_duty = [row for row in rows if int(row["id"]) != int(duty["id"])]
-        errs = shift.parallel_refresh(non_duty, with_traffic=not fast)
+        errs = guard.parallel_refresh(non_duty, with_traffic=not fast)
         for row in non_duty:
             exc = errs.get(int(row["id"]))
             if exc is not None:
@@ -578,7 +573,7 @@ def _begin(
     # 否则会把域名指到一台其实已经停机、或者已经烧到阈值的机器上。
     # 加速轮（verify=False）也一样要读状态，只是不查流量 —— 流量是 GB 级慢数据，
     # 差一两分钟不影响判超限；状态却是「它到底在不在跑」，猜错就直接指空。
-    shift._refresh(pick, with_traffic=verify)
+    guard._refresh(pick, with_traffic=verify)
     if verify and over_limit(pick):
         log.info(
             "流量均衡暂不结算：接替成员已到阈值 group=%s server=%s", group_id, pick_id
@@ -646,7 +641,7 @@ def _advance(
         return {"group": group_id, "state": "idle"}
 
     target_id = int(target["id"])
-    shift._refresh(target, with_traffic=not fast)
+    guard._refresh(target, with_traffic=not fast)
 
     # 接替的那台自己已经到阈值了：别把域名指过去，换下一个。
     # 放在「是否 Running」之前判断：跑着但超限同样不能接，否则结算完下一轮又要切，
@@ -793,7 +788,7 @@ def _settle(
                 )
                 continue
             try:
-                mode = shift.stop_server_by_pref(dict(row))
+                mode = guard.stop_server_by_pref(dict(row))
             except Exception as exc:  # noqa: BLE001 - 停不掉不影响域名已经切走
                 log.warning(
                     "流量均衡停机失败 group=%s server=%s: %s", group_id, row.get("id"), exc
@@ -803,7 +798,7 @@ def _settle(
                 # 还是 Running —— 用户看到的「停机失败」后面没有下文。
                 repo.add_event_progress(
                     event_id,
-                    f"{label} 停机指令下发失败（{shift._brief_exc(exc)}），继续等待到位",
+                    f"{label} 停机指令下发失败（{guard._brief_exc(exc)}），继续等待到位",
                 )
                 items.append(
                     {
@@ -824,7 +819,7 @@ def _settle(
             items.append({"id": row_id, "label": label, "target": "Stopped"})
 
     interval = max(60, int(group.get("interval_minutes") or 60)) * 60
-    tz = shift._timezone(config.get("timezone") or "Asia/Shanghai")
+    tz = guard._timezone(config.get("timezone") or "Asia/Shanghai")
     # 结算完这一轮等待就结束了：把「掉线多久 / 试了几次」清掉，别带到下一轮
     _clear_wait(group_id, int(target["id"]))
     if prev is not None:
@@ -899,7 +894,7 @@ def _finish_switch(
     fresh: set[int] = set()
     for row in rows:
         try:
-            shift._refresh(row, with_traffic=False)
+            guard._refresh(row, with_traffic=False)
         except Exception:  # noqa: BLE001 - 读不到就用上一轮的值，别卡住收尾
             # 报告里宁可写 Unknown，也不把上一轮的状态当成此刻的真实值
             row["instance_status"] = ""
@@ -1071,7 +1066,7 @@ def _advance_settle(
             continue
         label = str(item.get("label") or row.get("label") or "")
         try:
-            shift._refresh(row, with_traffic=False)
+            guard._refresh(row, with_traffic=False)
         except Exception as exc:  # noqa: BLE001 - 读不到就下一轮再看
             log.debug("均衡收尾读状态失败 group=%s server=%s: %s", group_id, row.get("id"), exc)
             remaining.append(item)
@@ -1085,11 +1080,11 @@ def _advance_settle(
             retry = int(item.get("retry") or 0)
             if retry > 0 and want == "Stopped" and _is_running(row):
                 try:
-                    mode = shift.stop_server_by_pref(dict(row))
+                    mode = guard.stop_server_by_pref(dict(row))
                 except Exception as exc:  # noqa: BLE001 - 下一轮再试或超时收尾
                     repo.add_event_progress(
                         event_id,
-                        f"{label} 重试停机失败（{shift._brief_exc(exc)}），"
+                        f"{label} 重试停机失败（{guard._brief_exc(exc)}），"
                         f"还剩 {retry - 1} 次",
                     )
                 else:
@@ -1164,7 +1159,7 @@ def _breaker(
             continue
         try:
             copy = dict(row)
-            mode = shift.stop_server_by_pref(copy, urgent=True)
+            mode = guard.stop_server_by_pref(copy, urgent=True)
             # 这里只记「请求生效的模式」，状态要用回读值 —— 见下面的刷新。
             copy["stopped_mode"] = mode or copy.get("stopped_mode") or ""
             stopped.append(copy)
@@ -1177,7 +1172,7 @@ def _breaker(
     # 不支持节省停机的规格会显示成「已节省停机」，账单却照扣规格费。
     for copy in stopped:
         try:
-            shift._refresh(copy, with_traffic=False)
+            guard._refresh(copy, with_traffic=False)
         except Exception:  # noqa: BLE001 - 读不到就按「未确认」写，不猜
             repo.set_flag(f"balance_stop:{group_id}:{int(copy['id'])}")
             copy["instance_status"] = ""
@@ -1263,14 +1258,14 @@ def _retry_stop_held(group_id: int, row: dict[str, Any]) -> None:
     if 0 <= age < HELD_STOP_RETRY:
         return
     try:
-        shift._refresh(row, with_traffic=False)
+        guard._refresh(row, with_traffic=False)
     except Exception:  # noqa: BLE001 - 读不到状态就别瞎停，下一轮再看
         return
     repo.set_flag(flag)
     if not _is_running(row):
         return
     try:
-        shift.stop_server_by_pref(dict(row))
+        guard.stop_server_by_pref(dict(row))
     except Exception as exc:  # noqa: BLE001 - 过 5 分钟再试
         log.warning("流量均衡补停失败 group=%s server=%s: %s", group_id, row.get("id"), exc)
         return
@@ -1297,9 +1292,9 @@ def _stop_duty(
     group_id = int(group["id"])
     _abort_event(state, "当班流量超限且未启用故障转移，切换中止")
     mode = ""
-    if not shift._is_stopped_any_mode(duty):
+    if not guard._is_stopped_any_mode(duty):
         try:
-            mode = shift.stop_server_by_pref(dict(duty), urgent=True)
+            mode = guard.stop_server_by_pref(dict(duty), urgent=True)
         except Exception as exc:  # noqa: BLE001 - exhausted 期间会按间隔补停，见 _retry_stop_held
             log.warning("流量均衡超限停机失败 group=%s server=%s: %s", group_id, duty.get("id"), exc)
             mode = ""
@@ -1307,7 +1302,7 @@ def _stop_duty(
             # 回读真实状态：通知里的「状态」行不能是下发前的 Running，
             # 也不该在实例还在 Stopping 时就写「已停机」。
             try:
-                shift._refresh(duty, with_traffic=False)
+                guard._refresh(duty, with_traffic=False)
             except Exception:  # noqa: BLE001 - 读不到就按「已下发」写
                 pass
     stopped = dict(duty)
@@ -1321,7 +1316,7 @@ def _stop_duty(
                 str(group.get("name") or ""), str(duty.get("label") or "")
             ),
         ),
-        f"等待停机到位 / {shift._limit_usage(duty)}",  # noqa: SLF001 - 与换班同一句
+        f"等待停机到位 / {guard._limit_usage(duty)}",  # noqa: SLF001 - 与换班同一句
         level="warning",
         group_id=group_id,
         server_id=int(duty["id"]),
@@ -1329,7 +1324,7 @@ def _stop_duty(
         pending_status="Stopped",
         pending_kind="limit_stop",
     )
-    repo.add_event_progress(event_id, shift._limit_usage(duty))  # noqa: SLF001
+    repo.add_event_progress(event_id, guard._limit_usage(duty))  # noqa: SLF001
     repo.add_event_progress(event_id, messages.stop_claim(stopped, mode) + "，等待到位")
     if config.get("notify_on_limit_stop") == "1":
         # 与换班「当班超限 + 关故障转移」同一份通知：同一件事用同一套话说
@@ -1372,7 +1367,7 @@ def _stop_member(
     group_id = int(group["id"])
     mode = ""
     try:
-        mode = shift.stop_server_by_pref(dict(row), urgent=True)
+        mode = guard.stop_server_by_pref(dict(row), urgent=True)
     except Exception as exc:  # noqa: BLE001
         log.warning(
             "流量均衡停机失败 group=%s server=%s: %s",
@@ -1382,7 +1377,7 @@ def _stop_member(
     # 回读真实状态：通知里的状态行、停机措辞都要用阿里云此刻的返回值，
     # 不能拿「刚下发」当「已停机」。
     try:
-        shift._refresh(row, with_traffic=False)
+        guard._refresh(row, with_traffic=False)
     except Exception:  # noqa: BLE001 - 读不到就按「已下发指令」写
         pass
     event_id = repo.add_event(
@@ -1391,7 +1386,7 @@ def _stop_member(
             "流量超限，等待停机",
             messages.obj_balance_member(str(group.get("name") or ""), str(row.get("label") or "")),
         ),
-        f"等待停机到位 / {shift._limit_usage(row)}",  # noqa: SLF001
+        f"等待停机到位 / {guard._limit_usage(row)}",  # noqa: SLF001
         level="warning",
         group_id=group_id,
         server_id=int(row["id"]),
@@ -1399,7 +1394,7 @@ def _stop_member(
         pending_status="Stopped",
         pending_kind="limit_stop",
     )
-    repo.add_event_progress(event_id, shift._limit_usage(row))  # noqa: SLF001
+    repo.add_event_progress(event_id, guard._limit_usage(row))  # noqa: SLF001
     repo.add_event_progress(event_id, messages.stop_claim(row, mode) + "，等待到位")
     if config.get("notify_on_limit_stop") == "1":
         results = notify.send_all(
@@ -1590,10 +1585,10 @@ def _audit_members(
         if not is_duty:
             # 当班刚在 _begin 里连流量一起读过，这里不重复打一次接口
             try:
-                shift._refresh(row, with_traffic=False)
+                guard._refresh(row, with_traffic=False)
             except Exception as exc:  # noqa: BLE001 - 单台读不到不能挡住其他成员
                 repo.add_event_progress(
-                    event_id, f"{label}：状态读取失败（{shift._brief_exc(exc)}），交给下一轮同步"
+                    event_id, f"{label}：状态读取失败（{guard._brief_exc(exc)}），交给下一轮同步"
                 )
                 continue
         status = str(row.get("instance_status") or "")
@@ -1603,13 +1598,13 @@ def _audit_members(
             repo.add_event_progress(event_id, f"{label}：{status}{suffix}，符合设置")
         elif running and not should_run:
             try:
-                mode = shift.stop_server_by_pref(dict(row))
+                mode = guard.stop_server_by_pref(dict(row))
             except Exception as exc:  # noqa: BLE001 - 停不掉继续等，别卡住建组
                 # 不能只写一行「停机失败」就放过：这台还在跑，设的是停机，
                 # 事件得继续等它落位（下一轮重试，超时才认未确认）。
                 repo.add_event_progress(
                     event_id,
-                    f"{label}：停机指令下发失败（{shift._brief_exc(exc)}），继续等待到位",
+                    f"{label}：停机指令下发失败（{guard._brief_exc(exc)}），继续等待到位",
                 )
                 pending.append(
                     {
@@ -1711,7 +1706,7 @@ def manual_switch(
         # 读不到的成员 traffic 置 None，_least 会把它排除在外，不拿旧值凑数。
         for row in rows:
             try:
-                shift._refresh(row, with_traffic=True)
+                guard._refresh(row, with_traffic=True)
             except Exception as exc:  # noqa: BLE001 - 单台读不到不挡其他成员
                 log.warning(
                     "手动均衡读流量失败 group=%s server=%s: %s", group_id, row.get("id"), exc

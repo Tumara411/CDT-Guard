@@ -38,7 +38,7 @@ os.environ["CDT_MOCK_OP_DELAY"] = "0"
 
 from starlette.requests import Request  # noqa: E402
 
-from app import aliyun, api, db, messages, notify, repo, security, shift  # noqa: E402
+from app import aliyun, api, db, messages, notify, repo, security, guard, shift  # noqa: E402
 
 TZ = dt.timezone(dt.timedelta(hours=8))
 
@@ -112,13 +112,13 @@ class _Base(unittest.TestCase):
             return {}
 
         notify.send_all = _fake_send
-        self._orig_refresh = shift._refresh  # noqa: SLF001
+        self._orig_refresh = guard._refresh  # noqa: SLF001
         self._orig_stop = aliyun.stop_instance
         self._orig_start = aliyun.start_instance
 
     def tearDown(self) -> None:
         notify.send_all = self._orig_send
-        shift._refresh = self._orig_refresh  # noqa: SLF001
+        guard._refresh = self._orig_refresh  # noqa: SLF001
         aliyun.stop_instance = self._orig_stop
         aliyun.start_instance = self._orig_start
 
@@ -346,7 +346,7 @@ class LimitStopThrottle(_Base):
                     public_ip="",
                 )
 
-        shift._refresh = _fake_refresh  # noqa: SLF001
+        guard._refresh = _fake_refresh  # noqa: SLF001
 
     def test_rejected_stop_records_one_event(self):
         calls: list[int] = []
@@ -403,7 +403,7 @@ class UnreadableStateNoCommand(_Base):
         def _boom(server, with_traffic: bool = True):  # noqa: ANN001, ARG002
             raise RuntimeError("RequestTimeout")
 
-        shift._refresh = _boom  # noqa: SLF001
+        guard._refresh = _boom  # noqa: SLF001
         first = self._reconcile(self.group_id)
         second = self._reconcile(self.group_id)
 
@@ -431,7 +431,7 @@ class UnreadableStateNoCommand(_Base):
         aliyun.stop_instance = lambda server, mode="StopCharging", fallback=True: stops.append(
             int(server["id"])
         )
-        shift._refresh = _partial  # noqa: SLF001
+        guard._refresh = _partial  # noqa: SLF001
         result = self._reconcile(self.group_id)
 
         self.assertFalse(result.get("ready"))
@@ -565,7 +565,7 @@ class SingleActiveMemberGroup(_Base):
                 public_ip="47.0.0.9",
             )
 
-        shift._refresh = _fake_refresh  # noqa: SLF001
+        guard._refresh = _fake_refresh  # noqa: SLF001
 
         # 走完整对账：闲散检查接手，超限停机照常发生
         shift.engine.reconcile_all()
@@ -641,7 +641,7 @@ class StopAlwaysFallsBack(_Base):
                     public_ip="47.0.0.1",
                 )
 
-        shift._refresh = _fake_refresh  # noqa: SLF001
+        guard._refresh = _fake_refresh  # noqa: SLF001
         self._reconcile(group_id)
 
         standby_calls = [c for c in self.calls if c["id"] == self.standby]
@@ -659,7 +659,7 @@ class StopAlwaysFallsBack(_Base):
                 public_ip="47.0.0.1",
             )
 
-        shift._refresh = _fake_refresh  # noqa: SLF001
+        guard._refresh = _fake_refresh  # noqa: SLF001
         self._reconcile(group_id)
 
         self.assertTrue(self.calls, "全员超限应该触发熔断停机")
@@ -684,7 +684,7 @@ class StopAlwaysFallsBack(_Base):
                     public_ip="",
                 )
 
-        shift._refresh = _fake_refresh  # noqa: SLF001
+        guard._refresh = _fake_refresh  # noqa: SLF001
         self._reconcile(group_id)
 
         self.assertTrue(self.calls, "当班超限应触发超限停机")

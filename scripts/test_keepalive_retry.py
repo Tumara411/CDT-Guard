@@ -33,7 +33,7 @@ os.environ["CDT_DATA_DIR"] = _TMP
 os.environ["CDT_DRY_RUN"] = "1"
 os.environ["CDT_MOCK_OP_DELAY"] = "0"
 
-from app import aliyun, db, notify, repo, scheduler, shift  # noqa: E402
+from app import aliyun, db, notify, repo, scheduler, guard, shift  # noqa: E402
 
 TZ = dt.timezone(dt.timedelta(hours=8))
 
@@ -77,7 +77,7 @@ class KeepaliveRetry(unittest.TestCase):
         notify.send_all = lambda config, message: (  # noqa: ANN001, ARG005
             self.sent.append(message) or {}
         )
-        self._orig_refresh = shift._refresh  # noqa: SLF001
+        self._orig_refresh = guard._refresh  # noqa: SLF001
         self._orig_start = aliyun.start_instance
         self._orig_get = aliyun.get_instance
         self.started: list[int] = []
@@ -94,7 +94,7 @@ class KeepaliveRetry(unittest.TestCase):
             if self.start_error is not None:
                 raise self.start_error
 
-        shift._refresh = _fake_refresh  # noqa: SLF001
+        guard._refresh = _fake_refresh  # noqa: SLF001
         aliyun.start_instance = _fake_start
         # 确认器查的是实时状态，这里跟着 self.state 走
         aliyun.get_instance = lambda server: aliyun.InstanceInfo(  # noqa: ARG005
@@ -109,7 +109,7 @@ class KeepaliveRetry(unittest.TestCase):
 
     def tearDown(self) -> None:
         notify.send_all = self._orig_send
-        shift._refresh = self._orig_refresh  # noqa: SLF001
+        guard._refresh = self._orig_refresh  # noqa: SLF001
         aliyun.start_instance = self._orig_start
         aliyun.get_instance = self._orig_get
 
@@ -241,7 +241,7 @@ class KeepaliveEventLifecycle(unittest.TestCase):
         notify.send_all = lambda config, message: (  # noqa: ANN001, ARG005
             self.sent.append(message) or {}
         )
-        self._orig_refresh = shift._refresh  # noqa: SLF001
+        self._orig_refresh = guard._refresh  # noqa: SLF001
         self._orig_start = aliyun.start_instance
         self._orig_get = aliyun.get_instance
         self.state = "Stopped"
@@ -251,7 +251,7 @@ class KeepaliveEventLifecycle(unittest.TestCase):
             server["stopped_mode"] = "StopCharging" if self.state == "Stopped" else ""
             server["public_ip"] = "47.0.0.1" if self.state == "Running" else ""
 
-        shift._refresh = _fake_refresh  # noqa: SLF001
+        guard._refresh = _fake_refresh  # noqa: SLF001
         aliyun.start_instance = lambda server: None
         aliyun.get_instance = lambda server: aliyun.InstanceInfo(  # noqa: ARG005
             self.state,
@@ -264,7 +264,7 @@ class KeepaliveEventLifecycle(unittest.TestCase):
 
     def tearDown(self) -> None:
         notify.send_all = self._orig_send
-        shift._refresh = self._orig_refresh  # noqa: SLF001
+        guard._refresh = self._orig_refresh  # noqa: SLF001
         aliyun.start_instance = self._orig_start
         aliyun.get_instance = self._orig_get
 

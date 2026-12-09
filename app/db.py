@@ -61,7 +61,9 @@ CREATE TABLE IF NOT EXISTS servers (
     -- 服务器在「服务器」页的手动排序权重，小的排前面；等于 id 时按添加顺序
     sort_order          INTEGER NOT NULL DEFAULT 0,
     -- 绑定的 Monitor 探针节点 ID（0=自动匹配，-1=显式不绑定，>0=指定节点 ID）
-    monitor_node_id     INTEGER NOT NULL DEFAULT 0
+    monitor_node_id     INTEGER NOT NULL DEFAULT 0,
+    -- 通用预停机临时锁到期时间戳（0=未锁定；由底座 app/guard.py 统一裁决，插件只写到期时间）
+    hold_until          INTEGER NOT NULL DEFAULT 0
 );
 
 -- 单机保活：负责「停了就拉起来」，可限定运行时段与日期
@@ -428,6 +430,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
             "force_stop": "INTEGER NOT NULL DEFAULT 0",
             "public_ipv6": "TEXT NOT NULL DEFAULT ''",
             "monitor_node_id": "INTEGER NOT NULL DEFAULT 0",
+            "hold_until": "INTEGER NOT NULL DEFAULT 0",
         },
         "shift_members": {
             "slot_name": "TEXT NOT NULL DEFAULT ''",

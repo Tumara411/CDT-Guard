@@ -292,7 +292,8 @@ SERVER_COLUMNS = (
     "id, label, access_key_id, access_key_secret, region_id, site, instance_id, "
     "quota_gb, threshold_gb, remark, traffic_used, instance_status, stop_mode, force_stop, stopped_mode, "
     "public_ip, public_ipv6, traffic_checked_at, status_checked_at, monthly_cost, balance_amount, "
-    "billing_currency, billing_cycle, billing_updated_at, billing_error, created_at, sort_order, monitor_node_id"
+    "billing_currency, billing_cycle, billing_updated_at, billing_error, created_at, sort_order, "
+    "monitor_node_id, hold_until"
 )
 
 # 站点取值只有两个；其余一律归一到中国站，避免脏数据流到 endpoint 解析里
@@ -321,6 +322,7 @@ def _server_row(row: Any, decrypt_secret: bool = False) -> dict[str, Any]:
     item["force_stop"] = bool(item.get("force_stop"))
     item["public_ipv6"] = str(item.get("public_ipv6") or "")
     item["monitor_node_id"] = int(item.get("monitor_node_id") or 0)
+    item["hold_until"] = int(item.get("hold_until") or 0)
     secret = item.pop("access_key_secret", "") or ""
     item["secret_configured"] = bool(secret)
     if decrypt_secret:
@@ -358,6 +360,27 @@ def list_servers(decrypt_secret: bool = False) -> list[dict[str, Any]]:
 def get_server(server_id: int, decrypt_secret: bool = False) -> dict[str, Any] | None:
     row = db.query_one(f"SELECT {SERVER_COLUMNS} FROM servers WHERE id=?", (server_id,))
     return _server_row(row, decrypt_secret) if row else None
+
+
+def set_server_hold(server_id: int, expire_at: int) -> None:
+    """持久化实例的预停机临时锁到期时间戳（供 app/guard.py 统一维护）。"""
+    db.execute("UPDATE servers SET hold_until=? WHERE id=?", (max(0, int(expire_at)), int(server_id)))
+
+
+def clear_server_hold(server_id: int) -> None:
+    """解除实例的预停机临时锁。"""
+    db.execute("UPDATE servers SET hold_until=0 WHERE id=?", (int(server_id),))
+
+
+def get_server_hold_until(server_id: int) -> int:
+    """读取实例当前的临时锁到期时间戳（0 表示未锁定）。"""
+    row = db.query_one("SELECT hold_until FROM servers WHERE id=?", (int(server_id),))
+    if not row:
+        return 0
+    try:
+        return int(row["hold_until"] or 0)
+    except (TypeError, ValueError, KeyError):
+        return 0
 
 
 def _default_threshold(quota: float) -> float:

@@ -31,7 +31,7 @@ os.environ["CDT_DATA_DIR"] = _TMP
 os.environ["CDT_DRY_RUN"] = "1"
 os.environ["CDT_MOCK_OP_DELAY"] = "0"
 
-from app import aliyun, db, repo, settings, shift  # noqa: E402
+from app import aliyun, db, repo, settings, guard, shift  # noqa: E402
 
 
 def _make_server(label: str, instance_id: str, status: str = "Stopped") -> int:
@@ -91,15 +91,15 @@ class _Base(unittest.TestCase):
         self.states: dict[int, str] = {self.a_id: "Stopped", self.b_id: "Running"}
         self.started: list[int] = []
         self.stopped: list[int] = []
-        self._orig_refresh = shift._refresh  # noqa: SLF001
+        self._orig_refresh = guard._refresh  # noqa: SLF001
         self._orig_start = aliyun.start_instance
         self._orig_stop = aliyun.stop_instance
-        shift._refresh = self._fake_refresh  # noqa: SLF001
+        guard._refresh = self._fake_refresh  # noqa: SLF001
         aliyun.start_instance = self._fake_start
         aliyun.stop_instance = self._fake_stop
 
     def tearDown(self) -> None:
-        shift._refresh = self._orig_refresh  # noqa: SLF001
+        guard._refresh = self._orig_refresh  # noqa: SLF001
         aliyun.start_instance = self._orig_start
         aliyun.stop_instance = self._orig_stop
 
@@ -141,7 +141,7 @@ class _Base(unittest.TestCase):
 
 class FastSkipsTraffic(_Base):
     def test_fast_round_does_not_query_traffic(self) -> None:
-        shift._refresh = self._orig_refresh  # noqa: SLF001  用真实读取，才测得到流量查询
+        guard._refresh = self._orig_refresh  # noqa: SLF001  用真实读取，才测得到流量查询
         calls: list[int] = []
         orig = aliyun.get_traffic_gb
 
@@ -161,7 +161,7 @@ class FastSkipsTraffic(_Base):
             aliyun.get_traffic_gb = orig
 
     def test_fast_round_keeps_previous_traffic_value(self) -> None:
-        shift._refresh = self._orig_refresh  # noqa: SLF001
+        guard._refresh = self._orig_refresh  # noqa: SLF001
         db.execute("UPDATE servers SET traffic_used=? WHERE id=?", (120.0, self.a_id))
         self._reconcile(fast=True)
         row = db.query_one("SELECT traffic_used FROM servers WHERE id=?", (self.a_id,))
@@ -232,11 +232,11 @@ class AwaitWindow(_Base):
         self._reconcile(fast=False)  # 正常一轮：下发开机，窗口打开
         self.assertIn(self.group_id, shift.engine.awaiting_groups())
 
-        shift._refresh = _boom  # noqa: SLF001
+        guard._refresh = _boom  # noqa: SLF001
         try:
             result = self._reconcile(fast=True)
         finally:
-            shift._refresh = self._fake_refresh  # noqa: SLF001
+            guard._refresh = self._fake_refresh  # noqa: SLF001
         self.assertIn("state_unreadable", result)
         self.assertNotIn(
             self.group_id, shift.engine.awaiting_groups(), "读不到状态必须退出加速"
@@ -248,9 +248,9 @@ class AwaitWindow(_Base):
         def _boom(server: dict, with_traffic: bool = True) -> None:  # noqa: ANN001, ARG001
             raise RuntimeError("network unreachable")
 
-        shift._refresh = _boom  # noqa: SLF001
+        guard._refresh = _boom  # noqa: SLF001
         self._reconcile(fast=True)
-        shift._refresh = self._fake_refresh  # noqa: SLF001
+        guard._refresh = self._fake_refresh  # noqa: SLF001
         self.assertIsNone(
             repo.pending_event(self.a_id, "read_error"),
             "加速轮不该把一次抖动写成巡检异常事件",
@@ -258,7 +258,7 @@ class AwaitWindow(_Base):
 
     def test_accel_round_backfills_traffic_when_stale(self) -> None:
         """日常巡检被跳过的那几轮没人读流量，加速通道要隔两轮补读一次。"""
-        shift._refresh = self._orig_refresh  # noqa: SLF001
+        guard._refresh = self._orig_refresh  # noqa: SLF001
         calls: list[int] = []
         orig = aliyun.get_traffic_gb
 

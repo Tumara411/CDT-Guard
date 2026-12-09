@@ -35,7 +35,7 @@ os.environ["CDT_DATA_DIR"] = _TMP
 os.environ["CDT_DRY_RUN"] = "1"
 os.environ["CDT_MOCK_OP_DELAY"] = "0"
 
-from app import aliyun, db, messages, notify, repo, settings, shift  # noqa: E402
+from app import aliyun, db, messages, notify, repo, settings, guard, shift  # noqa: E402
 
 TZ = dt.timezone(dt.timedelta(hours=8))
 STALL = settings.DUTY_STALL_SECONDS
@@ -98,7 +98,7 @@ class _Base(unittest.TestCase):
         notify.send_all = lambda config, message: (  # noqa: ANN001, ARG005
             self.sent.append(message) or {}
         )
-        self._orig_refresh = shift._refresh  # noqa: SLF001
+        self._orig_refresh = guard._refresh  # noqa: SLF001
         self._orig_start = aliyun.start_instance
         self._orig_stop = aliyun.stop_instance
         self.status: dict[int, str] = {}
@@ -107,7 +107,7 @@ class _Base(unittest.TestCase):
 
     def tearDown(self) -> None:
         notify.send_all = self._orig_send
-        shift._refresh = self._orig_refresh  # noqa: SLF001
+        guard._refresh = self._orig_refresh  # noqa: SLF001
         aliyun.start_instance = self._orig_start
         aliyun.stop_instance = self._orig_stop
 
@@ -129,7 +129,7 @@ class _Base(unittest.TestCase):
             self.stopped.append(int(server["id"]))
             self.status[int(server["id"])] = "Stopped"
 
-        shift._refresh = _fake_refresh  # noqa: SLF001
+        guard._refresh = _fake_refresh  # noqa: SLF001
         aliyun.start_instance = _fake_start
         aliyun.stop_instance = _fake_stop
 

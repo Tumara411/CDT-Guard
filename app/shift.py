@@ -6,8 +6,6 @@
 
 from __future__ import annotations
 
-import calendar
-from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import json
 import logging
@@ -15,7 +13,7 @@ import threading
 import time
 from typing import Any
 
-from . import aliyun, db as dbmod, ddns, dns, messages, notify, probe, repo, settings
+from . import aliyun, db as dbmod, ddns, dns, guard, keepalive, messages, notify, owners, repo, settings
 
 log = logging.getLogger("cdt-guard.engine")
 
@@ -103,296 +101,22 @@ _BREAKER_STOP_COOLDOWN = 120
 # 失败本身已经写进事件进度和结算报告，不阻塞才是对的。
 _DDNS_WAIT_SECONDS = 180
 
-# 保活重试的里程碑：一台机器一天都起不来时，事件只有一条（可以横跨一整天），
-# 进度里只在这几个「已尝试次数」上补一行，其余轮次只改事件概要那句
-# 「等待开机到位（已尝试 N 次）」—— 每分钟一行同义句会把展开的事件糊成一片。
-_KEEPALIVE_RETRY_MARK = "仍未运行（"
-_KEEPALIVE_MILESTONES = (3, 10, 30, 100, 300, 1000, 3000)
-
-
-# --------------------------------------------------------------------------
-# 轮换计算
-# --------------------------------------------------------------------------
-
-def _hhmm_to_minutes(value: str) -> int:
-    """'06:00' → 360。非法输入返回 -1。"""
-    parts = str(value or "").strip().split(":")
-    if len(parts) != 2:
-        return -1
-    try:
-        hour, minute = int(parts[0]), int(parts[1])
-    except ValueError:
-        return -1
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        return -1
-    return hour * 60 + minute
-
-
-def keepalive_window(item: dict[str, Any], now: dt.datetime) -> tuple[bool, str]:
-    """单机保活的运行窗口：(此刻能不能跑, 人话摘要)。
-
-    两个维度取交集：时段（每天几点到几点，**可跨天**）与日期（每月几号到几号，
-    **不跨月**）。都为空 = 全天全月，等价于没设窗口。
-
-    时段按 24 小时循环理解：结束晚于开始 = 当天内；结束早于开始 = 跨天到次日
-    （「20:00–06:00」即今天 20 点跑到次日早上 6 点）；结束填 00:00 且开始非零
-    仍按老习惯显示成「24:00」（当天到午夜，等价于跨天到次日 0 点）；起止相同 =
-    正好 24 小时整，等于不限。
-
-    日期超过当月天数时按月末截断：2 月填「1–31 日」就是 1 号到 28/29 号，
-    否则那个月一天都匹配不上，机器整个月不干活。
-
-    配置读不懂（手改库写坏的半截配置）时按「不限」处理并照常保活 —— 宁可多跑，
-    不能因为一行坏配置把用户的机器钉死在停机状态。
-    """
-    start_raw = str(item.get("start_time") or "").strip()
-    end_raw = str(item.get("end_time") or "").strip()
-    start = _hhmm_to_minutes(start_raw) if start_raw else -1
-    end = _hhmm_to_minutes(end_raw) if end_raw else -1
-    # 起止相同 = 24 小时整，等于不限；半截 / 格式错（start 或 end 为 -1）同样按不限。
-    timed = start >= 0 and end >= 0 and start != end
-
-    # 手改库写坏的半截配置按「不限」处理：int() 遇到文本会抛，不能让一行坏配置
-    # 把整轮巡检掀翻（注释承诺的是「照常保活」，不是让机器全停）。
-    try:
-        day_start = int(item.get("start_day") or 0)
-        day_end = int(item.get("end_day") or 0)
-    except (TypeError, ValueError):
-        day_start = day_end = 0
-    dated = 1 <= day_start <= day_end <= 31
-
-    parts: list[str] = []
-    if timed:
-        # 摘要：当天内写原值；跨天写「次日 HH:MM」；结束 00:00 按老习惯写 24:00
-        if end > start:
-            end_label = end_raw
-        elif end == 0:
-            end_label = "24:00"
-        else:
-            end_label = f"次日 {end_raw}"
-        parts.append(f"每天 {start_raw}–{end_label}")
-    if dated:
-        parts.append(f"{day_start}–{day_end} 日")
-    summary = " · ".join(parts)
-
-    if timed:
-        minute = now.hour * 60 + now.minute
-        if end > start:
-            if not (start <= minute < end):
-                return False, summary
-        else:  # end < start：今天 start 之后，或次日 end 之前
-            if not (minute >= start or minute < end):
-                return False, summary
-    if dated:
-        month_days = calendar.monthrange(now.year, now.month)[1]
-        if not (min(day_start, month_days) <= now.day <= min(day_end, month_days)):
-            return False, summary
-    return True, summary
-
-
-def _window_bracket(window_text: str) -> str:
-    """事件进度里紧跟「运行窗口」的括号说明；没配窗口时给空串，别留一对空括号。"""
-    return f"（{window_text}）" if window_text else ""
-
-
-def _is_timetable_group(group: dict[str, Any]) -> bool:
-    """组内所有启用成员都填了合法起止时刻，才走「固定时刻表」模式。"""
-    members = [m for m in group.get("members") or [] if m.get("enabled")]
-    if len(members) < 2:
-        return False
-    return all(
-        _hhmm_to_minutes(m.get("start_time")) >= 0 and _hhmm_to_minutes(m.get("end_time")) >= 0
-        for m in members
-    )
-
-
-def _duty_at_timetable(group: dict[str, Any], now_ts: float) -> tuple[dict[str, Any], int]:
-    """固定时刻表模式：按每天真实时钟判定当班。
-
-    每个成员占据一天内的 [start, end) 分钟区间，全组刚好把 0–24 点分完；
-    end == 0（保存时的 00:00 / 面板上的 24:00）表示这一段到午夜为止。
-    真正的跨天配置已在保存时拒绝，这里保留 [start, 1440) ∪ [0, end) 的写法
-    只为兼容历史数据。
-
-    返回 (当班成员, 该班次开始时间戳)。开始时间戳用于 slot_key 去重与通知时间段显示。
-    """
-    members = active_members(group)
-    tz_name = _group_timezone(group)
-    now = dt.datetime.fromtimestamp(now_ts, _timezone(tz_name))
-    minute_of_day = now.hour * 60 + now.minute
-
-    # 逐个成员判断当前分钟落在谁家。跨天成员优先处理边界。
-    for member in members:
-        start = _hhmm_to_minutes(member.get("start_time"))
-        end = _hhmm_to_minutes(member.get("end_time"))
-        if start < 0 or end < 0:
-            continue
-        if end > start:
-            # 普通区间 [start, end)
-            if start <= minute_of_day < end:
-                return member, _shift_start_ts(now, start)
-        else:
-            # 跨天区间 [start, 1440) ∪ [0, end)
-            if minute_of_day >= start or minute_of_day < end:
-                return member, _shift_start_ts(now, start)
-
-    # 没命中（理论上不该发生），退回第一台
-    first = members[0]
-    return first, _shift_start_ts(now, _hhmm_to_minutes(first.get("start_time")))
-
-
-def _shift_start_ts(now: dt.datetime, start_minutes: int) -> int:
-    """今天 start_minutes 时刻的时间戳。
-
-    班次都在一天 0–24 点内分完（结束 00:00 表示到午夜），命中的一定是今天开的班，
-    不需要回退；只有历史遗留的跨天配置（18:00–06:00）才走下面这层兜底。
-    """
-    start_minutes = max(0, start_minutes)
-    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    candidate = today_start + dt.timedelta(minutes=start_minutes)
-    if candidate > now:
-        candidate -= dt.timedelta(days=1)
-    return int(candidate.timestamp())
-
-
-def is_month_cycle(group: dict[str, Any]) -> bool:
-    """排班周期是不是「一月一轮」（组员按天轮换）。
-
-    默认 day：一天一轮，按小时累加或按固定时刻表 —— 两种都在 24 小时内换完。
-    """
-    return str(group.get("cycle") or "day") == "month"
-
-
-def active_members(group: dict[str, Any]) -> list[dict[str, Any]]:
-    """启用的成员，按登记顺序。
-
-    一月一轮看天数，一天一轮看工时：两个字段各自代表「这台能上班」的凭据，
-    混着判会让月模式的成员（hours 可能是 0）整组消失。
-    """
-    month = is_month_cycle(group)
-    members = [
-        member
-        for member in group.get("members") or []
-        if member.get("enabled")
-        and (float(member.get("days") or 0) > 0 if month else float(member.get("hours") or 0) > 0)
-    ]
-    return sorted(members, key=lambda item: int(item.get("position") or 0))
-
-
-def _month_layout(
-    group: dict[str, Any], year: int, month: int
-) -> list[tuple[dict[str, Any], int, int]]:
-    """当月排班表：[(成员, 起始日, 结束日)]，日号从 1 开始、含首尾。
-
-    前面的人各上自己填的天数，最后一位一直排到月末 —— 28/29/30/31 天的月份
-    因此能自动伸缩，不用每月改配置。前面的人把整月排完了，后面的人这段就是
-    空的（不返回），历史数据填了超额天数时才可能出现。
-    """
-    members = active_members(group)
-    days_in_month = calendar.monthrange(year, month)[1]
-    layout: list[tuple[dict[str, Any], int, int]] = []
-    cursor = 1
-    for index, member in enumerate(members):
-        remaining = days_in_month - cursor + 1
-        if remaining <= 0:
-            break
-        span = remaining if index == len(members) - 1 else int(member.get("days") or 0)
-        span = min(max(span, 0), remaining)
-        if span <= 0:
-            continue
-        layout.append((member, cursor, cursor + span - 1))
-        cursor += span
-    return layout
-
-
-def _duty_at_month(group: dict[str, Any], now_ts: float) -> tuple[dict[str, Any], int] | None:
-    """一月一轮：按天排，从当月 1 号 0 点起依次铺开，不看小时边界。
-
-    slot 起点用「某人这段的第一天 0 点」，跨月自然产生新 slot，run 表不用改。
-    """
-    members = active_members(group)
-    if not members:
-        return None
-    now = dt.datetime.fromtimestamp(now_ts, _timezone(_group_timezone(group)))
-    layout = _month_layout(group, now.year, now.month)
-    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    for member, start_day, end_day in layout:
-        if start_day <= now.day <= end_day:
-            return member, int((month_start + dt.timedelta(days=start_day - 1)).timestamp())
-    # 排班表没盖住今天（前面的人把整月排完、最后一位没位置）：让第一位兜底，
-    # 至少保证有一台在跑，不要出现「谁都不当班」
-    if not layout:
-        return None
-    member, start_day, _ = layout[0]
-    return member, int((month_start + dt.timedelta(days=start_day - 1)).timestamp())
-
-
-def duty_at(group: dict[str, Any], now_ts: float) -> tuple[dict[str, Any], int] | None:
-    """返回 (当班成员, 该班次开始时间戳)。按 position 顺序循环轮换。"""
-    members = active_members(group)
-    if len(members) < 2:
-        return None
-
-    if is_month_cycle(group):
-        return _duty_at_month(group, now_ts)
-
-    if _is_timetable_group(group):
-        return _duty_at_timetable(group, now_ts)
-
-    total = sum(float(m["hours"]) for m in members) * 3600
-    anchor = float(group.get("anchor_at") or group.get("created_at") or now_ts)
-    elapsed = max(0.0, now_ts - anchor)
-    cycle_index = int(elapsed // total)
-    offset = elapsed - cycle_index * total
-
-    accumulated = 0.0
-    for member in members:
-        span = float(member["hours"]) * 3600
-        if offset < accumulated + span:
-            return member, int(anchor + cycle_index * total + accumulated)
-        accumulated += span
-    last = members[-1]
-    return last, int(anchor + cycle_index * total + accumulated - float(last["hours"]) * 3600)
-
-
-def actual_duty(group: dict[str, Any], now_ts: float) -> tuple[dict[str, Any], int] | None:
-    """此刻**真正**当班的是谁：返回 (当班成员, 该班次开始时间戳)。
-
-    时钟只是默认答案。本班次里如果发生过故障转移（run.failover）或者人工点过
-    立即换班（run.manual），实际当班是 run.duty_server_id 覆盖出来的那台。
-
-    这个判定以前散在四个地方各写一遍，其中界面、DNS 两处只认 failover、忘了
-    manual，于是手动换完班：引擎在跑 A，界面和域名却还认为当班是 B。
-    统一收到这里，谁要问「现在谁当班」都必须走这个函数。
-    """
-    picked = duty_at(group, now_ts)
-    if picked is None:
-        return None
-    member, shift_start = picked
-    run = repo.get_run(int(group["id"]), str(shift_start)) or {}
-    if not (run.get("failover") or run.get("manual")):
-        return member, shift_start
-    override = int(run.get("duty_server_id") or 0)
-    if not override:
-        return member, shift_start
-    for candidate in active_members(group):
-        if int(candidate["server_id"]) == override:
-            return candidate, shift_start
-    # 被指定的那台已经被移出组 / 删掉了：按时钟算，别拿一个不存在的当班
-    return member, shift_start
-
-
-def groups_of_server(server_id: int) -> list[int]:
-    """这台机器被哪些**启用中**的换班组收着（DNS 巡检判断换班是否进行中用）。"""
-    groups: list[int] = []
-    for group in repo.list_groups():
-        if not group.get("enabled"):
-            continue
-        for member in group.get("members") or []:
-            if member.get("enabled") and int(member.get("server_id") or 0) == int(server_id):
-                groups.append(int(group["id"]))
-                break
-    return groups
+# 保活与只读排班计算已拆至 app/keepalive.py 与 app/owners.py；此处保留别名供外部调用与历史单测兼容。
+_KEEPALIVE_RETRY_MARK = keepalive._KEEPALIVE_RETRY_MARK
+_KEEPALIVE_MILESTONES = keepalive._KEEPALIVE_MILESTONES
+_hhmm_to_minutes = owners._hhmm_to_minutes
+keepalive_window = keepalive.keepalive_window
+_window_bracket = keepalive._window_bracket
+_is_timetable_group = owners._is_timetable_group
+_duty_at_timetable = owners._duty_at_timetable
+_shift_start_ts = owners._shift_start_ts
+is_month_cycle = owners.is_month_cycle
+active_members = owners.active_members
+_month_layout = owners._month_layout
+_duty_at_month = owners._duty_at_month
+duty_at = owners.duty_at
+actual_duty = owners.actual_duty
+groups_of_server = owners.shift_groups_of_server
 
 
 def dns_snapshot(group_id: int, duty_id: int) -> str:
@@ -878,7 +602,7 @@ class Engine:
         return ids
 
     # ==================================================================
-    # 单机保活
+    # 单机保活与闲散机器超限（委托至独立模块 app/keepalive.py 与 app/guard.py）
     # ==================================================================
     def reconcile_keepalives(
         self,
@@ -886,268 +610,13 @@ class Engine:
         now: dt.datetime,
         grouped: set[int],
     ) -> list[dict[str, Any]]:
-        results: list[dict[str, Any]] = []
-        active_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        for item in repo.list_keepalives():
-            server_id = int(item["server_id"])
-            if not item.get("enabled"):
-                continue
-            if server_id in grouped:
-                # 换班组会接管这台机器，单机保活让位，避免两边互相拉扯。
-                # 正在转的保活事件必须当场收掉：确认器对保活不设超时，留着它会
-                # 一直每 5 秒查一次；等换班组把它拉起来，还会补发一条「疑被抢占」，
-                # 而这次开机其实是换班组干的。
-                _close_keepalive_event(
-                    server_id,
-                    str(item.get("label") or f"#{server_id}"),
-                    "已由换班组接管，停止保活拉起",
-                )
-                repo.clear_flag(f"keepalive_resume_pending:{server_id}")
-                flag = f"keepalive_conflict:{server_id}"
-                if not repo.get_flag(flag):
-                    repo.set_flag(flag)
-                    repo.add_event(
-                        "warning",
-                        messages.ev("单机保活已停用", messages.obj_server(str(item.get('label') or ''))),
-                        "已停用：由换班组接管，避免两边互相拉扯",
-                        level="warning",
-                        server_id=server_id,
-                    )
-                continue
-
-            # 已经交回保活（换班组解散 / 停用 / 成员不足）：清掉「已停用」的去重标记，
-            # 下次再被接管才会重新提醒一次，否则这条提示一辈子只出现一次。
-            repo.clear_flag(f"keepalive_conflict:{server_id}")
-
-            server = repo.get_server(server_id, decrypt_secret=True)
-            if server is None:
-                continue
-            active_pairs.append((item, server))
-
-        refresh_errors = parallel_refresh([srv for _, srv in active_pairs], with_traffic=True)
-        tz_name = config.get("timezone") or "Asia/Shanghai"
-        for item, server in active_pairs:
-            server_id = int(item["server_id"])
-            label = str(server.get("label") or f"#{server_id}")
-            exc = refresh_errors.get(server_id)
-            if exc is not None:
-                # 同一条事件里持续记录，带失败时刻与重试节奏；恢复时补上恢复时刻
-                _read_error(
-                    server_id=server_id,
-                    title=messages.ev("状态巡检异常", messages.obj_server(label)),
-                    exc=exc,
-                    tz_name=tz_name,
-                )
-                results.append({"keepalive": server_id, "error": str(exc)})
-                continue
-            _read_recovered(
-                server_id=server_id,
-                title=messages.ev("状态巡检已恢复", messages.obj_server(label)),
-                tz_name=tz_name,
-            )
-
-            # 运行窗口（可选）：时段 / 日期之外不拉起，还要主动停掉 ——
-            # 只「不拉起」的话「只在 08:00–23:00 运行」根本不成立，机器会一直跑。
-            in_window, window_text = keepalive_window(item, now)
-            rest_flag = f"keepalive_rest:{server_id}"
-            if not in_window:
-                self._keepalive_rest(server, window_text)
-                results.append(
-                    {
-                        "keepalive": server_id,
-                        "label": server.get("label"),
-                        "status": server.get("instance_status"),
-                        "resting": True,
-                    }
-                )
-                continue
-
-            # 流量超限 → 按实例停机模式停机并暂停保活，不再无脑拉起。
-            # 这是 1.1.15 补上的功能：之前单机保活只判断「停了就拉」，从不看阈值，
-            # 机器超了阈值还在烧流量。停一次打一个 limit_stop 标记，标记在就不再
-            # 碰它（否则下轮又被拉起）；流量回落到阈值以下（包重置 / 调高阈值）后
-            # 自动清标记、恢复保活。
-            if _over_threshold(server):
-                probe.clear_probe_hold(server_id)
-                if self._limit_stop_server(server_id, server, config, messages.SCOPE_KEEPALIVE):
-                    results.append({"keepalive": server_id, "over_limit": True})
-                # 超限期间保活是暂停的：正在转的「保活拉起」必须当场收掉，否则它
-                # 永远 running（确认器对保活不设超时），流量回落后还会被继续续写。
-                _close_keepalive_event(server_id, label, "流量超限，已停机并暂停保活")
-                # 超限停机的机器不再走「停了就拉」：流量回落前它就该保持停机。
-                continue
-            # 探针辅助预停机 15 分钟临时锁：防止官方 CDT 尚未出账时保活把刚关掉的实例又拉起来
-            if probe.is_probe_held(server_id):
-                _close_keepalive_event(server_id, label, "探针临时锁生效中，暂缓拉起待官方账单核验")
-                results.append({"keepalive": server_id, "probe_held": True})
-                continue
-            # 流量回落到阈值以下（流量包重置 / 调高阈值）：清掉超限标记，
-            # 恢复正常的「停了就拉」。否则标记会永久钉住这台机器。
-            if repo.get_flag(f"limit_stop:{messages.SCOPE_KEEPALIVE}:{server_id}"):
-                repo.clear_flag(f"limit_stop:{messages.SCOPE_KEEPALIVE}:{server_id}")
-
-            status = str(server.get("instance_status") or "")
-            # 刚从休止时段回来：先记一条「单机保活窗口恢复中」，开机指令也在这里发。
-            # planned=True 时本轮不再走下面的「Stopped 就拉起」，否则一条恢复事件
-            # 后面又会紧跟着建一条「保活拉起」，同一件事被记两遍。
-            planned = False
-            if repo.get_flag(rest_flag):
-                repo.clear_flag(rest_flag)
-                repo.clear_flag(f"keepalive_rest_fail:{server_id}")
-                _keepalive_resume_note(server, window_text, status)
-                planned = True
-
-            if status == "Stopped" and not planned:
-                # 保活就是「一分钟一轮」：这一轮看到它还是 Stopped，就说明上一轮没成，
-                # 立刻再下发一次开机，不做退避。只有在 Stopped 才下发，Starting 之类的
-                # 中间态不进这个分支，正在启动的实例不会被重复开。
-                # 事件只保留一条：一台机器一直起不来，重试次数续写进同一条事件的进度，
-                # 不再每次重试新开一条「保活拉起」。
-                #
-                # 走到这里就一定是「非窗口起点」的拉起：窗口到点那条走的是上面的
-                # _keepalive_resume_note，压根不进这个分支。所以这里不再判断「是不是
-                # 上一轮还看着它在跑」—— 掉线被抢占、手动关机后重新开保活、刚加进
-                # 保活，对用户来说都是「我要求它在线，现在它不在」，一律走抢占恢复
-                # 渠道并推通知；窗口自动开关那两端才是安静的。
-                #
-                # 唯一例外是上一轮窗口恢复没能开出机（还在 Stopping / 指令失败），
-                # 那一次留了标记：这一轮补拉仍算「窗口到点」，继续安静。
-                resume_pending = bool(repo.get_flag(f"keepalive_resume_pending:{server_id}"))
-                repo.clear_flag(f"keepalive_resume_pending:{server_id}")
-                state_label = messages.STATUS_LABELS.get(status, status or "未知")
-                pending = repo.pending_event(server_id, "keepalive")
-                try:
-                    aliyun.start_instance(server)
-                    # 保活拉起是异步的：建 running 事件，交给确认器轮询到 Running 后
-                    # 补发「抢占恢复」通知并打完成标志，不在这里同步等状态。
-                    #
-                    # 一直起不来时：事件始终是那一条（可以横跨一整天），只把
-                    # 「试了多少次」累加进标记，概要行跟着改 —— 收起的事件列表里
-                    # 一眼就能看到「这台今天试了几百次还是没起来」，不用点开。
-                    _keepalive_retry_note(
-                        server_id=server_id,
-                        label=str(server.get("label") or f"#{server_id}"),
-                        state_label=state_label,
-                        pending=pending,
-                        quiet=resume_pending,
-                    )
-                    if repo.get_flag(f"keepalive_fail:{server_id}"):
-                        repo.clear_flag(f"keepalive_fail:{server_id}")
-                except Exception as exc:  # noqa: BLE001
-                    # 开机指令没发出去（库存不足 / 限流 / 欠费）同样算一次尝试：
-                    # 以前这里只建一条 error 事件，之后每分钟静默重试，用户在界面上
-                    # 看不出「还在试、试了多少次」，那条 error 还挂着「完成」徽章。
-                    # 现在并进同一条 running 事件，概览写清次数与失败原因。
-                    _keepalive_retry_note(
-                        server_id=server_id,
-                        label=str(server.get("label") or f"#{server_id}"),
-                        state_label=state_label,
-                        pending=pending,
-                        # _brief_exc 会剥掉异常自带的「启动实例失败：」前缀，
-                        # 否则概览里会出现「启动指令失败：启动实例失败：…」两层失败
-                        error=_brief_exc(exc),
-                        quiet=resume_pending,
-                    )
-                # 已经 Running 时不再下发：抢占恢复的通知由确认器在「Running 到位」
-                # 那一刻统一发出（scheduler._confirm_pending_events）。
-            elif status == "Running":
-                # 真的跑起来了：计数归零，下一次中断从 1 重新数。
-                # 注意只认 Running——Starting / Pending 这类中间态不动计数，
-                # 否则「停→启动中→又被抢→停」会来回清零，里程碑永远到不了。
-                repo.clear_flag(f"keepalive_tries:{server_id}")
-                # 窗口恢复那轮若是 Starting（还没停稳就重开），会留一个
-                # keepalive_resume_pending：「这次是窗口到点」只对紧邻的下一轮有效。
-                # 现在已经跑起来了，标记必须作废，否则将来真被抢占时会被当成
-                # 窗口恢复 —— 不推通知、标题也错成「窗口恢复」。
-                repo.clear_flag(f"keepalive_resume_pending:{server_id}")
-            results.append(
-                {
-                    "keepalive": server_id,
-                    "label": server.get("label"),
-                    "status": server.get("instance_status"),
-                    "traffic": server.get("traffic_used"),
-                }
-            )
-        return results
-
-    # -- 休止时段（单机保活的运行窗口外） ---------------------------------
-    def _keepalive_rest(self, server: dict[str, Any], window_text: str) -> None:
-        """窗口外：主动停机，只落事件、**不发任何通知**。
-
-        用户在保活里设了「每天 08:00–23:00」，23:00 到点自动停掉是预期内的动作，
-        推一条「实例被停」只会变成噪音；同理窗口开了自动拉起也不发「抢占恢复」。
-        这些事在事件列表里能看到就够了。
-
-        事件只在真正停稳（或本来就停着）之后才落一条，措辞与换班/超限停机一致：
-        概览一句结论，展开看得到「离开运行窗口 → 下发停机 → 结果」。
-        """
-        server_id = int(server["id"])
-        label = str(server.get("label") or f"#{server_id}")
-        rest_flag = f"keepalive_rest:{server_id}"
-        fail_flag = f"keepalive_rest_fail:{server_id}"
-        # 确认器抢先发现「已出窗口」时会把那条还在转的事件改成「等停机」
-        # 并置上这个标记，这里就别再记一条同名的。
-        logged = bool(repo.get_flag(rest_flag))
-        # 之前记过「停机失败」吗？成功后要把那条事件的结论补回去，
-        # 否则它在列表里永远写着「停机指令失败」，用户不知道后来停成没有。
-        was_failed = bool(repo.get_flag(fail_flag))
-
-        if _is_stopped_any_mode(server):
-            if logged:
-                # 确认器先把事件转成了「保活暂停」：机器本来就已经停着，把真实模式补回去。
-                # issued=False：这条路径一行指令都没下发过，不能写「已下发停机指令」。
-                _keepalive_pause_progress(
-                    server_id, str(server.get("stopped_mode") or ""), issued=False
-                )
-                return
-            repo.set_flag(rest_flag)
-            repo.clear_flag(fail_flag)
-            mode = str(server.get("stopped_mode") or "")
-            if was_failed:
-                _keepalive_rest_recovered(server_id, mode)
-            _keepalive_pause_note(
-                server_id,
-                label,
-                window_text,
-                f"已暂停（{messages.mode_label(mode) or '停机'}）",
-                [f"实例已是停机状态（{messages.mode_label(mode) or '已停机'}），未重复下发指令"],
-            )
-            return
-
-        # 已经在停的路上：等它停稳，别每分钟重复下发同一条停机指令。
-        if str(server.get("instance_status") or "") == "Stopping":
-            return
-
-        try:
-            mode = stop_server_by_pref(server)
-        except Exception as exc:  # noqa: BLE001
-            error = _brief_exc(exc)
-            # 没停成：不落「已暂停」（那是假的），下一轮接着试；失败原因只记一次，
-            # 否则每分钟一条「停机失败」能把最近事件刷满。
-            if not logged and not repo.get_flag(fail_flag):
-                repo.set_flag(fail_flag)
-                _keepalive_rest_fail_note(server_id, label, error)
-            return
-
-        repo.clear_flag(fail_flag)
-        if was_failed:
-            _keepalive_rest_recovered(server_id, mode)
-        if logged:
-            # 确认器先把事件转成了「等停机」，这轮才真正停机：把指令补回去，
-            # 收尾等确认器看到 Stopped。
-            _keepalive_pause_progress(server_id, mode)
-            return
-        repo.set_flag(rest_flag)
-        _keepalive_pause_note(
-            server_id,
-            label,
-            window_text,
-            "等待停机到位",
-            [f"已下发停机指令（{messages.mode_label(mode)}）"],
-            await_stop=True,
+        return keepalive.reconcile_keepalives(
+            config, now, grouped, refresh_fn=parallel_refresh
         )
 
-    # -- 超限停机（保活 / 闲散共用） ---------------------------------------
+    def _keepalive_rest(self, server: dict[str, Any], window_text: str) -> None:
+        keepalive._keepalive_rest(server, window_text)
+
     def _limit_stop_server(
         self,
         server_id: int,
@@ -1155,72 +624,8 @@ class Engine:
         config: dict[str, str],
         scope: str,
     ) -> bool:
-        """单台机器超限：节省停机一次 + 打标记 + 推报告。返回是否真的发了指令。
+        return guard.limit_stop_server(server_id, server, config, scope)
 
-        标记 key 里带 scope，保活和闲散各记各的（同一台机器不会同时处于两种状态，
-        但分开写更清楚，也避免一种范围的清除误伤另一种）。
-        """
-        flag = f"limit_stop:{scope}:{server_id}"
-        if repo.get_flag(flag):
-            return False
-
-        # 已经物理停机（含不支持节省停机的 Not-applicable）就不重发指令
-        mode = str(server.get("stopped_mode") or "")
-        if not _is_stopped_any_mode(server):
-            try:
-                mode = stop_server_by_pref(server, urgent=True)
-            except Exception as exc:  # noqa: BLE001
-                err = f"limit_stop_err:{scope}:{server_id}"
-                if not repo.get_flag(err):
-                    repo.set_flag(err)
-                    repo.add_event(
-                        "error",
-                        messages.ev("流量超限停机失败", messages.obj_server(str(server.get('label') or ''))),
-                        aliyun.brief_error(exc),
-                        level="error",
-                        server_id=server_id,
-                    )
-                return False
-            repo.clear_flag(f"limit_stop_err:{scope}:{server_id}")
-
-        repo.set_flag(flag)
-        # 标题与通知口径一致：单机保活还要说明保活已暂停，否则事件只说「已停机」，
-        # 用户不知道这台还会不会被自动拉起。
-        # 标题只留一个逗号：保活超限的结论是「保活已暂停」，停机模式交给概览；
-        # 闲散超限的结论才是停机本身。三个短句堆在一个括号前读不过来。
-        if scope == messages.SCOPE_KEEPALIVE:
-            tail = "保活已暂停"
-        else:
-            tail = messages.stop_phrase(mode)
-        reason = _limit_usage(server)
-        stopped_already = _is_stopped_any_mode(server)
-        event_id = repo.add_event(
-            "limit_stop",
-            messages.ev(f"流量超限，{tail}", messages.obj_server(str(server.get('label') or ''))),
-            f"等待停机到位 / {reason}",
-            level="warning",
-            server_id=server_id,
-            status="running",
-            pending_status="Stopped",
-            pending_kind="limit_stop",
-        )
-        repo.add_event_progress(event_id, _limit_usage(server))
-        # 已经停着的机器没有「下发指令」这一步，写清楚，别让过程看起来断了一截
-        repo.add_event_progress(
-            event_id,
-            f"实例已是停机状态（{messages.mode_label(mode) or '已停机'}），未重复下发指令"
-            if stopped_already
-            else f"已下发停机指令（{messages.mode_label(mode)}）",
-        )
-        # 事件等到 Stopped 才由确认器收尾：指令下发 ≠ 真停了，这里不能先写「已完成」
-        if config.get("notify_on_limit_stop") == "1":
-            results = notify.send_all(config, messages.over_limit(server, scope, mode=mode))
-            notify.note_notify(event_id, results)
-        return True
-
-    # ==================================================================
-    # 闲散机器超限停机
-    # ==================================================================
     def reconcile_idle_limits(
         self,
         config: dict[str, str],
@@ -1228,44 +633,9 @@ class Engine:
         grouped: set[int],
         keepalive_ids: set[int],
     ) -> list[dict[str, Any]]:
-        """闲散机器（没进任何换班组、也没挂单机保活）也要超限停机。
-
-        这是 1.1.15 补上的：之前闲散机器完全没人巡检，超了阈值一直在跑。
-        """
-        results: list[dict[str, Any]] = []
-        tz_name = config.get("timezone") or "Asia/Shanghai"
-        idle_servers = [
-            srv
-            for srv in repo.list_servers(decrypt_secret=True)
-            if int(srv["id"]) not in grouped and int(srv["id"]) not in keepalive_ids
-        ]
-        refresh_errors = parallel_refresh(idle_servers, with_traffic=True)
-        for server in idle_servers:
-            server_id = int(server["id"])
-            label = str(server.get("label") or f"#{server_id}")
-            exc = refresh_errors.get(server_id)
-            if exc is not None:
-                # 以前这里是静默 continue：卡片一直挂着上一轮的旧状态和旧 IP，
-                # 用户以为机器在跑。保活和换班组都有读取事件，闲散机不该是盲区。
-                _read_error(
-                    server_id=server_id,
-                    title=messages.ev("状态巡检异常", messages.obj_server(label)),
-                    exc=exc,
-                    tz_name=tz_name,
-                )
-                continue
-            _read_recovered(
-                server_id=server_id,
-                title=messages.ev("状态巡检已恢复", messages.obj_server(label)),
-                tz_name=tz_name,
-            )
-            if _over_threshold(server):
-                if self._limit_stop_server(server_id, server, config, messages.SCOPE_IDLE):
-                    results.append({"idle": server_id, "over_limit": True})
-            elif repo.get_flag(f"limit_stop:{messages.SCOPE_IDLE}:{server_id}"):
-                # 流量回落：清标记，之后这台机器再超限还能再停
-                repo.clear_flag(f"limit_stop:{messages.SCOPE_IDLE}:{server_id}")
-        return results
+        return guard.reconcile_idle_limits(
+            config, now, grouped, keepalive_ids, refresh_fn=parallel_refresh
+        )
 
     # ==================================================================
     # 联合换班
@@ -1404,13 +774,13 @@ class Engine:
         failover = False
         breaker = False
         breaker_reason = ""
-        duty_held = probe.is_probe_held(int(duty["id"]))
+        duty_held = guard.is_held(int(duty["id"]))
         duty_over = _over_threshold(duty) or duty_held
         if duty_over and group.get("failover_enabled") and not duty_error:
             candidates = [
                 s
                 for s in healthy_others
-                if not _over_threshold(s) and not probe.is_probe_held(int(s["id"]))
+                if not guard.is_over_limit(s)
             ]
             if candidates:
                 replacement = min(candidates, key=lambda s: float(s.get("traffic_used") or 0))
@@ -2775,7 +2145,7 @@ class Engine:
             for server, should_run in targets:
                 label = server.get("label") or f"#{server.get('id')}"
                 try:
-                    _refresh(server)
+                    guard._refresh(server)
                 except Exception as exc:  # noqa: BLE001
                     mismatched += 1
                     repo.add_event_progress(
@@ -2877,7 +2247,7 @@ class Engine:
                     continue
                 label = server.get("label") or f"#{server_id}"
                 try:
-                    _refresh(server)
+                    guard._refresh(server)
                     status = str(server.get("instance_status") or "")
                     suffix = messages.status_suffix(status, server.get("stopped_mode"))
                     repo.add_event_progress(event_id, f"{label}：{status}{suffix}，保持不动")
@@ -3228,7 +2598,7 @@ class Engine:
                 # 阈值的机器点起来，下一轮巡检才把它停掉 —— 中间那几十秒白烧的流量
                 # 补不回来。先拉一次实时流量再判，库里的快照最多可能旧一分钟。
                 try:
-                    _refresh(server)
+                    guard._refresh(server)
                 except Exception:  # noqa: BLE001
                     # 读不到就按库里的旧值判断：宁可少拦一次，也别把人挡在门外
                     pass
@@ -3280,7 +2650,7 @@ class Engine:
         server = repo.get_server(server_id, decrypt_secret=True)
         if server is None:
             raise ValueError("服务器不存在")
-        _refresh(server)
+        guard._refresh(server)
         fresh = repo.get_server(server_id) or {}
         return {
             "traffic_used": fresh.get("traffic_used"),
@@ -3301,7 +2671,7 @@ class Engine:
         servers = []
         for server in repo.list_servers(decrypt_secret=True):
             try:
-                _refresh(server)
+                guard._refresh(server)
             except Exception:  # noqa: BLE001
                 pass
             servers.append(repo.get_server(int(server["id"])) or server)
@@ -3322,51 +2692,12 @@ class Engine:
 # 工具
 # --------------------------------------------------------------------------
 
-_TZ_WARNED = False
-
-
-def _timezone(name: str) -> dt.tzinfo:
-    """时区名 → tzinfo。取不到就回落 +08:00，并大声警告一次。
-
-    回落静默是最坑的：容器里没装 tzdata 时 ZoneInfo 会抛 ZoneInfoNotFoundError，
-    看着一切正常，实际所有时刻都按北京时间算。
-    """
-    global _TZ_WARNED
-    try:
-        from zoneinfo import ZoneInfo
-
-        return ZoneInfo(name)
-    except Exception:
-        if not _TZ_WARNED:
-            _TZ_WARNED = True
-            log.warning("时区 %s 不可用（缺 tzdata？），临时按 UTC+08:00 计算", name)
-        return dt.timezone(dt.timedelta(hours=8))
-
-
-_TZ_CACHE: dict[str, Any] = {"at": 0.0, "name": ""}
-
-
-def timezone_name() -> str:
-    """系统设置里的时区。duty_at 被界面 / DNS / 手动换班频繁调用，这里做 5 秒缓存。"""
-    now = time.time()
-    if _TZ_CACHE["name"] and now - float(_TZ_CACHE["at"]) < 5:
-        return str(_TZ_CACHE["name"])
-    try:
-        name = str(repo.get_setting("timezone") or "").strip() or "Asia/Shanghai"
-    except Exception:  # noqa: BLE001 - 读设置失败不该让轮换计算崩掉
-        name = "Asia/Shanghai"
-    _TZ_CACHE["at"] = now
-    _TZ_CACHE["name"] = name
-    return name
-
-
-def _group_timezone(group: dict[str, Any]) -> str:
-    """组上显式带的时区优先（引擎 reconcile 时塞的），否则读系统设置。
-
-    以前只有引擎塞了 `_timezone`，界面当班高亮、DNS 指向判定、手动换班拿到的
-    都是裸字典，一律回落到硬编码的 +08:00 —— 时区配成别的就和引擎错位。
-    """
-    return str(group.get("_timezone") or "").strip() or timezone_name()
+# 时区、共享刷新与保活辅助已统一收口至 app/owners.py、app/guard.py 与 app/keepalive.py；
+# 以下保留兼容别名，便于既有单测与换班引擎直接引用。
+_timezone = owners._timezone
+_TZ_CACHE = owners._TZ_CACHE
+timezone_name = owners.timezone_name
+_group_timezone = owners._group_timezone
 
 
 def _encode_ids(servers: list[dict[str, Any]]) -> str:
@@ -3449,712 +2780,37 @@ def member_span_label(group: dict[str, Any], member: dict[str, Any], now_ts: flo
     return ""
 
 
-def _over_threshold(server: dict[str, Any]) -> bool:
-    used = server.get("traffic_used")
-    if used is None:
-        return False
-    threshold = float(server.get("threshold_gb") or 0)
-    return threshold > 0 and float(used) >= threshold
-
-
-def _used_gb(server: dict[str, Any]) -> float:
-    return float(server.get("traffic_used") or 0)
-
-
-def _limit_usage(server: dict[str, Any]) -> str:
-    """「已用 30.00 GB（阈值 100 GB）」。
-
-    超限停机的概览与过程首条共用这一句：两处以前各写一遍，一处用括号、一处写
-    「超过阈值」，同一条信息两种措辞，看着像两条不同的事。
-    """
-    return (
-        f"已用 {_used_gb(server):.2f} GB"
-        f"（阈值 {float(server.get('threshold_gb') or 0):g} GB）"
-    )
-
-
-# 物理上已停机、可以不再下停机指令的 StoppedMode 取值。
-# 其中 Not-applicable 表示「本实例不支持停机不收费」，停机后照常收费，
-# 且无论怎么重发 StopCharging 都不可能变成节省停机 —— 必须认它「已停机」，
-# 否则换班/熔断会陷入无限重发停机指令 + 永远不 ready 的死循环。
-_STOPPED_MODES = {"StopCharging", "KeepCharging", "Stop", "Not-applicable"}
-
-
-def _is_stopped_any_mode(server: dict[str, Any]) -> bool:
-    """这台机器是否已经物理停机到位（无论是否节省停机）。
-
-    用于换班/熔断/超限停机的「到位判断」：物理停机就不该再重发停机指令，
-    避免对不支持节省停机的实例（StoppedMode=Not-applicable）陷入死循环。
-    """
-    if str(server.get("instance_status") or "") != "Stopped":
-        return False
-    return str(server.get("stopped_mode") or "") in _STOPPED_MODES
-
-
-def stop_mode_of(server: dict[str, Any]) -> str:
-    """实例设置里选的停机模式：StopCharging（节省停机）/ Stop（普通停机）。"""
-    return repo.normalize_stop_mode(server.get("stop_mode"))
-
-
-def stop_server_by_pref(server: dict[str, Any], *, urgent: bool = False) -> str:
-    """按实例设置里的停机模式停机，返回**实际生效**的模式。
-
-    全项目所有「关机」动作都走这里：保活、换班休班、熔断、超限停机、手动停机。
-    urgent=True 表示流量超限或全局熔断触发的紧急停机：若全局开启 force_stop_on_limit
-    （默认开启），会自动带上 ForceStop=True，避免系统高负载无响应继续烧流量。
-    """
-    force = bool(server.get("force_stop")) or (
-        urgent and repo.get_setting("force_stop_on_limit", "1") == "1"
-    )
-    if stop_mode_of(server) == "Stop":
-        return aliyun.call_stop_instance(server, "Stop", fallback=False, force=force)
-    return aliyun.call_stop_instance(server, "StopCharging", fallback=True, force=force)
-
-
-def _all_stopped_any_mode(servers: list[dict[str, Any]]) -> bool:
-    return all(_is_stopped_any_mode(server) for server in servers)
-
-
-# 计费月按阿里云账单口径算，固定 UTC+8（跟部署机器/界面时区设置无关）。
-_BILL_TZ = dt.timezone(dt.timedelta(hours=8))
-
-
-def _month_key(ts: int) -> str:
-    return dt.datetime.fromtimestamp(ts, _BILL_TZ).strftime("%Y-%m")
-
-
-def _resolve_empty_traffic(server: dict[str, Any]) -> float:
-    """CDT 接口成功但没返回流量明细时的兜底：返回本轮该用的流量值。
-
-    只有一种情况算「读数不可用」：本计费月里曾经拿到过读数，这次却空了。
-    同月内累计流量只会涨，空读数只能是接口抖动/丢数据 —— 沿用库里旧值继续判定，
-    绝不当成 0：否则一台已经烧到阈值的机器会被判成「没超限」，下一分钟就被开机。
-
-    反过来，新的计费月第一天空明细是正常的（当月还没有流量），按 0 处理，
-    照常启动，不会把机器卡在月初起不来。
-    """
-    server_id = int(server["id"])
-    known = float(server.get("traffic_used") or 0)
-    last_ts = repo.last_sample_ts(server_id)
-    if known > 0 and last_ts and _month_key(last_ts) == _month_key(int(time.time())):
-        flag = f"traffic_empty:{server_id}"
-        if not repo.get_flag(flag):
-            repo.set_flag(flag)
-            repo.add_event(
-                "warning",
-                messages.ev("流量读数异常", messages.obj_server(str(server.get('label') or ''))),
-                f"CDT 未返回流量明细，沿用上次读数 {known:.2f} GB 判定，不按 0 处理",
-                level="warning",
-                server_id=server_id,
-            )
-        return known
-    return 0.0
-
-
-# --------------------------------------------------------------------------
-# 单机保活重试：一条事件从头记到尾（尝试次数 → 恢复）
-# --------------------------------------------------------------------------
-
-
-def _keepalive_retry_note(
-    *,
-    server_id: int,
-    label: str,
-    state_label: str,
-    pending: dict[str, Any] | None,
-    error: str = "",
-    quiet: bool = False,
-) -> int:
-    """保活又试了一次：计数 +1，刷新同一条「进行中」事件的概览，返回事件 ID。
-
-    开机指令下发成功和下发失败都走这里。库存不足 / 限流 / 欠费这类错误同样是
-    一次「尝试」，不计数的话用户只看得到第一次的失败，之后每分钟在后台重试却
-    完全静默，「一直试到起来」这条链路在事件上就断了。
-
-    error 非空表示这次连开机指令都没发出去：概览补上原因，事件仍然是 running
-    —— 下一轮还会继续试，不是终局。
-
-    quiet=True 只留给「窗口恢复那一轮没开成、这一轮补拉」的情况：窗口到点本来是
-    安静的，不能因为中间隔了一轮就变成「疑被抢占」。判定依据是巡检读到的
-    keepalive_resume_pending 标记，不是「上一轮有没有看到它在跑」—— 后者会把
-    「手动关机后重新开保活」误算成计划内，用户明明要求它在线却收不到消息。
-    """
-    tries_key = f"keepalive_tries:{server_id}"
-    if pending:
-        event_id = int(pending["id"])
-        tries = repo.bump_flag(tries_key)
-        detail = f"等待开机到位（已尝试 {tries} 次）"
-        if error:
-            detail += f"；启动指令失败：{error}"
-        repo.update_event(event_id, detail=detail)
-    else:
-        # 新的一次中断：计数从 1 重来，别接着上次中断的次数往下数
-        repo.clear_flag(tries_key)
-        tries = repo.bump_flag(tries_key)
-        detail = f"等待开机到位（已尝试 {tries} 次）"
-        if error:
-            detail += f"；启动指令失败：{error}"
-        event_id = repo.add_event(
-            "keepalive_quiet" if quiet else "start",
-            messages.ev(
-                "单机保活窗口恢复中" if quiet else "单机保活抢占恢复中",
-                messages.obj_server(label),
-            ),
-            detail,
-            level="warning",
-            server_id=server_id,
-            status="running",
-            pending_status="Running",
-            pending_kind="keepalive",
-        )
-        repo.add_event_progress(
-            event_id,
-            f"启动指令失败：{error}" if error else f"已下发开机指令（原状态 {state_label}）",
-        )
-
-    # 进度只留里程碑：一天 1440 轮，每分钟一行同义句会把事件点开糊成一片，
-    # 也会把 PROGRESS_MAX_STEPS 撑爆、把开头那条挤掉。
-    if tries in _KEEPALIVE_MILESTONES:
-        repo.add_event_progress(
-            event_id,
-            f"{_KEEPALIVE_RETRY_MARK}{state_label}），已尝试拉起 {tries} 次",
-        )
-    return event_id
-
-
-def _close_keepalive_event(server_id: int, label: str, note: str) -> None:
-    """保活被暂停（流量超限停机）时，把那条还在转的「抢占恢复」收尾。
-
-    不接这一手，事件会永远 running：确认器对保活**故意不设超时**（它要「一直试
-    到起来」），于是会一直每 5 秒查一次实例状态；更糟的是等流量包重置、保活恢复
-    之后，_keepalive_retry_note 会重新找到这条几个月前的事件继续往上写次数 ——
-    一条事件横跨一个月，展开也读不懂。
-
-    停机是主动的、预期内的动作，所以标题改写成「保活已暂停」、级别降回 info，
-    不要留一个红色告警图标配「已完成」徽章。
-    """
-    event = repo.pending_event(server_id, "keepalive")
-    # 这次中断到此为止：下次恢复（流量回落后重新拉起）从 1 重新数
-    repo.clear_flag(f"keepalive_tries:{server_id}")
-    if event is None:
-        return
-    eid = int(event["id"])
-    repo.add_event_progress(eid, note)
-    repo.update_event(eid, title=messages.ev("单机保活暂停", messages.obj_server(label)), level="info", kind="keepalive_pause")
-    repo.finish_event(eid, "done", detail=note)
-
-
-def _keepalive_one_shot(
-    server_id: int,
-    kind: str,
-    title: str,
-    summary: str,
-    steps: list[str],
-    *,
-    level: str = "info",
-) -> int:
-    """落一条一次性事件：概览只放结果，展开看得到每一步过程。
-
-    add_event(status="running") → 逐条写进度 → finish_event 写概览，这套写法与
-    换班、手动开关机一致：收起时是一句结论，点开是「它做了什么」。
-    直接 add_event(detail=...) 会把 detail 再拆成一条进度，摘要就在进度里重复一遍。
-    """
-    event_id = repo.add_event(kind, title, "", level=level, server_id=server_id, status="running")
-    for text in steps:
-        repo.add_event_progress(event_id, text)
-    repo.finish_event(event_id, "done", detail=summary)
-    return event_id
-
-
-def _keepalive_pause_note(
-    server_id: int,
-    label: str,
-    window_text: str,
-    summary: str,
-    steps: list[str],
-    *,
-    await_stop: bool = False,
-) -> None:
-    """离开运行窗口：落一条「单机保活窗口暂停」，把停机这一步也算进过程。
-
-    有进行中的拉起事件就复用它，不另开一条：同一件事在列表里出现「一条还在转圈、
-    一条已完成」是最容易让人误判的。标题统一改写成「单机保活窗口暂停」。
-
-    await_stop=True 表示这一轮刚下发停机指令、实例还没停稳：事件保持 running，
-    目标状态改成 Stopped，由确认器看到「已确认 Stopped」之后才收尾。就地写
-    「已暂停」是假结论 —— 用户点开只能看到「已下发指令」，然后什么都没有。
-    """
-    repo.clear_flag(f"keepalive_tries:{server_id}")
-    paused = repo.pending_event(server_id, "keepalive_stop")
-    if paused is not None:
-        # 确认器已经把这条转成「等停机」了：只补过程，收尾交给确认器
-        for text in steps:
-            repo.add_event_progress(int(paused["id"]), text)
-        return
-    event = repo.pending_event(server_id, "keepalive")
-    head = f"已离开运行窗口{_window_bracket(window_text)}，窗口外不再自动拉起"
-    if event is not None:
-        eid = int(event["id"])
-        repo.update_event(eid, title=messages.ev("单机保活窗口暂停", messages.obj_server(label)), level="info")
-        if await_stop:
-            repo.update_event(eid, kind="keepalive_pause", detail="等待停机到位")
-        repo.add_event_progress(eid, head)
-        for text in steps:
-            repo.add_event_progress(eid, text)
-        if await_stop:
-            repo.retarget_event(eid, "Stopped", "keepalive_stop")
-            return
-        repo.finish_event(eid, "done", detail=summary)
-        return
-    title = messages.ev("单机保活窗口暂停", messages.obj_server(label))
-    if await_stop:
-        eid = repo.add_event(
-            "keepalive_pause",
-            title,
-            "等待停机到位",
-            server_id=server_id,
-            status="running",
-            pending_status="Stopped",
-            pending_kind="keepalive_stop",
-        )
-        repo.add_event_progress(eid, head)
-        for text in steps:
-            repo.add_event_progress(eid, text)
-        return
-    _keepalive_one_shot(
-        server_id,
-        "keepalive_pause",
-        title,
-        summary,
-        [head, *steps],
-    )
-
-
-def _keepalive_pause_progress(server_id: int, mode: str, *, issued: bool = True) -> None:
-    """把巡检这轮的停机结果补进那条「单机保活窗口暂停」事件。
-
-    确认器 5 秒一轮，可能比巡检先发现「已出窗口」：它只把事件转成「等停机」、
-    不碰实例，真正下发停机的是巡检。不回写的话，事件详情永远停在「已离开运行窗口」，
-    看不到「已下发停机指令（节省停机）」，和手动关机 / 超限停机的事件标准不一致。
-
-    issued=False 用于「实例本来就已经停着」：这轮一行指令都没发，进度里只能写
-    「已是停机状态」，写「已下发停机指令」就是编造过程 —— 用户点开事件会发现
-    根本没有这个动作。
-    """
-    event = repo.latest_server_event(server_id, ("keepalive_pause",), max_age=600)
-    if event is None:
-        return
-    label = messages.mode_label(mode) or "停机"
-    done_text = f"已暂停（{label}）"
-    # 巡检每分钟都会走到这里（机器一直停在窗口外），detail 已经写对就别再刷新
-    # finished_at —— 否则事件的完成时间会一直往后跳。
-    if str(event.get("detail") or "") == done_text and str(event.get("status")) == "done":
-        return
-    step_text = (
-        f"已下发停机指令（{label}）" if issued else f"实例已是停机状态（{label}），未重复下发指令"
-    )
-    repo.add_event_progress(int(event["id"]), step_text)
-    # 还转着就继续等确认器：停机到位才算这条事件的结果
-    if str(event.get("status")) == "running":
-        repo.update_event(int(event["id"]), detail=f"等待停机到位（{label}）")
-        return
-    repo.finish_event(int(event["id"]), "done", detail=done_text)
-
-
-def _keepalive_rest_recovered(server_id: int, mode: str) -> None:
-    """休止时段停机重试成功：给那条「单机保活停机失败」补上结论。
-
-    原来只清标记、事件永远停在「停机指令失败」——点开看不到它到底停成没有，
-    和「凡是要等外部状态的动作都要有结果」这条规则相悖。事件只收一次，
-    同一模式重复进入也不重复写（巡检每分钟都会走到休止分支）。
-    """
-    event = repo.latest_server_event(server_id, ("keepalive_rest_error",), max_age=3600)
-    if event is None:
-        return
-    label = messages.mode_label(mode) or "停机"
-    done_text = f"重试成功，已停机（{label}）"
-    if str(event.get("detail") or "") == done_text:
-        return
-    eid = int(event["id"])
-    repo.add_event_progress(eid, done_text)
-    repo.update_event(eid, detail=done_text)
-
-
-def _keepalive_rest_fail_note(server_id: int, label: str, error: str) -> int:
-    """休止时段里停机没成功：只记一条，下一轮继续重试，别每分钟刷一条。"""
-    return repo.add_event(
-        "keepalive_rest_error",
-        messages.ev("单机保活停机失败", messages.obj_server(label)),
-        f"停机指令失败：{error}",
-        level="warning",
-        server_id=server_id,
-    )
-
-
-def _keepalive_resume_note(server: dict[str, Any], window_text: str, status: str) -> int:
-    """回到运行窗口：落一条「单机保活窗口恢复中」，并在这里把开机指令发出去。
-
-    这条事件同时是后续确认的载体（pending_kind=keepalive），所以它自己就能显示
-    「已下发开机指令 → 已确认运行中 → DDNS」的完整过程。
-    kind 用 keepalive_quiet：确认器据此**不发「抢占恢复」通知** —— 到点开机不是
-    被抢占，推一条「实例疑被抢占」会把人吓一跳。
-    """
-    server_id = int(server["id"])
-    label = str(server.get("label") or f"#{server_id}")
-    # 进行中叫「窗口恢复中」，收尾后由确认器改成「窗口恢复」：事件列表里同一个
-    # 动作只有一个名字，和「单机保活窗口暂停」是同一套读法。
-    title = messages.ev("单机保活窗口恢复中", messages.obj_server(label))
-    done_title = messages.ev("单机保活窗口恢复", messages.obj_server(label))
-    head = f"已进入运行窗口{_window_bracket(window_text)}，恢复自动拉起"
-    # 这一轮开不了机（指令失败 / 还在 Stopping）：真正拉起要等下一轮巡检的
-    # 「Stopped 就拉起」，那条路本来属于抢占恢复，会推通知。留一个标记把
-    # 「这次是窗口到点」传下去，下一轮建事件时仍然走安静渠道。
-    resume_flag = f"keepalive_resume_pending:{server_id}"
-    if status == "Stopped":
-        try:
-            aliyun.start_instance(server)
-        except Exception as exc:  # noqa: BLE001
-            # 指令没发出去：不建 running 事件（没有可等的东西），下一轮巡检会按
-            # 「Stopped 就拉起」的老路重试，那条重试事件会正常计数与升级。
-            repo.set_flag(resume_flag)
-            return _keepalive_one_shot(
-                server_id,
-                "keepalive_resume",
-                messages.ev("单机保活窗口恢复失败", messages.obj_server(label)),
-                "启动指令失败，下一轮重试",
-                [head, f"启动指令失败：{_brief_exc(exc)}"],
-                level="warning",
-            )
-        repo.clear_flag(resume_flag)
-        event_id = repo.add_event(
-            "keepalive_quiet",
-            title,
-            "等待开机到位",
-            server_id=server_id,
-            status="running",
-            pending_status="Running",
-            pending_kind="keepalive",
-        )
-        repo.add_event_progress(event_id, head)
-        repo.add_event_progress(event_id, "已下发开机指令（原状态 已停机）")
-        # 这是一次新的中断（休止时段），次数从 1 开始记
-        repo.clear_flag(f"keepalive_tries:{server_id}")
-        repo.bump_flag(f"keepalive_tries:{server_id}")
-        return event_id
-    if status == "Running":
-        repo.clear_flag(resume_flag)
-        return _keepalive_one_shot(
-            server_id,
-            "keepalive_resume",
-            done_title,
-            "运行中",
-            [head, "实例已在运行，无需指令"],
-        )
-    # 还在 Stopping / Starting / Pending 等中间态：这一轮开不了机，也谈不上「恢复」，
-    # 别急着落一条已完成的「窗口恢复 / 停止中」——等它停稳后真正拉起的那一轮，
-    # 再建一条「窗口恢复中 → 窗口恢复」，同一件事只留一条完整记录。
-    # 只留标记把「这次是窗口到点」传给下一轮，让它继续走安静渠道。
-    repo.set_flag(resume_flag)
-    return 0
-
-
-# --------------------------------------------------------------------------
-# 读取异常：一条事件记录完整过程（失败时刻 → 重试次数 → 恢复时刻）
-# --------------------------------------------------------------------------
-
-# 连续失败到这个次数才升格为 error。单次读失败多半是网络抖一下，立刻标红
-# 会吓人；先给下一轮、下下一轮自愈的机会（默认间隔 60 秒，3 次≈3 分钟）。
-_READ_ERROR_ESCALATE = 3
-# 失败次数到这些里程碑时补一行进度，避免每分钟一行把进度刷爆。
-_READ_ERROR_MILESTONES = (2, 5, 10, 30, 60)
-
-
-def _hms(ts: float, tz_name: str = "Asia/Shanghai") -> str:
-    return dt.datetime.fromtimestamp(
-        ts, _timezone(tz_name or "Asia/Shanghai")
-    ).strftime("%H:%M:%S")
-
-
-def _retry_interval() -> int:
-    """事件里写的「每 N 秒重试」必须是用户实际配的巡检间隔。
-
-    以前直接用 settings.RECONCILE_INTERVAL —— 那是环境变量默认值（60），
-    用户在界面上把间隔改成 300 之后，事件还写着「每 60 秒重试」，等于给了他
-    一个错的节奏，等两分钟就以为程序卡了。
-    """
-    try:
-        return max(
-            30,
-            int(
-                repo.get_setting(
-                    "reconcile_interval", str(settings.RECONCILE_INTERVAL)
-                )
-            ),
-        )
-    except Exception:  # noqa: BLE001
-        # 脏值 / 库还没建好：退回环境默认，文案宁可不精确也不能让巡检中断
-        return settings.RECONCILE_INTERVAL
-
-
-def _brief_exc(exc: Exception | str) -> str:
-    if isinstance(exc, Exception):
-        text = aliyun.brief_error(exc)
-    else:
-        text = str(exc).strip()[:140]
-    # 上层模板已经写了「巡检失败：」，这里去掉异常自带的「CDT 流量查询失败：」
-    # 之类前缀，避免一句话里连着两个「失败」。
-    for sep in ("失败：", "失败:", "异常：", "异常:"):
-        idx = text.find(sep)
-        if 0 <= idx <= 12:
-            return text[idx + len(sep):].strip() or text
-    return text
-
-
-def _read_error(
-    *,
-    server_id: int,
-    title: str,
-    exc: Exception | str,
-    group_id: int = 0,
-    tz_name: str = "Asia/Shanghai",
-) -> None:
-    """记一次状态巡检失败：同一条进行中事件里写明失败时刻与重试节奏。
-
-    不因为「这一次」就定性成错误：第一次只建一条**进行中**事件，详情写
-    「HH:MM:SS 巡检失败（原因），每 N 秒重试，恢复后自动更新」；后续只刷新
-    概览里的最近时刻与次数，连续失败到阈值才升格为 error。恢复由
-    _read_recovered 收尾并补上恢复时刻。
-    """
-    now = int(time.time())
-    brief = _brief_exc(exc)
-    interval = _retry_interval()
-    event = repo.pending_event(server_id, "read_error")
-    key = f"read_err:{server_id}"
-    if event is None:
-        # 新的一段故障：计数从零开始。残留下的旧计数会让「第 1 次失败」
-        # 和恢复时的「连续失败 N 次」对不上。
-        repo.clear_flag(key)
-    count = repo.bump_flag(key)
-    if event is None:
-        eid = repo.add_event(
-            "warning",
-            title,
-            f"{_hms(now, tz_name)} 巡检失败：{brief}；"
-            f"每 {interval} 秒重试，恢复后自动更新",
-            level="warning",
-            group_id=group_id,
-            server_id=server_id,
-            status="running",
-            pending_kind="read_error",
-        )
-        # 时间线首条用「第 1 次失败」而不是照抄概览（概览还带了重试节奏），
-        # 这样展开后不会看到同一句话出现两遍，又能和第 2、3 次连成序列。
-        # 条目不写时刻：前端左侧已经显示每条的 ts，正文再写一遍就重复了。
-        repo.add_event_progress(eid, f"第 1 次失败：{brief}")
-        return
-
-    eid = int(event["id"])
-    repo.update_event(
-        eid,
-        # 标题一并刷新：同一台机器可能先以「成员」身份失败、下一轮变成「当班」，
-        # 归属写在标题括号里，不跟着更新就会一直显示旧身份。
-        title=title,
-        detail=(
-            f"{_hms(now, tz_name)} 仍失败（连续 {count} 次）：{brief}；"
-            f"每 {interval} 秒重试"
-        ),
-    )
-    # 升格那一次（第 _READ_ERROR_ESCALATE 次）必须留痕：它是从「抖一下」变成
-    # 「真有问题」的转折点，比前后任意一次都值得看，哪怕不在里程碑里也要记。
-    if count in _READ_ERROR_MILESTONES or count == _READ_ERROR_ESCALATE:
-        repo.add_event_progress(eid, f"第 {count} 次失败：{brief}")
-    if count >= _READ_ERROR_ESCALATE:
-        repo.update_event(eid, level="error")
-
-
-def _read_recovered(
-    *,
-    server_id: int,
-    title: str,
-    tz_name: str = "Asia/Shanghai",
-) -> None:
-    """读取恢复正常：给那条进行中的事件补上恢复时刻并收尾。
-
-    title 是收尾后的标题（如「Ali-CDT-02 状态巡检已恢复」）；本来就没在
-    失败中时直接返回，不产生任何事件。
-    """
-    key = f"read_err:{server_id}"
-    age = repo.flag_age(key)
-    if age < 0:
-        return
-    count = repo.flag_value(key)
-    repo.clear_flag(key)
-    event = repo.pending_event(server_id, "read_error")
-    if event is None:
-        return
-    eid = int(event["id"])
-    now = int(time.time())
-    minutes = max(1, int(round(age / 60)))
-    repo.add_event_progress(eid, "已恢复")
-    repo.update_event(
-        eid,
-        title=title,
-        detail=(
-            f"{_hms(now, tz_name)} 已恢复"
-            f"（此前连续失败 {count} 次，持续约 {minutes} 分钟）"
-        ),
-        # 收尾必须把级别降回来：图标颜色看 level、徽章看 status，只改 status
-        # 会留下「红色错误图标 + 绿色完成徽章」的自相矛盾。
-        level="info",
-    )
-    repo.finish_event(eid, "done")
-
-
-def _close_orphan_read_errors(monitored: set[int]) -> None:
-    """收掉「对象已不在监控里」的读取事件，避免它永远转圈。
-
-    机器被删、移出换班组、关掉保活之后，不会再有恢复回调来收尾；
-    每轮对账末尾统一处理一次。
-    """
-    for event in repo.running_pending_events("read_error"):
-        server_id = int(event.get("server_id") or 0)
-        if server_id and server_id in monitored:
-            continue
-        eid = int(event["id"])
-        # 计数跟事件同生共死。只收事件不清标记的话，机器哪天重新被纳入监控，
-        # 下一轮巡检失败会从旧值接着往上数：一上来就「连续 12 次」、立刻升红，
-        # 恢复时还会写出「连续失败 14 次，持续约 1 分钟」这种自相矛盾的话。
-        if server_id:
-            repo.clear_flag(f"read_err:{server_id}")
-        # 同 _read_recovered：收尾成「完成」就不要再留红色错误图标。
-        repo.update_event(eid, level="info")
-        repo.finish_event(
-            eid,
-            "done",
-            detail="对象已不在监控中，巡检告警自动收尾",
-        )
-
-
-def _check_traffic_warn(server: dict[str, Any]) -> None:
-    """多级流量预警：用量达到停机阈值的 traffic_warn_pct%（且尚未触发停机）时提醒一次。"""
-    try:
-        config = repo.get_settings()
-        warn_pct = float(config.get("traffic_warn_pct") or 0)
-    except (TypeError, ValueError):
-        return
-    if not (0 < warn_pct < 100):
-        return
-    used = server.get("traffic_used")
-    threshold = float(server.get("threshold_gb") or 0)
-    if used is None or threshold <= 0:
-        return
-    used_f = float(used)
-    server_id = int(server["id"])
-    cycle = _month_key(int(time.time()))
-    flag = f"traffic_warn:{server_id}:{cycle}"
-    warn_gb = threshold * warn_pct / 100.0
-    if warn_gb <= used_f < threshold:
-        if not repo.get_flag(flag):
-            repo.set_flag(flag)
-            label = str(server.get("label") or f"#{server_id}")
-            pct_now = used_f / threshold * 100.0
-            event_id = repo.add_event(
-                "traffic_warn",
-                messages.ev("流量接近阈值预警", messages.obj_server(label)),
-                f"已用 {used_f:.2f} GB / 阈值 {threshold:g} GB（{pct_now:.1f}%，预警线 {warn_pct:g}%）",
-                level="warning",
-                server_id=server_id,
-            )
-            if config.get("notify_on_warn", "1") == "1":
-                results = notify.send_all(config, messages.traffic_warn(server, warn_pct))
-                notify.note_notify(event_id, results)
-    elif used_f < threshold * max(0.0, warn_pct - 5.0) / 100.0 and repo.get_flag(flag):
-        repo.clear_flag(flag)
-
-
-def parallel_refresh(
-    servers: list[dict[str, Any]], with_traffic: bool = True
-) -> dict[int, Exception | None]:
-    """并行刷新一批服务器的实时状态与流量，返回 {server_id: 异常或 None}。
-
-    单台直接本线程调用，多台走有界线程池；每台异常相互隔离，不拖垮其余实例。
-    """
-    if not servers:
-        return {}
-    if len(servers) == 1 or settings.REFRESH_WORKERS <= 1:
-        errors: dict[int, Exception | None] = {}
-        for srv in servers:
-            sid = int(srv["id"])
-            try:
-                _refresh(srv, with_traffic=with_traffic)
-                errors[sid] = None
-            except Exception as exc:  # noqa: BLE001
-                errors[sid] = exc
-        return errors
-
-    workers = min(settings.REFRESH_WORKERS, len(servers))
-    errors = {}
-    with aliyun.reconcile_cache():
-        aliyun.prefetch_instances(servers)
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="cdt-refresh") as pool:
-            futures = [
-                (int(srv["id"]), pool.submit(_refresh, srv, with_traffic))
-                for srv in servers
-            ]
-            for sid, fut in futures:
-                try:
-                    fut.result()
-                    errors[sid] = None
-                except Exception as exc:  # noqa: BLE001
-                    errors[sid] = exc
-    return errors
-
-
-def _refresh(server: dict[str, Any], with_traffic: bool = True) -> None:
-    """读一台机器的实时状态（顺带刷流量）。
-
-    with_traffic=False 只给换班加速通道用：那段窗口里每 10 秒跑一次，流量是
-    GB 级的慢数据，差一两分钟不影响超限判断，而 CDT 是账号级接口、一台一次，
-    跟着一起提速纯属白烧。此时 traffic=None，连 traffic_checked_at 都不动，
-    「上次查流量是什么时候」不会被加速轮刷成现在。
-    """
-    if with_traffic:
-        real_traffic = aliyun.get_traffic_gb(server)
-        empty_reading = real_traffic is None
-        traffic = _resolve_empty_traffic(server) if empty_reading else float(real_traffic)
-    else:
-        empty_reading = False
-        traffic = None
-    info = aliyun.get_instance(server)
-    public_ipv6 = str(getattr(info, "public_ipv6", "") or "")
-    repo.update_server_runtime(
-        int(server["id"]),
-        traffic=traffic,
-        status=info.status,
-        stopped_mode=info.stopped_mode,
-        public_ip=info.public_ip,
-        public_ipv6=public_ipv6,
-        region_id=info.region_id,
-    )
-    # 空读数不落样本：曲线里插一个假 0 会让人以为流量掉了，实际只是没读上来。
-    if with_traffic and not empty_reading:
-        repo.add_sample(int(server["id"]), traffic, info.status)
-    if (
-        with_traffic
-        and repo.get_flag(f"traffic_empty:{int(server['id'])}")
-        and not empty_reading
-    ):
-        repo.clear_flag(f"traffic_empty:{int(server['id'])}")
-    if traffic is not None:
-        server["traffic_used"] = traffic
-    server["instance_status"] = info.status
-    server["stopped_mode"] = info.stopped_mode
-    server["public_ip"] = info.public_ip
-    server["public_ipv6"] = public_ipv6
-    if info.region_id:
-        server["region_id"] = info.region_id
-    if with_traffic and not empty_reading and traffic is not None:
-        _check_traffic_warn(server)
-
+_over_threshold = guard._over_threshold
+_used_gb = guard._used_gb
+_limit_usage = guard._limit_usage
+_STOPPED_MODES = guard._STOPPED_MODES
+_is_stopped_any_mode = guard._is_stopped_any_mode
+stop_mode_of = guard.stop_mode_of
+stop_server_by_pref = guard.stop_server_by_pref
+_all_stopped_any_mode = guard._all_stopped_any_mode
+_BILL_TZ = guard._BILL_TZ
+_month_key = guard._month_key
+_resolve_empty_traffic = guard._resolve_empty_traffic
+
+_keepalive_retry_note = keepalive._keepalive_retry_note
+_close_keepalive_event = keepalive._close_keepalive_event
+_keepalive_one_shot = keepalive._keepalive_one_shot
+_keepalive_pause_note = keepalive._keepalive_pause_note
+_keepalive_pause_progress = keepalive._keepalive_pause_progress
+_keepalive_rest_recovered = keepalive._keepalive_rest_recovered
+_keepalive_rest_fail_note = keepalive._keepalive_rest_fail_note
+_keepalive_resume_note = keepalive._keepalive_resume_note
+
+_READ_ERROR_ESCALATE = guard._READ_ERROR_ESCALATE
+_READ_ERROR_MILESTONES = guard._READ_ERROR_MILESTONES
+_hms = guard._hms
+_retry_interval = guard._retry_interval
+_brief_exc = guard._brief_exc
+_read_error = guard._read_error
+_read_recovered = guard._read_recovered
+_close_orphan_read_errors = guard._close_orphan_read_errors
+_check_traffic_warn = guard._check_traffic_warn
+parallel_refresh = guard.parallel_refresh
+_refresh = guard._refresh
 
 engine = Engine()

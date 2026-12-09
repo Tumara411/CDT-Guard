@@ -1,8 +1,15 @@
 # 架构说明
 
-本文记录 **CDT Guard（v1.3）** 的系统设计、并发与状态机约束及安全模型，便于维护者快速把握全局。
+本文记录 **CDT Guard（v1.0）** 的分层无环架构、并发与状态机约束及安全模型，便于维护者快速把握全局。
 
-## 进程模型
+## 分层无环架构与进程模型
+
+后端采用严格单向的 **4 层无环依赖（DAG，经 `scripts/test_guard_decoupling.py` AST 自动校验零循环导入）**：
+
+- **Layer 0 · 基础原语**：`db.py`、`repo.py`、`security.py`、`aliyun.py`、`owners.py`（归属互斥与只读排班计算）、`ddns.py`、`notify.py`、`messages.py`。
+- **Layer 1 · 独立官方 CDT 护盾底座（`app/guard.py`）**：零 `probe` / `dns` / `fuse` / `shift` / `balance` / `keepalive` 反向依赖；以「官方 CDT 账单 + 实例持久化锁 `servers.hold_until`」为唯一判停事实源，提供按 `server_id` 加锁的统一停机与预停机裁决入口 `request_prestop()` 及并发刷新原语 `parallel_refresh()`。
+- **Layer 2 · 平等互斥编排器**：`app/keepalive.py`（单机保活）、`app/shift.py`（联合换班）、`app/balance.py`（流量均衡）彼此零互相导入且零导入 `probe`。
+- **Layer 3 · 单向可选增强插件**：`app/probe.py`（滞后窗估算 + 动态变频，撞线仅单向递交 `guard.request_prestop()`）、`app/dns.py`（仅读 `owners`，不反向依赖 `shift`/`balance`）、`app/fuse.py`（ECS 失联自保脚本生成，心跳只读 `guard.snapshot()`）。拔掉任何插件或插件异常均不影响底座稳态运行。
 
 单容器单进程，核心由事件循环与后台守护线程协同驱动：
 
@@ -345,11 +352,11 @@ idle → starting（已下发开机、等 Running）
 
 `master.key` 丢失等于所有凭据无法解密，所以 README 里反复强调要跟 db 一起备份。
 
-## 通知、采样与失联自保（v1.3 架构收口）
+## 通知、采样与失联自保（v1.0 架构收口）
 
 - **统一通知与并发派发（`app/messages.py` + `app/notify.py`）**：文案采用「墨池 · Claude」极简编辑风，统一写入结构化 `fields`（`tone / badge / summary / body_html / body_text`），分别渲染为 Telegram HTML、Bark iOS 锁屏精简正文（紧急告警自动升级 `timeSensitive`）与 Webhook JSON；三渠道通过线程池并发派发并共享 `requests.Session` 连接池。
 - **历史采样聚合与账期预测（`app/repo.py`）**：`traffic_samples` 默认保留 90 天（近 3 个自然月账期），提供全盘 24h 去重趋势（`traffic_trend`）与单实例 5 档周期分析（`server_traffic_history`，支持 `24h / 7d / month / 30d / 90d`，输出自然日均 vs 在线实速双口径速率、在线占比、月底预测总量与过月判定，自动处理跨月清零与边界线性插值）。
-- **ECS 失联自保保险丝（`app/fuse.py`）**：独立生成兼容 Alpine Linux 与 Debian/Ubuntu 的纯 POSIX `sh` + `cron` 自保脚本；认证收敛为系统自动签发且可随时轮换的唯一只读 `fuse_token`（AES-256-GCM 加密存储，同时向后兼容旧版只读 `api_tokens` 记录），默认失联达线自动阻断非 SSH 出向，管理端恢复后自动解封。
+- **ECS 失联自保保险丝（`app/fuse.py`）**：独立生成兼容 Alpine Linux 与 Debian/Ubuntu 的纯 POSIX `sh` + `cron` 自保脚本；认证收敛为系统自动签发且可随时轮换的唯一只读 `fuse_token`（AES-256-GCM 加密存储），默认失联达线自动阻断非 SSH 出向，管理端恢复后自动解封。
 - **无痛升级与降权启动（`app/main.py`）**：容器默认直接执行 `python -m app.main`，若为 `root` 则先将 `/data` 属主修正为 `PUID:PGID`（默认 `10001:10001`）后立即降权运行；升级统一走标准 `docker compose pull && docker compose up -d`。
 
 ## 运行环境与本地调试

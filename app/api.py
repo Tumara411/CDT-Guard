@@ -16,7 +16,9 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from . import aliyun, balance, billing, ddns, dns, fuse, messages, notify, owners, probe, repo, security, settings
+from . import aliyun, balance, billing, ddns, dns, fuse, guard, keepalive, messages, notify, owners, probe, repo, security, settings
+from .keepalive import keepalive_window
+from .owners import _hhmm_to_minutes, _timezone, active_members, actual_duty
 from .shift import (
     PHASE_BREAKER,
     PHASE_ERROR,
@@ -26,13 +28,8 @@ from .shift import (
     PHASE_SETTLED,
     PHASE_SWITCHING,
     TRANSIENT_STATUS,
-    _hhmm_to_minutes,
-    _timezone,
-    active_members,
-    actual_duty,
     current_member_index,
     engine,
-    keepalive_window,
     member_span_label,
     next_switch_at,
 )
@@ -983,8 +980,8 @@ def register(app: FastAPI) -> None:
     def server_action(request: Request, server_id: int, action: str, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
         if action == "start":
-            # 人工显式开机拥有最高决策权，立即释放探针 15 分钟临时锁
-            probe.clear_probe_hold(server_id)
+            # 人工显式开机拥有最高决策权，立即释放底座预停机临时锁
+            guard.clear_hold(server_id)
         return engine.manual_action(server_id, action)
 
     @app.get("/api/v1/servers/{server_id}/samples")
@@ -1814,32 +1811,22 @@ def register(app: FastAPI) -> None:
     @app.get("/api/v1/fuse/heartbeat/{server_id}")
     def fuse_heartbeat(server_id: int, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         """供被控 ECS 定时心跳（支持只读保险丝 Token），返回官方 CDT 锚点与停机阈值。"""
-        srv = repo.get_server(server_id)
-        if srv is None:
+        snap = guard.snapshot(server_id)
+        if snap is None:
             raise HTTPException(status_code=404, detail="实例不存在")
         config = repo.get_settings()
-        official = float(srv.get("traffic_used") or 0.0)
-        estimated = official
         if config.get("probe_enabled") == "1" and (config.get("probe_url") or "").strip():
             try:
                 _, overlays = probe.overview_snapshot(repo.list_servers(), config)
-                ov = overlays.get(int(srv["id"]))
+                ov = overlays.get(int(snap["server_id"]))
                 if ov and ov.get("est_plausible"):
-                    estimated = max(official, float(ov.get("estimated_total_gb") or official))
+                    snap["estimated_total_gb"] = round(
+                        max(float(snap["official_cdt_gb"]), float(ov.get("estimated_total_gb") or 0.0)),
+                        3,
+                    )
             except Exception:  # noqa: BLE001
                 pass
-        return {
-            "ok": True,
-            "server_id": int(srv["id"]),
-            "label": str(srv.get("label") or f"#{server_id}"),
-            "instance_status": str(srv.get("instance_status") or "Unknown"),
-            "official_cdt_gb": round(official, 3),
-            "estimated_total_gb": round(estimated, 3),
-            "threshold_gb": round(float(srv.get("threshold_gb") or 0.0), 3),
-            "quota_gb": round(float(srv.get("quota_gb") or 0.0), 3),
-            "traffic_checked_at": int(srv.get("traffic_checked_at") or 0),
-            "server_time": int(time.time()),
-        }
+        return snap
 
     @app.post("/api/v1/fuse/script")
     def fuse_script(

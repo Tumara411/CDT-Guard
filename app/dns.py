@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import ddns, messages, repo
+from . import ddns, messages, owners, repo
 
 log = logging.getLogger("cdt-guard.dns")
 
@@ -170,18 +170,11 @@ def _servers() -> dict[int, dict[str, Any]]:
 
 
 def _group_runner(group_id: int, now_ts: float, servers: dict[int, dict[str, Any]]) -> dict[str, Any] | None:
-    """换班组此刻真正在跑哪台。
-
-    故障转移、人工换班都会让「实际当班」不同于时钟排出来的那台，统一交给
-    shift.actual_duty 判定 —— 以前这里只认 failover，手动换完班域名框还挂在
-    已经停机的那台机器卡片上（用户截图里的现象）。
-    """
-    from . import shift  # 延迟导入：shift 反过来要用本模块，顶层导入会成环
-
+    """换班组此刻真正在跑哪台（统一走 owners.actual_duty 只读判定，不反向依赖 shift）。"""
     group = repo.get_group(group_id)
     if group is None:
         return None
-    picked = shift.actual_duty(group, now_ts)
+    picked = owners.actual_duty(group, now_ts)
     if not picked:
         return None
     return servers.get(int(picked[0]["server_id"]))
@@ -504,34 +497,26 @@ _SHIFT_DNS_HOLD = 15 * 60
 
 
 def _shift_events(kind: str, target_id: int) -> list[dict[str, Any]]:
-    """这个目标身上还挂着哪些「进行中」的换班事件。"""
+    """这个目标身上还挂着哪些「进行中」的换班 / 均衡事件（只读 owners，零反向依赖）。"""
     if not target_id:
         return []
 
-    from . import balance, shift  # 延迟导入：这两个模块反过来要用本模块
-
     if kind == TARGET_BALANCE:
-        # 均衡组切换时同样要占住解析：结算那一步由 balance 自己同步并写清前因
-        return repo.running_events(int(target_id), balance.RUNNING_EVENT_KINDS)
+        return repo.running_events(int(target_id), owners.BALANCE_RUNNING_EVENT_KINDS)
 
     if kind == TARGET_GROUP:
         group_ids = [int(target_id)]
         balance_ids: list[int] = []
     elif kind == TARGET_SERVER:
-        # 这台机器自己绑的域名，换班 / 均衡时也会被一起指过去
-        group_ids = shift.groups_of_server(int(target_id))
-        balance_ids = balance.groups_of_server(int(target_id))
+        group_ids = owners.shift_groups_of_server(int(target_id))
+        balance_ids = owners.balance_groups_of_server(int(target_id))
     else:
         return []
-    # failover / shift_failover：当班超限或起不来时，事件 kind 会在转移过程中
-    # 被改写成这两个。漏掉它们，转移期间巡检会以为「没在换班」，抢在换班事件
-    # 之前单独把域名指过去，还多记一条 DNS 事件。
-    kinds = ("shift_done", "manual", "group_new", "failover", "shift_failover")
     events: list[dict[str, Any]] = []
     for group_id in group_ids:
-        events.extend(repo.running_events(group_id, kinds))
+        events.extend(repo.running_events(group_id, owners.SHIFT_RUNNING_EVENT_KINDS))
     for group_id in balance_ids:
-        events.extend(repo.running_events(group_id, balance.RUNNING_EVENT_KINDS))
+        events.extend(repo.running_events(group_id, owners.BALANCE_RUNNING_EVENT_KINDS))
     return events
 
 

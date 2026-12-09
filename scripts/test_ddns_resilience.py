@@ -31,7 +31,7 @@ os.environ["CDT_DATA_DIR"] = _TMP
 os.environ["CDT_DRY_RUN"] = "1"
 os.environ["CDT_MOCK_OP_DELAY"] = "0"
 
-from app import aliyun, db, ddns, dns, messages, notify, repo, shift  # noqa: E402
+from app import aliyun, db, ddns, dns, messages, notify, repo, guard, shift  # noqa: E402
 
 TZ = dt.timezone(dt.timedelta(hours=8))
 
@@ -84,7 +84,7 @@ class _Base(unittest.TestCase):
         _wipe()
         self.sent: list[str] = []
         self._orig_send = notify.send_all
-        self._orig_refresh = shift._refresh  # noqa: SLF001
+        self._orig_refresh = guard._refresh  # noqa: SLF001
         self._orig_sync_ddns = shift.engine._sync_ddns  # noqa: SLF001
 
         def _fake_send(config, message):  # noqa: ANN001, ARG002
@@ -95,7 +95,7 @@ class _Base(unittest.TestCase):
 
     def tearDown(self) -> None:
         notify.send_all = self._orig_send
-        shift._refresh = self._orig_refresh  # noqa: SLF001
+        guard._refresh = self._orig_refresh  # noqa: SLF001
         shift.engine._sync_ddns = self._orig_sync_ddns  # noqa: SLF001
 
 
@@ -138,7 +138,7 @@ class _DdnsFailBase(_Base):
                     public_ip="",
                 )
 
-        shift._refresh = _fake_refresh  # noqa: SLF001
+        guard._refresh = _fake_refresh  # noqa: SLF001
         # 域名同步永远失败（_sync_ddns 现在回的是 DDNSReport，不再是字符串）
         shift.engine._sync_ddns = lambda *a, **kw: dns.report(  # noqa: SLF001
             ["demo.example.com"],

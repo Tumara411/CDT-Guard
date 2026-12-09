@@ -32,7 +32,7 @@ os.environ["CDT_DATA_DIR"] = _TMP
 os.environ["CDT_DRY_RUN"] = "1"
 os.environ["CDT_MOCK_OP_DELAY"] = "0"
 
-from app import aliyun, balance, db, dns, notify, owners, repo, shift  # noqa: E402
+from app import aliyun, balance, db, dns, notify, owners, repo, guard, shift  # noqa: E402
 
 CONFIG = {
     "timezone": "Asia/Shanghai",
@@ -105,13 +105,13 @@ class _Base(unittest.TestCase):
         self.states = {self.a: "Running", self.b: "Running", self.c: "Running"}
         self.started: list[int] = []
         self.stopped: list[int] = []
-        self._orig = (shift._refresh, aliyun.start_instance, aliyun.stop_instance)  # noqa: SLF001
-        shift._refresh = self._fake_refresh  # noqa: SLF001
+        self._orig = (guard._refresh, aliyun.start_instance, aliyun.stop_instance)  # noqa: SLF001
+        guard._refresh = self._fake_refresh  # noqa: SLF001
         aliyun.start_instance = self._fake_start
         aliyun.stop_instance = self._fake_stop
 
     def tearDown(self) -> None:
-        shift._refresh, aliyun.start_instance, aliyun.stop_instance = self._orig  # noqa: SLF001
+        guard._refresh, aliyun.start_instance, aliyun.stop_instance = self._orig  # noqa: SLF001
 
     def _fake_refresh(self, server: dict, with_traffic: bool = True) -> None:  # noqa: ANN001, ARG002
         state = self.states.get(int(server["id"]), "Stopped")
@@ -517,18 +517,18 @@ class TrafficProtection(_Base):
         self._traffic(self.a, 190.0)  # 当班超限，触发换人
         self._traffic(self.b, 10.0)  # 缓存里 b 很干净，会被选中
         self._traffic(self.c, 20.0)
-        original = shift._refresh  # noqa: SLF001
+        original = guard._refresh  # noqa: SLF001
 
         def refresh(server: dict, with_traffic: bool = True) -> None:  # noqa: ANN001
             if int(server["id"]) == self.b:
                 server["traffic_used"] = 195.0  # 真读回来已经到阈值
             original(server, with_traffic)
 
-        shift._refresh = refresh  # noqa: SLF001
+        guard._refresh = refresh  # noqa: SLF001
         try:
             self._tick()
         finally:
-            shift._refresh = original  # noqa: SLF001
+            guard._refresh = original  # noqa: SLF001
         self.assertEqual(self._duty(), self.a, "接替者已超限，不许切过去")
         self.assertFalse(repo.list_events(limit=10, kind="balance_failover"))
         self.assertEqual(repo.list_events(limit=10, kind="balance_done"), [])
@@ -633,12 +633,12 @@ class DutyRecovery(_Base):
         # 已经结算的组不该再被加速通道读一次（没有指令在飞）
         self._set_status(self.a, "Stopped")
         calls = []
-        self._orig_refresh = shift._refresh  # noqa: SLF001
-        shift._refresh = lambda server, with_traffic=True: calls.append(server["id"])  # noqa: SLF001, ARG005
+        self._orig_refresh = guard._refresh  # noqa: SLF001
+        guard._refresh = lambda server, with_traffic=True: calls.append(server["id"])  # noqa: SLF001, ARG005
         try:
             balance.reconcile_awaiting(CONFIG)
         finally:
-            shift._refresh = self._orig_refresh  # noqa: SLF001
+            guard._refresh = self._orig_refresh  # noqa: SLF001
         self.assertEqual(calls, [], "空闲组不该被加速通道读状态")
 
 
@@ -1323,12 +1323,12 @@ class ManualSwitchReadsFreshTraffic(_Base):
             if with_traffic:
                 server["traffic_used"] = fresh[int(server["id"])]
 
-        orig = shift._refresh  # noqa: SLF001
-        shift._refresh = refresh  # noqa: SLF001
+        orig = guard._refresh  # noqa: SLF001
+        guard._refresh = refresh  # noqa: SLF001
         try:
             result = balance.manual_switch(self.group_id, CONFIG, "manual")
         finally:
-            shift._refresh = orig  # noqa: SLF001
+            guard._refresh = orig  # noqa: SLF001
 
         self.assertEqual(result.get("state"), "best", "按真实用量比，当班已经是最少的")
         self.assertEqual(self._duty(), self.a)

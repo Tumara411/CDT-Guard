@@ -29,7 +29,7 @@ os.environ["CDT_DATA_DIR"] = _TMP
 os.environ["CDT_DRY_RUN"] = "1"
 os.environ["CDT_MOCK_OP_DELAY"] = "0"
 
-from app import api, db, repo, shift  # noqa: E402
+from app import api, db, repo, guard, shift  # noqa: E402
 
 TZ = dt.timezone(dt.timedelta(hours=8))
 
@@ -245,8 +245,8 @@ class MonthCycle(unittest.TestCase):
             stops.append(int(server["id"]))
             status[int(server["id"])] = "Stopped"
 
-        origin = (shift._refresh, shift.aliyun.start_instance, shift.aliyun.stop_instance)  # noqa: SLF001
-        shift._refresh = _fake_refresh  # noqa: SLF001
+        origin = (guard._refresh, shift.aliyun.start_instance, shift.aliyun.stop_instance)  # noqa: SLF001
+        guard._refresh = _fake_refresh  # noqa: SLF001
         shift.aliyun.start_instance = _fake_start
         shift.aliyun.stop_instance = _fake_stop
         try:
@@ -274,7 +274,7 @@ class MonthCycle(unittest.TestCase):
             self.assertEqual(stops, [self.a], "接班确认运行后才节省停机组员 1")
         finally:
             (
-                shift._refresh,  # noqa: SLF001
+                guard._refresh,  # noqa: SLF001
                 shift.aliyun.start_instance,
                 shift.aliyun.stop_instance,
             ) = origin

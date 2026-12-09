@@ -31,7 +31,7 @@ os.environ["CDT_DATA_DIR"] = _TMP
 os.environ["CDT_DRY_RUN"] = "1"
 os.environ["CDT_MOCK_OP_DELAY"] = "0"
 
-from app import aliyun, db, notify, repo, scheduler, shift  # noqa: E402
+from app import aliyun, db, notify, repo, scheduler, guard, shift  # noqa: E402
 
 TZ = dt.timezone(dt.timedelta(hours=8))
 TABLES = (
@@ -157,7 +157,7 @@ class KeepaliveWindowEngine(unittest.TestCase):
         self.started: list[int] = []
         self.stopped: list[tuple[str, bool]] = []
         self.stop_fail = 0  # >0 时下一次停机抛错，用来验证「失败后补结果」
-        self._orig_refresh = shift._refresh  # noqa: SLF001
+        self._orig_refresh = guard._refresh  # noqa: SLF001
         self._orig_start = aliyun.start_instance
         self._orig_stop = aliyun.stop_instance
         self._orig_get = aliyun.get_instance
@@ -179,7 +179,7 @@ class KeepaliveWindowEngine(unittest.TestCase):
             self.mode = mode
             return mode
 
-        shift._refresh = _fake_refresh  # noqa: SLF001
+        guard._refresh = _fake_refresh  # noqa: SLF001
         aliyun.start_instance = _fake_start
         aliyun.stop_instance = _fake_stop
         aliyun.get_instance = lambda server: aliyun.InstanceInfo(  # noqa: ARG005
@@ -206,7 +206,7 @@ class KeepaliveWindowEngine(unittest.TestCase):
 
     def tearDown(self) -> None:
         notify.send_all = self._orig_send
-        shift._refresh = self._orig_refresh  # noqa: SLF001
+        guard._refresh = self._orig_refresh  # noqa: SLF001
         aliyun.start_instance = self._orig_start
         aliyun.stop_instance = self._orig_stop
         aliyun.get_instance = self._orig_get
