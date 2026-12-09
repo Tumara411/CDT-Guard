@@ -1432,56 +1432,79 @@ select.select:focus {
   height: 38px;
 }
 
-/* -------------------------------------------------------------- 页脚同步条与极简居中致谢 */
+/* -------------------------------------------------------------- 极简单行页脚 */
 
 .ink-footer {
-  margin-top: 36px;
-  padding-top: 16px;
+  margin-top: 28px;
+  padding: 12px 0 4px;
   border-top: 1px solid var(--line);
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
   font-size: 12px;
   color: var(--muted-soft);
 }
 
 .ink-footer-bar {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px 16px;
+  gap: 8px 16px;
 }
 
 .ink-footer-group {
   display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
+  gap: 6px;
+  min-width: 0;
 }
 
-.ink-footer-credit {
-  margin: 0;
-  padding: 6px 0 4px;
-  text-align: center;
-  font-size: 12px;
-  color: var(--muted-soft);
-  line-height: 1.6;
+.ink-footer-right {
+  flex: none;
+  gap: 8px;
 }
 
-.ink-footer-credit a {
+.ink-footer-sync {
+  padding-left: 0;
+  padding-right: 4px;
+  height: auto;
+  min-height: 24px;
+  color: var(--ink-soft);
+}
+
+.ink-footer-dot {
+  opacity: 0.45;
+  user-select: none;
+}
+
+.ink-footer-meta {
+  white-space: nowrap;
   color: var(--muted);
-  text-decoration: none;
+}
+
+.ink-footer-ver {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: var(--muted);
+  white-space: nowrap;
+  cursor: pointer;
   transition: color 140ms ease;
 }
 
-.ink-footer-credit a:hover {
+.ink-footer-ver:hover {
   color: var(--ink);
 }
 
-.ink-footer-sep {
-  margin: 0 7px;
-  opacity: 0.45;
+.ink-footer-brand {
+  color: var(--muted-soft);
+}
+
+@media (max-width: 460px) {
+  .ink-footer-brand {
+    display: none;
+  }
 }
 
 /* -------------------------------------------------------------- 响应式适配 */

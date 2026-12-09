@@ -1175,78 +1175,50 @@ export default function App() {
         <footer className="ink-footer">
           <div className="ink-footer-bar">
             <div className="ink-footer-group">
-              <button className="btn ghost sm" onClick={reconcile} disabled={reconciling}>
+              <button
+                type="button"
+                className="btn ghost sm ink-footer-sync"
+                onClick={reconcile}
+                disabled={reconciling}
+              >
                 {reconciling ? <LoaderCircle size={12} className="spin" /> : <RefreshCw size={12} />} 立即同步
               </button>
+              <span className="ink-footer-dot" aria-hidden="true">·</span>
+              <span
+                className="ink-footer-meta tnum"
+                title={
+                  overview.probe?.adaptive_reason
+                    ? `${overview.probe.adaptive_reason} · ${overview.timezone}`
+                    : `${overview.timezone}`
+                }
+              >
+                {overview.probe?.enabled && overview.probe?.adaptive_poll && overview.probe.adaptive_interval
+                  ? `动态 ${overview.probe.adaptive_interval}s`
+                  : `${settings.reconcile_interval}s`}
+              </span>
               {stale && (
                 <Badge tone="amber" dot>
-                  连不上后端，数据可能已过期
+                  连接异常
                 </Badge>
               )}
-              <span className="tnum" title={overview.probe?.adaptive_reason || undefined}>
-                {overview.probe?.enabled && overview.probe?.adaptive_poll && overview.probe.adaptive_interval
-                  ? `动态校准 ${overview.probe.adaptive_interval}s（${
-                      overview.probe.adaptive_mode === 'cruise'
-                        ? '巡航'
-                        : overview.probe.adaptive_mode === 'fast'
-                          ? '加密'
-                          : '常规'
-                    }） · ${overview.timezone}`
-                  : `同步间隔 ${settings.reconcile_interval}s${
-                      Number(settings.reconcile_offset) > 0
-                        ? `（第 ${settings.reconcile_offset}s）`
-                        : ''
-                    } · ${overview.timezone}`}
-              </span>
             </div>
-            <div className="ink-footer-group tnum">
-              {!settings.sdk_ready && <Badge tone="amber">阿里云 SDK 未就绪</Badge>}
+            <div className="ink-footer-group ink-footer-right tnum">
+              {!settings.sdk_ready && <Badge tone="amber">SDK 未就绪</Badge>}
               {settings.dry_run && <Badge tone="amber">DRY RUN</Badge>}
-              <span>v{overview.version}</span>
+              <button
+                type="button"
+                className="ink-footer-ver"
+                onClick={() => {
+                  setSettingsTab('about')
+                  goTo('settings')
+                }}
+                title="查看版本、在线升级与开源致谢"
+              >
+                <span className="ink-footer-brand">{overview.brand || 'CDT Guard'}</span>
+                <span>v{overview.version}</span>
+              </button>
             </div>
           </div>
-          <p className="ink-footer-credit">
-            <a
-              href={`https://github.com/${settings.repo || 'Tumara411/CDT-Guard'}`}
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              {overview.brand || 'CDT Guard'}
-            </a>
-            <span className="ink-footer-sep">·</span>
-            <span>
-              探针与风格源自{' '}
-              <a
-                href="https://github.com/monitor-probe/monitor"
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                Monitor
-              </a>
-            </span>
-            <span className="ink-footer-sep">·</span>
-            <span>
-              锦鲤来自{' '}
-              <a
-                href="https://github.com/stqfdyr/ascii-pond"
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                ascii-pond
-              </a>
-            </span>
-            <span className="ink-footer-sep">·</span>
-            <span>
-              幽灵来自{' '}
-              <a
-                href="https://github.com/Ethan2258/ascii-ghost"
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                ascii-ghost
-              </a>
-            </span>
-          </p>
         </footer>
       </main>
 

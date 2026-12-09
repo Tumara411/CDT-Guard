@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/banner-light.svg">
-    <img alt="CDT Guard — 面向高阶用户的阿里云 CDT 流量护盾与多机调度控制台" src="docs/banner-light.svg" width="100%">
+    <img alt="CDT Guard — 面向高阶玩家的阿里云 CDT 流量护盾与多机调度控制台" src="docs/banner-light.svg" width="100%">
   </picture>
 </p>
 
@@ -15,9 +15,9 @@
 </p>
 
 <p align="center">
-  <a href="#核心亮点">核心亮点</a> &nbsp;·&nbsp;
+  <a href="#为何选择-cdt-guard">核心优势</a> &nbsp;·&nbsp;
   <a href="#实景">实景</a> &nbsp;·&nbsp;
-  <a href="#调度机制">调度机制</a> &nbsp;·&nbsp;
+  <a href="#调度与容灾机制">调度与容灾</a> &nbsp;·&nbsp;
   <a href="#工作原理">工作原理</a> &nbsp;·&nbsp;
   <a href="#快速部署">快速部署</a> &nbsp;·&nbsp;
   <a href="#权限与运维">权限与运维</a> &nbsp;·&nbsp;
@@ -26,27 +26,27 @@
 
 ---
 
-**专为高阶阿里云 CDT 玩家打造的自托管控制台。**
+**榨干每一 GB 阿里云 CDT 免费额度，把超额扣费与控制端宕机风险压到零。**
 
-面向多账号、多流量池、抢占式与按量 ECS 集群，在单一轻量容器内完成**防超额强停护盾**、**零冲突多机编排**、**双栈 DDNS 同步**、**Monitor 探针双轨遥测**与**零特权在线热升级**。
+专为多账号、多流量池、抢占式与按量 ECS 集群的高阶 CDT 玩家打造——在单一轻量容器内完成**滞后窗双轨防超限**、**零冲突多机编排**、**双栈 DDNS 无感切流**、**ECS 失联自保保险丝**与**零特权在线热升级**。
 
 > [!NOTE]
-> 基于 [**BeacherZ/cdt-management**](https://github.com/BeacherZ/cdt-management)（MIT）深度演进，仓库已正式更名为 **CDT-Guard**（旧版 `cdt-management.db` 与加密备份自动兼容）。完整上游致谢与第三方许可见 [NOTICE.md](NOTICE.md)。
+> 基于 [**BeacherZ/cdt-management**](https://github.com/BeacherZ/cdt-management)（MIT）深度演进并独立发布为 **CDT Guard**（自动兼容旧版 `cdt-management.db` 与加密备份）。完整上游致谢与第三方许可见 [NOTICE.md](NOTICE.md)。
 
 ---
 
-## 核心亮点
+## 为何选择 CDT Guard
 
-一眼看清与常见 CDT 停机脚本、单机面板的本质差异：
+高阶玩转阿里云 CDT（200 GB / 月免费出向，超额即按 ¥0.8 / GB 或 $0.11 / GB 计费）真正棘手的从来不是「写一个定时停机脚本」，而是以下六个现实痛点：
 
-| 维度 | CDT Guard | 常见脚本 / 单机方案 |
+| 痛点 | CDT Guard 解法 | 常见脚本 / 单机方案 |
 | :--- | :--- | :--- |
-| **双轨权威护盾** | 以阿里云官方 CDT 为唯一默认判停权威，超限/熔断附带 `ForceStop=true` 防卡死；可选对接 [`monitor-probe/monitor`](https://github.com/monitor-probe/monitor) 补齐 5–15 分钟账单盲区，支持突发带宽告警与辅助预停机 | 单一 cron 轮询，账单延迟期内跑飞无感知；系统挂死时普通停机超时 |
-| **零冲突互斥编排** | **单机保活 / 联合换班 / 流量均衡**三选一互斥；严格执行 `先启新机 → 确认 Running → 同步 DDNS → 停旧机`，内置故障转移粘滞与全局熔断 | 多脚本互相拉扯启停；未确认就绪即改解析或先停旧机导致断流 |
-| **轮班双口径预测** | 保留 **90 天**历史采样并对齐自然月 1 日清零；同时计算**自然日均**（计入停机）与**在线实速**（仅 `Running`），自动输出过月健康判定 | 仅看当前已用 GB，轮班停机把日均拉偏，无法判断是否提前触顶 |
-| **三网延迟与丢包** | 接入探针后自动解锁，单实例抽屉同屏呈现 20 格双列色块条与 `↑ 延迟 / ↓ 丢包率` 镜像负轴曲线（支持 `削峰` 纵轴），停机断档如实保留 | 需在控台与外部探针间反复切换，难以对照线路波动与当班状态 |
-| **高并发低配额开销** | 有界线程池并发巡检、同 AK CDT 查询自动合并、100 台/批 ECS 预取、10 秒换班加速通道（三重刹车防刷接口）、`CF / Alidns` IPv4/IPv6 双栈自动拆根 | 串行逐台请求，多账号易触 API 限流；换班卡在慢速巡检周期内 |
-| **生产级自治运维** | 零 `docker.sock` **在线一键热升级**（SHA-256 校验 + 连续启动失败自动回滚）、跨机加密迁移（免搬 `master.key`）、分权 API Token、Prometheus `/metrics` | 手动 SSH 拉镜像、停服重建；凭据与密钥迁移繁琐易丢 |
+| **CDT 账单有 5–15 分钟延迟**<br>200 Mbps 跑满 10 分钟就能穿线扣费 | **滞后窗双轨护盾 + 按余量动态变频**：官方 CDT 为权威基线，可选叠加 [`monitor-probe/monitor`](https://github.com/monitor-probe/monitor) 保留 15 分钟在途增量、合并同账号同池多机流量、自动纠偏内网虚高；余量充裕 `300s` 巡航，逼近红线自动加密至 `30s`；撞线实时复核 + 15 分钟持久化临时锁 + `ForceStop=true` 强停 | 单一固定周期轮询，延迟期内跑飞无感知；系统高负载卡死时软关机超时继续烧钱 |
+| **控制端 VPS 突然关机 / 断网**<br>监控面板本身成了最大单点风险 | **ECS 失联自保保险丝（零第三方、零 AK/SK）**：面板一键生成纯 POSIX `sh` + `cron` 脚本（兼容 Alpine 与 Debian/Ubuntu），仅持只读 Token 每 3 分钟锚定官方 CDT；一旦 CDT Guard 失联，ECS 自主判定并默认**阻断非 SSH 出向**（或限速 / 软停机），控制端恢复上线即**自动解封自愈** | 控制端宕机后被控机裸奔；或被迫依赖第三方心跳平台，半夜只发告警无法止损 |
+| **多账号多实例轮值易断流、抢控制权**<br>脚本互相拉扯启停或 DNS 切换过早 | **三选一互斥编排 + 双栈 DDNS**：**单机保活 / 联合换班 / 流量均衡**严格互斥；切换遵循 `先启新机 → 确认 Running → 同步 CF/Alidns（A & AAAA）→ 停旧机`，内置 10 秒换班加速通道、故障转移粘滞与全局熔断 | 多个脚本冲突；未确认就绪即改解析或先停旧机导致业务中断 |
+| **轮班机器频繁停机，算不准月底余量**<br>还要在控制台与探针站间反复切换 | **90 天双口径过月预测 + 7 天三网延迟丢包**：对齐自然月 1 日清零，区分**自然日均**与**在线实速**给出过月健康判定；可选同屏查看 `1h / 6h / 24h / 7天` 三网延迟与丢包镜像曲线，直接辅助决策换班时段与线路去留 | 仅看当前已用 GB，轮班停机拉偏日均；排查晚高峰炸线需跳转外部探针 |
+| **多账号轮询易触 API 限流**<br>跨区域查询慢、配额消耗大 | **有界并发与合并采集**：同周期内按阿里云账号合并 CDT 查询、按「账号 + 地域」100 台/批预取 ECS 状态、`AcsClient` 复用，配合动态变频把空闲期调用量再降 80% | 串行逐台轮询，多实例易限流；换班卡死在慢速巡检周期里 |
+| **升级与迁移繁琐，不愿暴露宿主机权限**<br>每次更新要 SSH 重建容器、搬 `master.key` | **零 `docker.sock` 自治运维**：面板内一键在线热升级（SHA-256 校验 + 连续启动失败自动回滚 + 自定义加速前缀）；`PBKDF2 + AES-256-GCM` 跨机加密备份（免搬 `master.key`）；四渠道并发推送（含 Bark 穿透专注模式）与 Prometheus `/metrics` | 手动拉镜像停服重建；凭据与密钥分散易丢 |
 
 ---
 
@@ -78,7 +78,7 @@
         <img src="docs/screenshots/probe-latency-dark.png" alt="实时探针与三网延迟丢包" width="100%">
       </a>
       <br>
-      <sub>实时探针 · 三网延迟与丢包镜像双轴</sub>
+      <sub>实时探针 · 1h–7天 三网延迟与丢包镜像双轴</sub>
     </td>
     <td width="50%" align="center">
       <a href="docs/screenshots/traffic-history-dark.png">
@@ -110,29 +110,33 @@
 
 ---
 
-## 调度机制
+## 调度与容灾机制
 
 单台实例同一时刻仅归属一种自动化流程，所有实例均叠加最高优先级的**超限强制节省停机保护**（不限抢占式、按量付费或包年包月）：
 
 | 模块 | 适用场景 | 机制 |
 | :--- | :--- | :--- |
-| **单机保活** | 抢占式实例防回收，或按作息定时开关 | 掉线自动拉起；支持每日 24h 时段与每月日期运行窗口，窗口外自动节省停机 |
-| **联合换班** | 多账号多实例轮值，榨干共享免费池 | 支持**按时长轮换**（0.5–720h，24h 整点对齐）、**每日时刻表**与**按月排班**；先启 → DDNS → 停旧 |
+| **单机保活** | 抢占式实例防回收，或按作息定时开关 | 掉线自动拉起；支持每日 24h 时段与每月日期运行窗口，窗口外安静节省停机 |
+| **联合换班** | 多账号多实例轮值，榨干共享免费池 | 支持**按时长轮换**（0.5–720h，24h 整点对齐）、**每日时刻表**与**按月排班**；`先启 → DDNS → 停旧` |
 | **流量均衡** | 同构多机按实际消耗动态摊平额度 | 按 `1 / 3 / 6 / 12 / 24h` 整点评估，当班超出最低用量成员设定差值即无感切流 |
-| **DNS 解析** | 轮班 / 均衡切换或抢占换 IP 自动续连 | 单条 `A` / `AAAA` 记录绑定实例或编排组，支持 Cloudflare / Alidns 与多级公共后缀 |
+| **DNS 解析** | 轮班 / 均衡切换或抢占换 IP 自动续连 | 单条 `A` / `AAAA` 记录绑定实例或编排组，原生支持 Cloudflare / Alidns 与多级公共后缀 |
+| **失联保险丝** | 防止 CDT Guard 宿主机突然关机导致超额 | 零第三方依赖、零 AK/SK 落盘；失联满宽限时间默认自动**阻断非 SSH 出向**，恢复上线自动解封 |
 
 <details>
-<summary>CDT 流量池口径、锁机与探针双轨护栏</summary>
+<summary>双轨防超限、15 分钟临时锁与失联保险丝细则</summary>
 
-- **流量池口径**：直连 `cdt:ListCdtInternetTraffic`。阿里云按账号划分共享池——中国内地 `20 GB/月`、非中国内地（含中国香港）`200 GB/月`，同账号同池实例共享额度；面板按地域自动填充，亦支持自定义微调。
-- **超限锁定与恢复**：触达停机阈值后立即执行 `StopCharging`（紧急路径附带 `ForceStop=true`）并打上锁定标记；跨月流量池重置或调高阈值后自动解除并恢复调度。
-- **故障转移与全局熔断**：当班超限或连续拉起超时（次数 + 墙钟双条件）自动切换至健康备用机并粘滞本班次；全组超限或关闭转移时触发全局熔断并推送紧急告警。
-- **探针安全与合理性护栏**：`app/probe.py` 统一代理 Monitor Hub（支持免密 / 应急密码 / Cookie 与自定义 Header），所有凭据 AES-256-GCM 加密落盘，拦截云元数据 SSRF 与 DNS 重绑定；未入账增量按官方同步时间锚定，内置重启/跨月归零重锚与 `250 MB/s` 物理护栏，「探针辅助预停机」默认关闭。
+- **CDT 流量池口径**：直连 `cdt:ListCdtInternetTraffic`。阿里云按账号划分共享池——中国内地 `20 GB / 月`、非中国内地（含中国香港）`200 GB / 月`，同账号同池实例共享额度；面板按地域自动填充，支持自定义微调。
+- **滞后窗单调水位（可选）**：开启「探针辅助预停机护盾」后，官方 CDT 刷新不再洗掉近 15 分钟在途未入账增量，同账号同池多机自动累加（按节点去重）；若为内网虚高，静默 15 分钟后自动平滑回落至官方读数；撞线瞬间实时复核官方 CDT（跨月清零自动撤销停机）并写入持久化 15 分钟临时锁——单机保活不误拉起，换班/均衡组有健康备用机时自动执行无感故障转移，手动点「开机」立即解锁。
+- **按余量动态变频校准（可选）**：探针在线且全员余量充裕时拉长至 `300s` 巡航；余量进入警戒线、高速出向（预计 30 分钟内触顶）、突发带宽告警或处于临时锁期时自动加密至 `30s` 并立即唤醒校准。
+- **ECS 失联自保保险丝（可选）**：在「系统设置 → 运维」折叠卡片中一键签发只读 API Token 并生成安装命令。被控 ECS 每 3 分钟向 `/api/v1/fuse/heartbeat/{id}` 锚定最新官方读数（首次握手成功才布防，防配置失误锁机）；支持「达线熔断」与「超时即熔断」双模式、动作可选「阻断非 SSH 出向（默认，兼容 `iptables / ip6tables / nftables`）」「`tc` 限速」或「软停机」，SSH 随时可执行 `/usr/local/bin/cdt-guard-fuse.sh --status` 或 `--reset`。
+- **探针安全护栏**：`app/probe.py` 统一代理 Monitor Hub（免密 / 应急密码 5 分钟防锁退避 / Cookie / 自定义 Header），凭据 AES-256-GCM 加密落盘，拦截云元数据 SSRF 与 DNS 重绑定，内置 `250 MB/s` 物理跳变护栏。
 
 </details>
 
 > [!IMPORTANT]
-> **防超额缓冲建议**：阿里云 CDT 统计存在约 5–15 分钟延迟。建议 `200 GB` 海外池阈值设为 **`180–188 GB`**，`20 GB` 内地池设为 **`17–18 GB`**，巡检间隔 **`60 秒`**，并将面板部署在**非阿里云**或常驻管理机上。
+> **停机阈值安全垫建议**：
+> - **未开启探针预停机**：`200 GB` 海外池建议设为 **`180–188 GB`**，`20 GB` 内地池设为 **`17–18 GB`**，巡检间隔 **`60 秒`**；
+> - **已开启滞后窗双轨护盾（v1.1+）**：`200 GB` 池可安全上调至 **`192–196 GB`**，多释放约 10 GB 免费额度；同时建议在阿里云 ECS 控制台限制合理的公网出带宽峰值，并将 CDT Guard 部署在**独立常驻机**上。
 
 ---
 
@@ -144,7 +148,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/arch-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/arch-light.svg">
-    <img alt="CDT Guard 工作原理：并发采集、权威流量护盾、三选一编排、解析与可观测" src="docs/arch-light.svg" width="100%">
+    <img alt="CDT Guard 工作原理：并发采集、双轨流量护盾、三选一编排、解析与可观测" src="docs/arch-light.svg" width="100%">
   </picture>
 </p>
 
@@ -205,13 +209,13 @@ docker run -d --name cdt-guard --restart unless-stopped --init \
 
 ### 在线热升级与旧版迁移
 
-- **零 `docker.sock` 热升级**：在「**系统设置 → 关于**」中一键检查并升级 Release 轻量包（支持自定义 GitHub 加速前缀），强制校验 SHA-256 与依赖兼容性，原地优雅重启不断线；新版本若连续 2 次健康启动失败将自动回滚。
-- **从旧版 `cdt-management` 迁移**：由于镜像名已切换至 `ghcr.io/tumara411/cdt-guard:latest`，首次升级请拉取新镜像并挂载原数据目录——容器检测到 `cdt-management.db`（且 `cdt-guard.db` 不存在）时自动沿用，旧版加密备份亦可直接恢复。
+- **零 `docker.sock` 热升级**：在「**系统设置 → 关于**」中一键检查并升级 Release 轻量包（支持自定义 GitHub 加速前缀），强制校验 SHA-256 与依赖兼容性，原地优雅重启不断线；新版本若连续 2 次健康启动失败自动回滚。
+- **从旧版 `cdt-management` 迁移**：拉取 `ghcr.io/tumara411/cdt-guard:latest` 并挂载原数据目录——容器检测到 `cdt-management.db`（且 `cdt-guard.db` 不存在）时自动沿用，旧版加密备份亦可直接恢复。
 
 <details>
 <summary>可选：3 分钟部署并接入 Monitor 探针（零基础指引）</summary>
 
-Monitor 探针**完全可选**——未接入时，CDT 护盾、保活、换班、均衡、DDNS 与 90 天账期预测照常工作。如需秒级网速与三网延迟 / 丢包曲线，按以下三步部署上游 [**monitor-probe/monitor**](https://github.com/monitor-probe/monitor) 即可（面板「系统设置 → 探针」内亦内置了同款可复制指引）：
+Monitor 探针**完全可选**——未接入时，CDT 护盾、保活、换班、均衡、DDNS、失联保险丝与 90 天账期预测照常工作。如需秒级网速、滞后窗预停机与 7 天三网延迟 / 丢包曲线，按以下三步部署上游 [**monitor-probe/monitor**](https://github.com/monitor-probe/monitor) 即可（面板「系统设置 → 探针」内已内置同款指引）：
 
 1. **部署 Monitor Hub（管理端，Docker）**：
 
@@ -232,7 +236,7 @@ volumes:
   monitor-data:
 ```
 
-2. **在 ECS 安装 Agent（被控端）**：Agent 需直接运行在 Linux 宿主机（支持 `systemd` / `OpenRC`，不提供 Docker 镜像）。登录 Monitor Hub →「节点」→ 添加节点 → 复制生成的专属安装命令，以 `root` 在目标 ECS 上执行；如需三网延迟/丢包图，在 Hub 后台添加电信 / 联通 / 移动 Ping 探测任务。
+2. **在 ECS 安装 Agent（被控端）**：Agent 需直接运行在 Linux 宿主机（支持 `systemd` / `OpenRC`，不提供 Docker 镜像）。登录 Monitor Hub →「节点」→ 添加节点 → 复制专属安装命令，以 `root` 在目标 ECS 上执行；如需三网延迟/丢包图，在 Hub 后台添加电信 / 联通 / 移动 Ping 探测任务。
 3. **在 CDT Guard 中连接**：进入「**系统设置 → 探针**」，开启遥测并填入 Hub 地址，点击「**测试连接并预览匹配**」（默认按公网 IP 自动匹配，也可在「实例管理 → 编辑」中手动绑定）。若与 Monitor 同机 Docker 部署，请勿填 `127.0.0.1`，改填反代 HTTPS 域名、宿主机局域网 IP 或 `http://host.docker.internal:28080`。
 
 </details>
@@ -283,9 +287,9 @@ curl -fsSL https://raw.githubusercontent.com/Tumara411/CDT-Guard/main/install.sh
 ### 安全、备份与监控
 
 - **账号 / 安全**：修改管理员凭据；签发与吊销分权 API Token（`readonly` / `admin`，数据库仅存 SHA-256 哈希）。
-- **探针**：接入 `monitor-probe/monitor` Hub，支持一键测试连接、实例自动/手动绑定、突发带宽告警与可选辅助预停机。
+- **探针**：接入 `monitor-probe/monitor` Hub，支持一键测试连接、实例自动/手动绑定、突发带宽告警、滞后窗预停机与按余量动态变频校准。
+- **运维**：提供 Prometheus `/metrics`、免鉴权 `/api/health` 以及折叠式 **ECS 失联自保保险丝**脚本生成器（兼容 Alpine Linux 与 Debian / Ubuntu）。
 - **备份**：导出 `PBKDF2-SHA256 + AES-256-GCM` 加密 JSON 快照（含重加密凭据、探针绑定、排班与 DNS），在新机器上按 `merge` / `replace` 恢复，无需搬运 `master.key`。
-- **运维（Prometheus）**：使用 `readonly` Token 拉取 `/metrics` 接入 Grafana / Alertmanager：
 
 ```bash
 curl -H "Authorization: Bearer <your_readonly_token>" http://127.0.0.1:8282/metrics
@@ -300,6 +304,7 @@ curl -H "Authorization: Bearer <your_readonly_token>" http://127.0.0.1:8282/metr
 
 | 问题 | 说明 |
 | :--- | :--- |
+| **CDT Guard 所在服务器突然关机怎么办？** | 在「系统设置 → 运维」中为目标 ECS 启用 **ECS 失联自保保险丝**。脚本零 AK/SK 落盘，每 3 分钟自动锚定官方 CDT；一旦 CDT Guard 失联满宽限时间，ECS 自动**阻断非 SSH 出向**（或限速 / 软停机），待 CDT Guard 恢复上线后自动解封交还控制权。 |
 | **超限停机后还会扣费吗？** | 默认执行 `StopCharging`（节省停机），按量 ECS 的 CPU、内存与自带按量公网 IP 停止计费，CDT 流量冻结；仅云盘存储费及独立 EIP 保有费继续产生。 |
 | **国内服务器连不上 Telegram / GitHub？** | Telegram 可在「设置 → 通知」填入自定义反代 `API Base` 或代理；在线升级可在「设置 → 关于」填写加速前缀（如 `https://gh-proxy.com/`）。 |
 | **为何换班到点没有瞬间切换？** | 为避免断流，系统严格按「启新机并确认 `Running` → 同步 DDNS → 停旧机」顺序推进，通常有 1–2 分钟平滑交接期。 |
