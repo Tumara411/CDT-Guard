@@ -439,6 +439,7 @@ export type TrafficTrend = {
 export type ServerTrafficPoint = {
   ts: number
   used_gb: number
+  est_used_gb?: number | null
   delta_gb: number
   status: string
   active?: boolean
@@ -493,13 +494,17 @@ export type ServerTrafficSummary = {
   eta_hours: number | null
   eta_ts: number | null
   eta_state: 'reached' | 'critical' | 'warn' | 'ok' | 'idle' | 'insufficient'
+  has_probe_series?: boolean
+  max_lag_gap_gb?: number
+  effective_current_gb?: number
+  effective_threshold_used_pct?: number
   points: ServerTrafficPoint[]
   daily: ServerTrafficDaily[]
   breakdown?: ServerTrafficBreakdown
 }
 
 export type ServerSamplesResponse = {
-  items: { ts: number; used: number; status: string }[]
+  items: { ts: number; used: number; est_used?: number | null; status: string }[]
   summary: ServerTrafficSummary | null
   probe?: ServerProbe | null
 }

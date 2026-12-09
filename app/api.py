@@ -1012,8 +1012,11 @@ def register(app: FastAPI) -> None:
             range_key=rkey,
             retain_days=settings.SAMPLE_RETAIN_DAYS,
         )
-        _, overlays = probe.overview_snapshot([srv], config)
-        return {"items": items, "summary": summary, "probe": overlays.get(int(srv["id"]))}
+        all_servers = repo.list_servers()
+        _, overlays = probe.overview_snapshot(all_servers, config)
+        overlay = overlays.get(int(srv["id"]))
+        summary = probe.enrich_traffic_summary(summary, srv, overlay, now_ts=int(now_dt.timestamp()))
+        return {"items": items, "summary": summary, "probe": overlay}
 
     @app.get("/api/v1/probe/nodes")
     def probe_nodes(refresh: int = 0, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001

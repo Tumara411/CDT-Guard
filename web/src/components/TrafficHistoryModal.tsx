@@ -104,22 +104,89 @@ function readDrawerWide(): boolean {
   }
 }
 
-function smoothPath(points: { x: number; y: number }[]): string {
-  if (points.length === 0) return ''
-  if (points.length === 1) return `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`
-  let d = `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`
-  for (let i = 0; i < points.length - 1; i++) {
-    const p0 = points[Math.max(0, i - 1)]
+type Pt2 = { x: number; y: number }
+
+/** Fritsch-Carlson 单调三次样条控制点：平台期零过冲、双线差值带像素级严丝合缝 */
+function monotoneBeziers(
+  points: Pt2[],
+): { p1: Pt2; cp1: Pt2; cp2: Pt2; p2: Pt2 }[] {
+  const n = points.length
+  if (n < 2) return []
+  const dx: number[] = []
+  const slopes: number[] = []
+  for (let i = 0; i < n - 1; i++) {
+    const d = points[i + 1].x - points[i].x
+    dx.push(d)
+    slopes.push(d > 1e-6 ? (points[i + 1].y - points[i].y) / d : 0)
+  }
+  const m = new Array<number>(n).fill(0)
+  m[0] = slopes[0]
+  m[n - 1] = slopes[n - 2]
+  for (let i = 1; i < n - 1; i++) {
+    if (slopes[i - 1] * slopes[i] <= 0) {
+      m[i] = 0
+    } else {
+      m[i] = (slopes[i - 1] + slopes[i]) * 0.5
+    }
+  }
+  for (let i = 0; i < n - 1; i++) {
+    const s = slopes[i]
+    if (Math.abs(s) < 1e-9) {
+      m[i] = 0
+      m[i + 1] = 0
+    } else {
+      const a = m[i] / s
+      const b = m[i + 1] / s
+      const sq = a * a + b * b
+      if (sq > 9) {
+        const tau = 3 / Math.sqrt(sq)
+        m[i] = tau * a * s
+        m[i + 1] = tau * b * s
+      }
+    }
+  }
+  const segs: { p1: Pt2; cp1: Pt2; cp2: Pt2; p2: Pt2 }[] = []
+  for (let i = 0; i < n - 1; i++) {
     const p1 = points[i]
     const p2 = points[i + 1]
-    const p3 = points[Math.min(points.length - 1, i + 2)]
-    const cp1x = p1.x + (p2.x - p0.x) / 6
-    const cp1y = p1.y + (p2.y - p0.y) / 6
-    const cp2x = p2.x - (p3.x - p1.x) / 6
-    const cp2y = p2.y - (p3.y - p1.y) / 6
-    d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`
+    const step = dx[i] / 3
+    segs.push({
+      p1,
+      cp1: { x: p1.x + step, y: p1.y + m[i] * step },
+      cp2: { x: p2.x - step, y: p2.y - m[i + 1] * step },
+      p2,
+    })
+  }
+  return segs
+}
+
+function smoothPath(points: Pt2[]): string {
+  if (points.length === 0) return ''
+  if (points.length === 1) return `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`
+  const segs = monotoneBeziers(points)
+  let d = `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`
+  for (const s of segs) {
+    d += ` C ${s.cp1.x.toFixed(1)} ${s.cp1.y.toFixed(1)}, ${s.cp2.x.toFixed(1)} ${s.cp2.y.toFixed(1)}, ${s.p2.x.toFixed(1)} ${s.p2.y.toFixed(1)}`
   }
   return d
+}
+
+/** 构造上边界（探针估算）与下边界（官方 CDT）之间的严密滞后差值带 Path */
+function ribbonPath(topPoints: Pt2[], bottomPoints: Pt2[]): string {
+  if (topPoints.length < 2 || topPoints.length !== bottomPoints.length) return ''
+  const topSegs = monotoneBeziers(topPoints)
+  const botSegs = monotoneBeziers(bottomPoints)
+  let d = `M ${topPoints[0].x.toFixed(1)} ${topPoints[0].y.toFixed(1)}`
+  for (const s of topSegs) {
+    d += ` C ${s.cp1.x.toFixed(1)} ${s.cp1.y.toFixed(1)}, ${s.cp2.x.toFixed(1)} ${s.cp2.y.toFixed(1)}, ${s.p2.x.toFixed(1)} ${s.p2.y.toFixed(1)}`
+  }
+  const lastBot = bottomPoints[bottomPoints.length - 1]
+  d += ` L ${lastBot.x.toFixed(1)} ${lastBot.y.toFixed(1)}`
+  for (let i = botSegs.length - 1; i >= 0; i--) {
+    const s = botSegs[i]
+    d += ` C ${s.cp2.x.toFixed(1)} ${s.cp2.y.toFixed(1)}, ${s.cp1.x.toFixed(1)} ${s.cp1.y.toFixed(1)}, ${s.p1.x.toFixed(1)} ${s.p1.y.toFixed(1)}`
+  }
+  return `${d} Z`
 }
 
 function formatEtaDuration(hours: number): string {
@@ -219,25 +286,6 @@ export default function TrafficHistoryModal({
   const [calibrating, setCalibrating] = useState(false)
   const [calDone, setCalDone] = useState(false)
 
-  const handleAlignCalibration = useCallback(async () => {
-    if (calibrating) return
-    setCalibrating(true)
-    setCalDone(false)
-    try {
-      const res = await api<{ ok: boolean; probe?: ServerProbe | null }>(
-        `/api/v1/servers/${serverId}/probe-calibrate`,
-        { method: 'POST' },
-      )
-      if (res.probe) setLiveProbe(res.probe)
-      setCalDone(true)
-      window.setTimeout(() => setCalDone(false), 2200)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '对齐校准失败')
-    } finally {
-      setCalibrating(false)
-    }
-  }, [calibrating, serverId])
-
   // 会话内内存缓存 + 请求序号防竞态：切窗口/切 Tab 零闪白，后台静默更新
   const cdtCacheRef = useRef<Map<string, { data: ServerTrafficSummary; ts: number }>>(new Map())
   const probeCacheRef = useRef<Map<string, { data: ProbeHistoryResponse; ts: number }>>(new Map())
@@ -319,6 +367,27 @@ export default function TrafficHistoryModal({
     [serverId],
   )
 
+  const handleAlignCalibration = useCallback(async () => {
+    if (calibrating) return
+    setCalibrating(true)
+    setCalDone(false)
+    try {
+      const res = await api<{ ok: boolean; probe?: ServerProbe | null }>(
+        `/api/v1/servers/${serverId}/probe-calibrate`,
+        { method: 'POST' },
+      )
+      if (res.probe) setLiveProbe(res.probe)
+      cdtCacheRef.current.clear()
+      void fetchHistory(range, { force: true, silent: true })
+      setCalDone(true)
+      window.setTimeout(() => setCalDone(false), 2200)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '对齐校准失败')
+    } finally {
+      setCalibrating(false)
+    }
+  }, [calibrating, serverId, range, fetchHistory])
+
   const fetchProbeHistory = useCallback(
     async (hrs: number, opts?: { force?: boolean; silent?: boolean }) => {
       if (!hasProbe) {
@@ -396,10 +465,10 @@ export default function TrafficHistoryModal({
   const chart = useMemo(() => {
     if (!summary || summary.points.length < 2) return null
     const W = 820
-    const H = 222
+    const H = 226
     const padL = 46
     const padR = 14
-    const padT = 18
+    const padT = 22
     const padB = 26
     const innerW = W - padL - padR
     const innerH = H - padT - padB
@@ -407,11 +476,19 @@ export default function TrafficHistoryModal({
 
     const pts = summary.points
     const maxPointUsed = Math.max(...pts.map((p) => p.used_gb), 0)
+    const maxPointEst = Math.max(...pts.map((p) => p.est_used_gb ?? p.used_gb), 0)
     const projGb =
       range === 'month' && summary.projected_month_end_gb
         ? Math.min(summary.quota_gb * 1.12, summary.projected_month_end_gb)
         : 0
-    const maxY = Math.max(summary.quota_gb, summary.threshold_gb, maxPointUsed * 1.08, projGb, 1)
+    const maxY = Math.max(
+      summary.quota_gb,
+      summary.threshold_gb,
+      maxPointUsed * 1.08,
+      maxPointEst * 1.08,
+      projGb,
+      1,
+    )
     const maxDelta = Math.max(...pts.map((p) => p.delta_gb), 0.01)
 
     const yFor = (gb: number) => padT + innerH * (1 - Math.min(maxY, Math.max(0, gb)) / maxY)
@@ -430,11 +507,20 @@ export default function TrafficHistoryModal({
       : 1.0
     const actualW = innerW * elapsedFrac
 
-    const coords = pts.map((pt, idx) => ({
-      x: padL + (idx / (pts.length - 1)) * actualW,
-      y: yFor(pt.used_gb),
-      pt,
-    }))
+    const coords = pts.map((pt, idx) => {
+      const estVal =
+        pt.est_used_gb !== null && pt.est_used_gb !== undefined
+          ? Math.max(pt.used_gb, pt.est_used_gb)
+          : null
+      return {
+        x: padL + (idx / (pts.length - 1)) * actualW,
+        y: yFor(pt.used_gb),
+        estY: estVal !== null ? yFor(estVal) : null,
+        estGb: estVal,
+        gapGb: estVal !== null ? Math.max(0, estVal - pt.used_gb) : 0,
+        pt,
+      }
+    })
 
     const activeBands: { x: number; w: number }[] = []
     let bandStart: number | null = null
@@ -456,6 +542,47 @@ export default function TrafficHistoryModal({
 
     const linePath = smoothPath(coords)
     const areaPath = `${linePath} L ${coords[coords.length - 1].x.toFixed(1)} ${baseY.toFixed(1)} L ${coords[0].x.toFixed(1)} ${baseY.toFixed(1)} Z`
+
+    // 按连续有探针估算数据的区间构造「探针估算曲线」与「官方↔探针滞后差值带」
+    const probeSegments: { linePath: string; ribbonPath: string; hasGap: boolean }[] = []
+    let segStart = -1
+    const flushProbeSeg = (endExclusive: number) => {
+      if (segStart < 0 || endExclusive - segStart < 2) {
+        segStart = -1
+        return
+      }
+      const slice = coords.slice(segStart, endExclusive)
+      const topPts = slice.map((c) => ({ x: c.x, y: c.estY ?? c.y }))
+      const botPts = slice.map((c) => ({ x: c.x, y: c.y }))
+      const hasGap = slice.some((c) => c.gapGb >= 0.03)
+      probeSegments.push({
+        linePath: smoothPath(topPts),
+        ribbonPath: hasGap ? ribbonPath(topPts, botPts) : '',
+        hasGap,
+      })
+      segStart = -1
+    }
+    for (let i = 0; i < coords.length; i++) {
+      if (coords[i].estY !== null) {
+        if (segStart < 0) segStart = i
+      } else {
+        flushProbeSeg(i)
+      }
+    }
+    flushProbeSeg(coords.length)
+    const hasProbeLine = probeSegments.length > 0
+    const lastCoord = coords[coords.length - 1]
+    const tailGap =
+      lastCoord && lastCoord.estY !== null && lastCoord.gapGb >= 0.05
+        ? {
+            x: lastCoord.x,
+            yOfficial: lastCoord.y,
+            yEst: lastCoord.estY,
+            gapGb: lastCoord.gapGb,
+            estGb: lastCoord.estGb ?? lastCoord.pt.used_gb,
+          }
+        : null
+
     const thrY = yFor(summary.threshold_gb)
     const barW = Math.max(2.5, Math.min(10, actualW / pts.length - 2))
 
@@ -474,16 +601,18 @@ export default function TrafficHistoryModal({
     } | null = null
     if (showProjection && summary.projected_month_end_gb !== undefined) {
       const last = coords[coords.length - 1]
+      const startGb = last.estGb ?? last.pt.used_gb
+      const startY = last.estY ?? last.y
       const endX = padL + innerW
       const endGb = summary.projected_month_end_gb
-      const hitsThreshold = endGb >= summary.threshold_gb && summary.threshold_gb > last.pt.used_gb
+      const hitsThreshold = endGb >= summary.threshold_gb && summary.threshold_gb > startGb
       if (hitsThreshold) {
         const ratio =
-          (summary.threshold_gb - last.pt.used_gb) / Math.max(0.01, endGb - last.pt.used_gb)
+          (summary.threshold_gb - startGb) / Math.max(0.01, endGb - startGb)
         const hitX = last.x + (endX - last.x) * Math.max(0.08, Math.min(1, ratio))
         projection = {
           x1: last.x,
-          y1: last.y,
+          y1: startY,
           x2: hitX,
           y2: thrY,
           label: summary.eta_ts ? `${monthDayTimeText(summary.eta_ts).slice(0, 5)} 触达` : '预计触达',
@@ -492,7 +621,7 @@ export default function TrafficHistoryModal({
       } else {
         projection = {
           x1: last.x,
-          y1: last.y,
+          y1: startY,
           x2: endX,
           y2: yFor(endGb),
           label: `月底约 ${endGb.toFixed(0)}G`,
@@ -508,10 +637,22 @@ export default function TrafficHistoryModal({
     }))
 
     const tickIndices = [0, Math.floor((pts.length - 1) / 2), pts.length - 1]
-    const ticksX = tickIndices.map((idx) => ({
+    const rawTicksX = tickIndices.map((idx) => ({
       x: coords[idx].x,
       label: range === '24h' ? clockText(pts[idx].ts) : monthDayTimeText(pts[idx].ts).slice(0, 5),
     }))
+    const ticksX: { x: number; label: string }[] = []
+    for (let i = 0; i < rawTicksX.length; i++) {
+      const cur = rawTicksX[i]
+      // 中间刻度若与首尾日期重名（例如跨度仅 2 天时前两点都在 12-08），去重避免 X 轴重复印字
+      if (
+        i === 1 &&
+        (cur.label === rawTicksX[0].label || cur.label === rawTicksX[rawTicksX.length - 1].label)
+      ) {
+        continue
+      }
+      ticksX.push(cur)
+    }
     if (showProjection && summary.next_reset_ts) {
       ticksX.push({
         x: padL + innerW,
@@ -532,6 +673,9 @@ export default function TrafficHistoryModal({
       activeBands,
       linePath,
       areaPath,
+      probeSegments,
+      hasProbeLine,
+      tailGap,
       thrY,
       bars,
       projection,
@@ -611,6 +755,33 @@ export default function TrafficHistoryModal({
 
   const isSpinning = activeTab === 'probe' ? probeRefreshing : refreshing
   const unbilledGb = liveProbe?.unbilled_tx_gb ?? 0
+  const hasUnbilled = unbilledGb >= 0.05
+  const officialGb = summary?.current_gb ?? 0
+  const effectiveGb =
+    summary && hasUnbilled
+      ? Math.max(officialGb, liveProbe?.estimated_total_gb ?? officialGb + unbilledGb)
+      : officialGb
+  const thresholdGb = summary?.threshold_gb ?? 0
+  const officialPct = thresholdGb > 0 ? Math.min(100, (officialGb / thresholdGb) * 100) : 0
+  const effectivePct = thresholdGb > 0 ? (effectiveGb / thresholdGb) * 100 : 0
+  const unbilledBarPct = hasUnbilled
+    ? Math.max(1.4, Math.min(100 - officialPct, Math.min(100, effectivePct) - officialPct))
+    : 0
+  const pacingTone =
+    effectivePct >= 100
+      ? 'is-danger'
+      : effectivePct > (summary?.month_elapsed_pct ?? 0) + 15
+        ? 'is-warn'
+        : 'is-ok'
+  const driftAbs = Math.abs(liveProbe?.drift_pct ?? 0)
+  const driftTone =
+    liveProbe?.drift_pct === null || liveProbe?.drift_pct === undefined
+      ? ''
+      : driftAbs > 15
+        ? ' is-danger'
+        : driftAbs > 5
+          ? ' is-warn'
+          : ' is-ok'
 
   const drawer = (
     <div
@@ -809,39 +980,68 @@ export default function TrafficHistoryModal({
                       <span className="th-pacing-label">阈值已用</span>
                       <div className="th-pacing-track">
                         <div
-                          className={`th-pacing-fill ${
-                            (summary.threshold_used_pct ?? 0) >= 100
-                              ? 'is-danger'
-                              : (summary.threshold_used_pct ?? 0) >
-                                  (summary.month_elapsed_pct ?? 0) + 15
-                                ? 'is-warn'
-                                : 'is-ok'
-                          }`}
-                          style={{ width: `${Math.min(100, summary.threshold_used_pct ?? 0)}%` }}
+                          className={`th-pacing-fill ${pacingTone}${unbilledBarPct > 0 ? ' has-est' : ''}`}
+                          style={{ width: `${officialPct}%` }}
+                          title={`官方 CDT 已入账 ${officialGb.toFixed(2)} GB`}
                         />
+                        {unbilledBarPct > 0 && (
+                          <div
+                            className="th-pacing-fill-est"
+                            style={{ width: `${unbilledBarPct}%` }}
+                            title={`探针在途未入账 +${unbilledGb.toFixed(2)} GB`}
+                          />
+                        )}
                       </div>
                       <span className="th-pacing-num tnum">
-                        {summary.current_gb.toFixed(1)}
-                        {unbilledGb >= 0.05 ? (
-                          <em className="meter-est" title="探针估算未入账出向增量">
-                            {' '}
-                            +{unbilledGb.toFixed(1)}
-                          </em>
-                        ) : null}{' '}
-                        / {summary.threshold_gb.toFixed(0)} GB（
-                        {(summary.threshold_used_pct ?? 0).toFixed(0)}%）
+                        <strong className={`th-pacing-total${hasUnbilled ? ' is-est' : ''}`}>
+                          {effectiveGb.toFixed(1)}
+                        </strong>
+                        <span className="th-pacing-denom">
+                          {' '}
+                          / {summary.threshold_gb.toFixed(0)} GB
+                        </span>
+                        <span className={`th-pacing-pct ${pacingTone}`}>
+                          （{effectivePct.toFixed(0)}%）
+                        </span>
                       </span>
                     </div>
                     {liveProbe && (
-                      <div className="th-cal-row tnum">
-                        <div className="th-cal-metrics">
-                          <span>
-                            探针本月 <strong>{liveProbe.month_tx_gb.toFixed(2)} GB</strong>
-                          </span>
-                          <span className="th-cal-sep">·</span>
-                          <span>
-                            偏置{' '}
-                            <strong>
+                      <div className="th-cal-panel tnum">
+                        <div className="th-cal-grid">
+                          <div className="th-cal-item">
+                            <span className="th-cal-k">
+                              <i className="th-cal-dot is-official" />
+                              官方入账
+                            </span>
+                            <strong className="th-cal-v">{officialGb.toFixed(2)} GB</strong>
+                            <span className="th-cal-sub">
+                              占阈值 {officialPct.toFixed(1)}%
+                            </span>
+                          </div>
+                          <div className={`th-cal-item${hasUnbilled ? ' is-accent' : ''}`}>
+                            <span className="th-cal-k">
+                              <i className="th-cal-dot is-est" />
+                              探针未入账
+                            </span>
+                            <strong className={`th-cal-v${hasUnbilled ? ' is-est' : ''}`}>
+                              {hasUnbilled ? `+${unbilledGb.toFixed(2)} GB` : '0.00 GB'}
+                            </strong>
+                            <span className="th-cal-sub">
+                              {hasUnbilled
+                                ? `合并约 ${effectiveGb.toFixed(1)} GB · +${((unbilledGb / Math.max(1, thresholdGb)) * 100).toFixed(1)}%`
+                                : '已与官方对齐'}
+                            </span>
+                          </div>
+                          <div className="th-cal-item">
+                            <span className="th-cal-k">
+                              <i className="th-cal-dot is-probe" />
+                              探针本月
+                            </span>
+                            <strong className="th-cal-v">
+                              {liveProbe.month_tx_gb.toFixed(2)} GB
+                            </strong>
+                            <span className={`th-cal-bias${driftTone}`}>
+                              偏置{' '}
                               {(() => {
                                 const b = liveProbe.bias_gb ?? 0
                                 const sign = b > 0.005 ? '+' : ''
@@ -852,26 +1052,28 @@ export default function TrafficHistoryModal({
                                     : ''
                                 return `${sign}${b.toFixed(2)} GB${pct}`
                               })()}
-                            </strong>
-                          </span>
-                          <span className="th-cal-sep">·</span>
+                            </span>
+                          </div>
+                        </div>
+                        <div className="th-cal-foot">
                           <span className="th-cal-tag">
-                            {liveProbe.lag_window_hours ?? 24}h 窗 ·{' '}
+                            {liveProbe.lag_window_hours ?? 24}h 滞后窗 ·{' '}
                             {calibrationKindLabel(liveProbe.calibration_kind)}
                             {liveProbe.calibrated_at
                               ? ` ${clockText(liveProbe.calibrated_at)}`
                               : ''}
+                            {liveProbe.pool_shared ? ' · 同池合并' : ''}
                           </span>
+                          <button
+                            type="button"
+                            className={`th-cal-btn${calDone ? ' is-done' : ''}`}
+                            disabled={calibrating}
+                            title="将探针校准偏置立即对齐到当前阿里云官方读数（例如刚跑完大流量内网拷贝时）"
+                            onClick={() => void handleAlignCalibration()}
+                          >
+                            {calibrating ? '对齐中…' : calDone ? '已对齐官方' : '按官方对齐'}
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          className={`th-cal-btn${calDone ? ' is-done' : ''}`}
-                          disabled={calibrating}
-                          title="将探针校准偏置立即对齐到当前阿里云官方读数（例如刚跑完大流量内网拷贝时）"
-                          onClick={() => void handleAlignCalibration()}
-                        >
-                          {calibrating ? '对齐中…' : calDone ? '已对齐官方' : '按官方对齐'}
-                        </button>
                       </div>
                     )}
                   </div>
@@ -948,10 +1150,26 @@ export default function TrafficHistoryModal({
                         <TrendingUp size={12} />
                         {activePoint ? (
                           <span className="tnum">
-                            {monthDayTimeText(activePoint.pt.ts)} ·{' '}
-                            <b>{activePoint.pt.used_gb.toFixed(2)} GB</b>
-                            {activePoint.pt.delta_gb > 0 &&
-                              ` (+${activePoint.pt.delta_gb.toFixed(2)})`}
+                            {monthDayTimeText(activePoint.pt.ts)} · 官方{' '}
+                            <b>{activePoint.pt.used_gb.toFixed(1)}G</b>
+                            {activePoint.estGb !== null ? (
+                              activePoint.gapGb >= 0.05 ? (
+                                <>
+                                  {' · 探针 '}
+                                  <b className="th-hover-est">
+                                    {activePoint.estGb.toFixed(1)}G
+                                  </b>
+                                  <span className="th-hover-gap">
+                                    {' '}
+                                    (+{activePoint.gapGb.toFixed(1)})
+                                  </span>
+                                </>
+                              ) : (
+                                <span className="th-hover-synced"> · 已同步</span>
+                              )
+                            ) : activePoint.pt.delta_gb > 0 ? (
+                              ` (+${activePoint.pt.delta_gb.toFixed(1)})`
+                            ) : null}
                           </span>
                         ) : (
                           <span>{RANGE_TITLES[range]}</span>
@@ -962,8 +1180,13 @@ export default function TrafficHistoryModal({
                           <i className="th-band-swatch" /> 在线
                         </span>
                         <span className="ink-legend-item">
-                          <i className="ink-legend-line" /> 累计
+                          <i className="ink-legend-line" /> 官方 CDT
                         </span>
+                        {chart?.hasProbeLine && (
+                          <span className="ink-legend-item">
+                            <i className="ink-legend-line is-probe" /> 探针估算
+                          </span>
+                        )}
                         <span className="ink-legend-item">
                           <i className="ink-legend-line dashed" /> 阈值
                         </span>
@@ -985,8 +1208,12 @@ export default function TrafficHistoryModal({
                       >
                         <defs>
                           <linearGradient id="thAreaGrad" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="0%" stopColor="var(--blue)" stopOpacity="0.24" />
+                            <stop offset="0%" stopColor="var(--blue)" stopOpacity="0.22" />
                             <stop offset="100%" stopColor="var(--blue)" stopOpacity="0.02" />
+                          </linearGradient>
+                          <linearGradient id="thLagGrad" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.30" />
+                            <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.09" />
                           </linearGradient>
                         </defs>
 
@@ -1033,12 +1260,29 @@ export default function TrafficHistoryModal({
                               height={bar.h}
                               rx="1.5"
                               fill="var(--accent)"
-                              opacity={hoverIdx === idx ? 0.62 : 0.22}
+                              opacity={hoverIdx === idx ? 0.56 : 0.18}
                             />
                           ) : null,
                         )}
 
                         <path d={chart.areaPath} fill="url(#thAreaGrad)" />
+
+                        {/* 探针双轨滞后差值带（橙色夹层高度 = 当前未入账缺口）与探针估算折线 */}
+                        {chart.probeSegments.map((seg, idx) => (
+                          <g key={idx}>
+                            {seg.ribbonPath && (
+                              <path d={seg.ribbonPath} fill="url(#thLagGrad)" />
+                            )}
+                            <path
+                              d={seg.linePath}
+                              fill="none"
+                              stroke="var(--accent)"
+                              strokeWidth="2"
+                              strokeLinecap="round"
+                            />
+                          </g>
+                        ))}
+
                         <path
                           d={chart.linePath}
                           fill="none"
@@ -1046,6 +1290,50 @@ export default function TrafficHistoryModal({
                           strokeWidth="1.9"
                           strokeLinecap="round"
                         />
+
+                        {/* 当前末尾存在显著滞后差值时，标记官方与探针实时双端点 */}
+                        {chart.tailGap && !activePoint && (
+                          <g>
+                            <line
+                              x1={chart.tailGap.x}
+                              y1={chart.tailGap.yEst}
+                              x2={chart.tailGap.x}
+                              y2={chart.tailGap.yOfficial}
+                              stroke="var(--accent)"
+                              strokeWidth="1.25"
+                              strokeDasharray="2 2"
+                              opacity="0.85"
+                            />
+                            <circle
+                              cx={chart.tailGap.x}
+                              cy={chart.tailGap.yOfficial}
+                              r="2.8"
+                              fill="var(--blue)"
+                              stroke="var(--panel-solid)"
+                              strokeWidth="1.4"
+                            />
+                            <circle
+                              cx={chart.tailGap.x}
+                              cy={chart.tailGap.yEst}
+                              r="3.4"
+                              fill="var(--accent)"
+                              stroke="var(--panel-solid)"
+                              strokeWidth="1.6"
+                            />
+                            <text
+                              x={
+                                chart.projection
+                                  ? Math.max(chart.padL + 4, chart.tailGap.x - 6)
+                                  : Math.min(chart.W - chart.padR - 2, chart.tailGap.x - 6)
+                              }
+                              y={Math.max(chart.padT + 11, chart.tailGap.yEst - 7)}
+                              textAnchor="end"
+                              className="th-gap-label"
+                            >
+                              +{chart.tailGap.gapGb.toFixed(1)}G 未入账
+                            </text>
+                          </g>
+                        )}
 
                         {chart.projection && (
                           <g>
@@ -1071,9 +1359,13 @@ export default function TrafficHistoryModal({
                             />
                             <text
                               x={Math.min(chart.W - chart.padR - 2, chart.projection.x2)}
-                              y={Math.max(chart.padT + 12, chart.projection.y2 - 7)}
+                              y={
+                                chart.projection.y2 - 8 >= 11
+                                  ? chart.projection.y2 - 8
+                                  : chart.projection.y2 + 14
+                              }
                               textAnchor="end"
-                              className="th-proj-label"
+                              className={`th-proj-label${chart.projection.hitsThreshold ? ' is-warn' : ''}`}
                             >
                               {chart.projection.label}
                             </text>
@@ -1092,7 +1384,7 @@ export default function TrafficHistoryModal({
                         />
                         <text
                           x={chart.padL + 5}
-                          y={Math.max(chart.padT + 10, chart.thrY - 5)}
+                          y={chart.thrY - 7 >= 11 ? chart.thrY - 7 : chart.thrY + 13}
                           textAnchor="start"
                           className="th-thr-label"
                         >
@@ -1129,6 +1421,17 @@ export default function TrafficHistoryModal({
                               strokeDasharray="2 2"
                               opacity="0.7"
                             />
+                            {activePoint.estY !== null && activePoint.gapGb >= 0.05 && (
+                              <line
+                                x1={activePoint.x}
+                                y1={activePoint.estY}
+                                x2={activePoint.x}
+                                y2={activePoint.y}
+                                stroke="var(--accent)"
+                                strokeWidth="1.6"
+                                opacity="0.85"
+                              />
+                            )}
                             <circle
                               cx={activePoint.x}
                               cy={activePoint.y}
@@ -1137,6 +1440,16 @@ export default function TrafficHistoryModal({
                               stroke="var(--panel-solid)"
                               strokeWidth="2"
                             />
+                            {activePoint.estY !== null && (
+                              <circle
+                                cx={activePoint.x}
+                                cy={activePoint.estY}
+                                r="3.8"
+                                fill="var(--accent)"
+                                stroke="var(--panel-solid)"
+                                strokeWidth="2"
+                              />
+                            )}
                           </g>
                         )}
                       </svg>
@@ -1203,7 +1516,14 @@ export default function TrafficHistoryModal({
                                 />
                               </div>
                               <span className="th-daily-day tnum">
-                                {showLabel ? item.label : ''}
+                                {showLabel
+                                  ? range === 'month' &&
+                                    breakdown.mode === 'daily' &&
+                                    breakdown.items.length >= 8 &&
+                                    item.label.includes('-')
+                                    ? `${Number(item.label.split('-')[1])}日`
+                                    : item.label
+                                  : ''}
                               </span>
                             </div>
                           )

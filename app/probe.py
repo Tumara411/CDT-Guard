@@ -1227,6 +1227,17 @@ def align_server_calibration(
         _anchors[sid] = anchor
         _persist_calibration(sid, anchor, track, ts, force=True)
 
+    try:
+        repo.add_sample(
+            sid,
+            cdt_gb,
+            str(server.get("instance_status") or ""),
+            est_used=cdt_gb,
+            now_ts=int(ts),
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
     # 若当前官方读数未超停机阈值，手工对齐顺手解除探针预停机临时锁
     thr = float(server.get("threshold_gb") or 0.0)
     if thr <= 0 or cdt_gb < thr:
@@ -1247,13 +1258,154 @@ def align_server_calibration(
     }
 
 
+def _interp_ring_at(ring: list[tuple[float, float]] | deque[tuple[float, float]], target_ts: float) -> float | None:
+    """在单调探针采样环中线性插值指定时间戳的累计出向 GB。"""
+    if not ring:
+        return None
+    pts = list(ring)
+    if target_ts <= pts[0][0]:
+        return float(pts[0][1])
+    if target_ts >= pts[-1][0]:
+        return float(pts[-1][1])
+    prev_t, prev_v = pts[0]
+    for rt, rv in pts[1:]:
+        if rt >= target_ts:
+            span = rt - prev_t
+            if span <= 1e-6:
+                return float(rv)
+            frac = (target_ts - prev_t) / span
+            return float(prev_v + (rv - prev_v) * frac)
+        prev_t, prev_v = rt, rv
+    return float(pts[-1][1])
+
+
+def enrich_traffic_summary(
+    summary: dict[str, Any] | None,
+    server: dict[str, Any],
+    overlay: dict[str, Any] | None,
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any] | None:
+    """将 24h 持久化探针滞后窗与实时双轨估算叠加进历史走势摘要，直观展现探针 vs 官方 CDT 差异。
+
+    - 已落库的历史 `est_used_gb` 原样保留（支持 24h / 7天 / 本月 / 30天 / 90天 回溯）；
+    - 对升级前或刚跨采样间隔尚为 `None` 的近 24h 尾部点，用持久化 `ring_json` 平滑补全，
+      确保打开抽屉第一眼即可看到当下未入账的滞后差值带；
+    - 当存在显著未入账增量（>= 0.05 GB）时，同步输出 `effective_current_gb`、`max_lag_gap_gb`
+      并让月末预测从真实双轨水位起算，避免预测虚线从落后官方值向下跳崖。
+    """
+    if not summary or not overlay:
+        return summary
+
+    ts = float(now_ts if now_ts is not None else time.time())
+    sid = int(server["id"])
+    points = summary.get("points") or []
+    est_now = float(overlay.get("estimated_total_gb") or 0.0)
+    official_now = float(summary.get("current_gb") or 0.0)
+    unbilled_now = max(0.0, float(overlay.get("unbilled_tx_gb") or 0.0))
+    effective_now = max(official_now, est_now)
+    month_start_ts = int(summary.get("month_start_ts") or 0)
+
+    # 读取内存或 SQLite 中的 24h 单调出向采样环，仅用于填补当月内近 24h 缺失的 est_used_gb
+    ring_pts: list[tuple[float, float]] = []
+    with _lock:
+        track = _tx_tracks.get(sid)
+        if track and track.get("ring"):
+            ring_pts = list(track["ring"])
+    if not ring_pts:
+        try:
+            saved = repo.get_probe_calibration(sid)
+            if saved and str(saved.get("month_key") or "") == _bill_month_key(ts):
+                ring_pts = list(_parse_ring_from_db(str(saved.get("ring_json") or "[]")))
+        except Exception:  # noqa: BLE001
+            ring_pts = []
+
+    if points:
+        ring_start = float(ring_pts[0][0]) if ring_pts else 0.0
+        mono_end = float(ring_pts[-1][1]) if ring_pts else 0.0
+        lower_bound = max(float(month_start_ts), ring_start) if month_start_ts > 0 else ring_start
+
+        for idx, pt in enumerate(points):
+            pt_ts = float(pt.get("ts") or 0.0)
+            used_val = float(pt.get("used_gb") or 0.0)
+            cur_est = pt.get("est_used_gb")
+            is_last = idx == len(points) - 1
+
+            if is_last:
+                # 最后一个点始终锚定当前最新双轨估算水位，保证实时到秒
+                pt["est_used_gb"] = round(max(used_val, effective_now), 2)
+            elif cur_est is None and ring_pts and pt_ts >= lower_bound:
+                v_at = _interp_ring_at(ring_pts, pt_ts)
+                if v_at is not None:
+                    tx_after = max(0.0, mono_end - v_at)
+                    recon = max(used_val, effective_now - tx_after)
+                    pt["est_used_gb"] = round(recon, 2)
+            elif cur_est is not None:
+                pt["est_used_gb"] = round(max(used_val, float(cur_est)), 2)
+
+        # 若仅有末点有值而前一点缺失，则把前一点也锚在官方值上，避免单点孤立画不出双线分叉
+        if len(points) >= 2 and points[-1].get("est_used_gb") is not None and points[-2].get("est_used_gb") is None:
+            points[-2]["est_used_gb"] = round(float(points[-2].get("used_gb") or 0.0), 2)
+
+    has_probe_series = any(pt.get("est_used_gb") is not None for pt in points)
+    max_lag_gap = round(
+        max(
+            (
+                max(0.0, float(pt["est_used_gb"]) - float(pt.get("used_gb") or 0.0))
+                for pt in points
+                if pt.get("est_used_gb") is not None
+            ),
+            default=unbilled_now,
+        ),
+        2,
+    )
+    summary["has_probe_series"] = has_probe_series
+    summary["max_lag_gap_gb"] = max(max_lag_gap, round(unbilled_now, 2))
+    summary["effective_current_gb"] = round(effective_now, 2)
+
+    threshold_gb = float(summary.get("threshold_gb") or 0.0)
+    if threshold_gb > 0:
+        summary["effective_threshold_used_pct"] = round(min(999.0, (effective_now / threshold_gb) * 100.0), 1)
+    else:
+        summary["effective_threshold_used_pct"] = 0.0
+
+    # 当存在未入账在途流量时，让剩余额度、预测月底与触达时间同步反映双轨真实水位
+    if unbilled_now >= 0.05 and threshold_gb > 0:
+        rem = round(max(0.0, threshold_gb - effective_now), 2)
+        days_left = float(summary.get("days_left_in_month") or 0.0)
+        burn_day = float(summary.get("burn_rate_day") or 0.0)
+        burn_gbh = float(summary.get("burn_rate_gbh") or 0.0)
+        summary["remaining_gb"] = rem
+        proj_end = round(effective_now + burn_day * days_left, 1)
+        summary["projected_month_end_gb"] = proj_end
+        if effective_now >= threshold_gb:
+            summary["eta_hours"] = 0.0
+            summary["eta_ts"] = int(ts)
+            summary["eta_state"] = "reached"
+            summary["verdict"] = "reached"
+        elif burn_gbh >= 0.005:
+            raw_eta = rem / burn_gbh
+            if raw_eta <= 24.0 * 365.0:
+                summary["eta_hours"] = round(raw_eta, 1)
+                summary["eta_ts"] = int(ts + raw_eta * 3600.0)
+                summary["eta_state"] = "critical" if raw_eta <= 12.0 else ("warn" if raw_eta <= 48.0 else "ok")
+                if raw_eta < days_left * 24.0:
+                    summary["verdict"] = "will_exceed"
+                elif proj_end >= threshold_gb * 0.85:
+                    summary["verdict"] = "tight"
+                else:
+                    summary["verdict"] = "safe"
+
+    return summary
+
+
 def refresh_calibrations(
     servers: list[dict[str, Any]],
     config: dict[str, str],
     *,
     now_ts: float | None = None,
 ) -> None:
-    """后台推进全量实例（含停机中实例）的 24h 滞后窗记录与 8h 落定自动校准。"""
+    """后台推进全量实例（含停机中实例）的 24h 滞后窗记录、8h 落定自动校准与双轨历史采样。"""
     if config.get("probe_enabled") != "1":
         return
     ts = float(now_ts if now_ts is not None else time.time())
@@ -1262,10 +1414,36 @@ def refresh_calibrations(
         nodes = list(_state["nodes"])
     if not nodes:
         return
+    overlays: dict[int, dict[str, Any]] = {}
     for srv in servers:
         node, _ = match_server_node(srv, nodes, auto_match=auto_match)
         if node is not None:
-            compute_unbilled_delta(srv, node, now_ts=ts)
+            est = compute_unbilled_delta(srv, node, now_ts=ts)
+            overlays[int(srv["id"])] = {
+                "node_id": int(node["id"]),
+                "unbilled_tx_gb": float(est["unbilled_tx_gb"]),
+                "self_unbilled_tx_gb": float(est["unbilled_tx_gb"]),
+                "estimated_total_gb": float(est["estimated_total_gb"]),
+                "est_plausible": bool(est["plausible"]),
+            }
+    if not overlays:
+        return
+    _apply_pool_aggregation(servers, overlays)
+    for srv in servers:
+        sid = int(srv["id"])
+        ov = overlays.get(sid)
+        if ov is None or srv.get("traffic_used") is None:
+            continue
+        try:
+            repo.add_sample(
+                sid,
+                float(srv["traffic_used"]),
+                str(srv.get("instance_status") or ""),
+                est_used=float(ov["estimated_total_gb"]),
+                now_ts=int(ts),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("记录探针双轨采样失败（server=%s）：%s", sid, exc)
 
 
 def _apply_pool_aggregation(

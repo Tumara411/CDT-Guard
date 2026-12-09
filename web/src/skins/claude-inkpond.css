@@ -736,6 +736,11 @@ h4 {
   display: inline-block;
 }
 
+.ink-legend-line.is-probe {
+  border-top-width: 2px;
+  border-top-color: var(--accent);
+}
+
 .ink-legend-line.dashed {
   border-top-style: dashed;
   border-top-color: var(--accent);

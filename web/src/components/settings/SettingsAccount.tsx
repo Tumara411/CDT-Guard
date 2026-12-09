@@ -26,7 +26,7 @@ export default function SettingsAccount({
 }: Props) {
   const [copiedCmd, setCopiedCmd] = useState('')
   const repo = form.repo || 'Tumara411/CDT-Guard'
-  const version = form.version || '1.0.2'
+  const version = form.version || '1.0.3'
   const composeCmd = 'docker compose pull && docker compose up -d'
   const scriptCmd = `curl -fsSL https://raw.githubusercontent.com/${repo}/main/install.sh | sudo bash`
 

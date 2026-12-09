@@ -738,17 +738,39 @@ def update_server_runtime(
             )
 
 
-def add_sample(server_id: int, used: float, status: str) -> None:
-    now = int(time.time())
+def add_sample(
+    server_id: int,
+    used: float,
+    status: str,
+    *,
+    est_used: float | None = None,
+    now_ts: int | None = None,
+) -> None:
+    now = int(now_ts if now_ts is not None else time.time())
+    used_f = float(used)
+    est_val = round(max(used_f, float(est_used)), 3) if est_used is not None else None
     last = db.query_one(
-        "SELECT used, ts FROM traffic_samples WHERE server_id=? ORDER BY ts DESC LIMIT 1",
+        "SELECT used, est_used, ts FROM traffic_samples WHERE server_id=? ORDER BY ts DESC LIMIT 1",
         (server_id,),
     )
-    if last is not None and now - last["ts"] < 600 and abs(last["used"] - used) < 0.001:
-        return
+    if last is not None and now - int(last["ts"]) < 600:
+        used_changed = abs(float(last["used"]) - used_f) >= 0.001
+        if not used_changed:
+            if est_val is None:
+                return
+            prev_est = float(last["est_used"]) if last["est_used"] is not None else None
+            base_ref = prev_est if prev_est is not None else float(last["used"])
+            est_diff = abs(base_ref - est_val)
+            # 阿里云出账滞后期间探针估算持续爬升：至少间隔 120s 或单次增量 >= 0.25 GB 才补记，避免高频写盘
+            if prev_est is not None and est_diff < 0.05:
+                return
+            if prev_est is None and est_diff < 0.05:
+                return
+            if now - int(last["ts"]) < 120 and est_diff < 0.25:
+                return
     db.insert(
-        "INSERT INTO traffic_samples(server_id, ts, used, status) VALUES(?,?,?,?)",
-        (server_id, now, used, status),
+        "INSERT INTO traffic_samples(server_id, ts, used, est_used, status) VALUES(?,?,?,?,?)",
+        (server_id, now, used_f, est_val, status),
     )
 
 
@@ -769,7 +791,7 @@ def last_sample_ts(server_id: int) -> int:
 def list_samples(server_id: int, hours: int = 72) -> list[dict[str, Any]]:
     since = int(time.time()) - hours * 3600
     rows = db.query(
-        "SELECT ts, used, status FROM traffic_samples WHERE server_id=? AND ts>=? ORDER BY ts",
+        "SELECT ts, used, est_used, status FROM traffic_samples WHERE server_id=? AND ts>=? ORDER BY ts",
         (server_id, since),
     )
     return [dict(row) for row in rows]
@@ -1047,13 +1069,13 @@ def server_traffic_history(
     threshold_used_pct = round(min(999.0, (current_gb / threshold_gb) * 100.0), 1) if threshold_gb > 0 else 0.0
 
     rows = db.query(
-        "SELECT ts, used, status FROM traffic_samples WHERE server_id=? AND ts>=? ORDER BY ts ASC",
+        "SELECT ts, used, est_used, status FROM traffic_samples WHERE server_id=? AND ts>=? ORDER BY ts ASC",
         (server_id, since),
     )
     items = [dict(r) for r in rows]
 
     seed = db.query_one(
-        "SELECT ts, used, status FROM traffic_samples WHERE server_id=? AND ts<? ORDER BY ts DESC LIMIT 1",
+        "SELECT ts, used, est_used, status FROM traffic_samples WHERE server_id=? AND ts<? ORDER BY ts DESC LIMIT 1",
         (server_id, since),
     )
 
@@ -1093,6 +1115,8 @@ def server_traffic_history(
             "eta_hours": 0.0 if reached else None,
             "eta_ts": now if reached else None,
             "eta_state": "reached" if reached else "insufficient",
+            "has_probe_series": False,
+            "max_lag_gap_gb": 0.0,
             "points": [],
             "daily": [],
             "breakdown": {"mode": "daily", "unit": "GB", "avg_gb": 0.0, "peak": None, "items": []},
@@ -1109,27 +1133,37 @@ def server_traffic_history(
         seed = None
 
     prev_status = str(seed["status"] or "") if seed is not None else str(items[0]["status"] or "")
+    prev_est: float | None = None
     if seed is not None:
         t0, u0 = int(seed["ts"]), float(seed["used"] or 0.0)
         u1 = float(items[0]["used"] or 0.0)
         if first_ts >= since and first_ts > t0 and u1 >= u0:
             frac = max(0.0, min(1.0, (since - t0) / (first_ts - t0)))
             prev_used = u0 + (u1 - u0) * frac
+            if seed["est_used"] is not None:
+                e0 = max(u0, float(seed["est_used"]))
+                e1 = max(u1, float(items[0]["est_used"])) if items[0]["est_used"] is not None else e0
+                prev_est = max(prev_used, e0 + (e1 - e0) * frac) if e1 >= e0 else max(prev_used, e0)
         elif rkey == "month" and u1 < u0:
             # 本月账期视角：1 日 00:00 阿里云 CDT 清零，起点按 0 GB 计，避免把上月累计值画在月初
             prev_used = 0.0
+            prev_est = None
         else:
             prev_used = u0
+            if seed["est_used"] is not None:
+                prev_est = max(prev_used, float(seed["est_used"]))
         start_ts = since
     else:
         prev_used = float(items[0]["used"] or 0.0)
+        if items[0]["est_used"] is not None:
+            prev_est = max(prev_used, float(items[0]["est_used"]))
         start_ts = first_ts
 
     last_sample_t = int(items[-1]["ts"])
     if last_sample_t <= start_ts and len(items) < 2:
         return _empty_result()
 
-    sample_events: list[tuple[int, float, float, str]] = []
+    sample_events: list[tuple[int, float, float | None, float, str]] = []
     daily_delta: dict[str, float] = {}
     daily_peak: dict[str, float] = {}
     monthly_delta: dict[str, float] = {}
@@ -1137,12 +1171,15 @@ def server_traffic_history(
     total_delta = 0.0
     active_secs = 0.0
     baseline_used = prev_used
+    baseline_est = prev_est
     prev_t = start_ts
     prev_st_iter = prev_status
 
     for idx_i, row in enumerate(items):
         ts_val = int(row["ts"])
         used_val = float(row["used"] or 0.0)
+        est_raw = row.get("est_used")
+        est_val = max(used_val, float(est_raw)) if est_raw is not None else None
         st_val = str(row["status"] or "")
         if idx_i == 0 and seed is None:
             seg = 0.0
@@ -1167,7 +1204,7 @@ def server_traffic_history(
             h2 = (dt.datetime.fromtimestamp(ts_val, tz=tz).hour // 2) * 2
             hourly2_delta[h2] = hourly2_delta.get(h2, 0.0) + seg
 
-        sample_events.append((ts_val, used_val, seg, st_val))
+        sample_events.append((ts_val, used_val, est_val, seg, st_val))
         prev_used = used_val
         prev_t = ts_val
         if st_val:
@@ -1181,6 +1218,7 @@ def server_traffic_history(
     step = effective_span / (buckets - 1)
 
     cur_used = baseline_used
+    cur_est = baseline_est
     cur_status = prev_status
     ev_idx = 0
     n_ev = len(sample_events)
@@ -1190,8 +1228,15 @@ def server_traffic_history(
         edge = int(start_ts + b * step) if b < buckets - 1 else now
         bucket_delta = 0.0
         while ev_idx < n_ev and sample_events[ev_idx][0] <= edge:
-            _, u_val, seg_val, st_val = sample_events[ev_idx]
+            _, u_val, e_val, seg_val, st_val = sample_events[ev_idx]
+            if u_val < cur_used - 1.0 and e_val is None:
+                # 跨月清零且无新探针采样：不把上月高估算带进新月
+                cur_est = None
             cur_used = u_val
+            if e_val is not None:
+                cur_est = max(cur_used, e_val)
+            elif cur_est is not None:
+                cur_est = max(cur_used, cur_est)
             if st_val:
                 cur_status = st_val
             bucket_delta += seg_val
@@ -1200,6 +1245,7 @@ def server_traffic_history(
             {
                 "ts": edge,
                 "used_gb": round(cur_used, 2),
+                "est_used_gb": round(cur_est, 2) if cur_est is not None else None,
                 "delta_gb": round(bucket_delta, 3),
                 "status": cur_status,
                 "active": cur_status == "Running",
@@ -1318,6 +1364,12 @@ def server_traffic_history(
         eta_state = "idle"
         verdict = "safe"
 
+    has_probe_series = any(p["est_used_gb"] is not None for p in series)
+    max_lag_gap_gb = round(
+        max(((p["est_used_gb"] - p["used_gb"]) for p in series if p["est_used_gb"] is not None), default=0.0),
+        2,
+    )
+
     return {
         "server_id": server_id,
         "range": rkey,
@@ -1345,6 +1397,8 @@ def server_traffic_history(
         "eta_hours": eta_hours,
         "eta_ts": eta_ts,
         "eta_state": eta_state,
+        "has_probe_series": has_probe_series,
+        "max_lag_gap_gb": max_lag_gap_gb,
         "points": series,
         "daily": daily_list,
         "breakdown": {

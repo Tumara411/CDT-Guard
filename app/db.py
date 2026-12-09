@@ -279,6 +279,7 @@ CREATE TABLE IF NOT EXISTS traffic_samples (
     server_id  INTEGER NOT NULL,
     ts         INTEGER NOT NULL DEFAULT 0,
     used       REAL    NOT NULL DEFAULT 0,
+    est_used   REAL,
     status     TEXT    NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_samples_server_ts ON traffic_samples(server_id, ts DESC);
@@ -491,6 +492,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
         },
         "flags": {
             "value": "INTEGER NOT NULL DEFAULT 0",
+        },
+        "traffic_samples": {
+            "est_used": "REAL",
         },
     }
     for table, columns in additions.items():

@@ -1140,6 +1140,89 @@ class TestProbeIntegration(unittest.TestCase):
         ):
             self.assertIn(marker, script, f"保险丝脚本缺少加固项：{marker}")
 
+    def test_15_dual_track_samples_lag_ribbon_and_ring_reconstruction(self) -> None:
+        """验证双轨历史采样（traffic_samples.est_used）、升级后 24h 环回填以及接口对齐行为。"""
+        now_ts = int(time.time())
+        t_start = now_ts - 18 * 3600
+        srv = _add_server(
+            label="HK-CDT-1",
+            ip="47.242.53.119",
+            instance_id="i-hk-chart-1",
+            used_gb=23.1,
+            quota_gb=200.0,
+            threshold_gb=190.0,
+            status="Running",
+            checked_at=now_ts,
+        )
+        sid = int(srv["id"])
+
+        # 1) 模拟老版本升级前落库的纯官方采样（est_used=NULL）：官方在 23.1 GB 滞后停滞 6 小时
+        repo.add_sample(sid, 12.0, "Running", now_ts=t_start)
+        repo.add_sample(sid, 18.5, "Running", now_ts=now_ts - 10 * 3600)
+        repo.add_sample(sid, 23.1, "Running", now_ts=now_ts - 6 * 3600)
+        repo.add_sample(sid, 23.1, "Running", now_ts=now_ts - 3 * 3600)
+        repo.add_sample(sid, 23.1, "Running", now_ts=now_ts - 1200)
+
+        # 2) 验证 add_sample 在官方不动但探针爬升时按节流策略落盘 est_used
+        repo.add_sample(sid, 23.1, "Running", est_used=25.0, now_ts=now_ts - 900)
+        # 间隔 < 120s 且增幅 < 0.25 GB 应被节流跳过
+        repo.add_sample(sid, 23.1, "Running", est_used=25.1, now_ts=now_ts - 850)
+        # 增幅 >= 0.25 GB 应立即记录
+        repo.add_sample(sid, 23.1, "Running", est_used=26.5, now_ts=now_ts - 840)
+        raw_samples = repo.list_samples(sid, hours=24)
+        est_recorded = [r["est_used"] for r in raw_samples if r.get("est_used") is not None]
+        self.assertEqual(len(est_recorded), 2)
+        self.assertAlmostEqual(est_recorded[0], 25.0, places=2)
+        self.assertAlmostEqual(est_recorded[1], 26.5, places=2)
+
+        # 3) 注入探针快照并推进 24h 校准环，让探针累计多跑 +7.4 GB -> 30.5 GB（官方仍 23.1 GB）
+        repo.set_settings({"probe_enabled": "1", "probe_url": "https://monitor.example.com", "probe_auto_match": "1"})
+        probe.reset_runtime_state(clear_db=True)
+        probe.inject_snapshot(
+            [_sample_node(1, "香港 CDT 1", "47.242.53.119", month_tx_gb=22.34, tx_bps=1_200_000)],
+            now_ts=float(now_ts - 3 * 3600),
+        )
+        probe.refresh_calibrations([srv], repo.get_settings(), now_ts=float(now_ts - 3 * 3600))
+        probe.inject_snapshot(
+            [_sample_node(1, "香港 CDT 1", "47.242.53.119", month_tx_gb=26.04, tx_bps=1_200_000)],
+            now_ts=float(now_ts - 90 * 60),
+        )
+        probe.refresh_calibrations([srv], repo.get_settings(), now_ts=float(now_ts - 90 * 60))
+        probe.inject_snapshot(
+            [_sample_node(1, "香港 CDT 1", "47.242.53.119", month_tx_gb=29.74, tx_bps=1_200_000)],
+            now_ts=float(now_ts),
+        )
+        probe.refresh_calibrations([srv], repo.get_settings(), now_ts=float(now_ts))
+
+        # 4) 调用 GET /api/v1/servers/{id}/samples?range=24h 验证返回双轨折线与未入账差值带
+        client = TestClient(main.app)
+        self.assertEqual(
+            client.post("/api/v1/auth/login", json={"username": "admin", "password": "AdminPass12345"}).status_code,
+            200,
+        )
+        hdrs = {"X-CDT-CSRF": client.cookies.get("cdt_mgmt_csrf", "")}
+        res = client.get(f"/api/v1/servers/{sid}/samples?range=24h")
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.json()
+        summary = body["summary"]
+        self.assertTrue(summary["has_probe_series"])
+        self.assertAlmostEqual(summary["current_gb"], 23.1, places=1)
+        self.assertAlmostEqual(summary["effective_current_gb"], 30.5, places=1)
+        self.assertGreaterEqual(summary["max_lag_gap_gb"], 7.3)
+        last_pt = summary["points"][-1]
+        self.assertAlmostEqual(last_pt["used_gb"], 23.1, places=1)
+        self.assertAlmostEqual(last_pt["est_used_gb"], 30.5, places=1)
+        # 确保有多个中间点也拿到 est_used_gb（保证能画出平滑双线与差值带）
+        est_pts = [p for p in summary["points"] if p.get("est_used_gb") is not None]
+        self.assertGreaterEqual(len(est_pts), 3)
+
+        # 5) 点击「按官方对齐」后再次拉取 samples，末点探针估算立刻回贴至官方 23.1 GB
+        cal = client.post(f"/api/v1/servers/{sid}/probe-calibrate", headers=hdrs)
+        self.assertEqual(cal.status_code, 200, cal.text)
+        res_after = client.get(f"/api/v1/servers/{sid}/samples?range=24h").json()
+        self.assertAlmostEqual(res_after["summary"]["effective_current_gb"], 23.1, places=1)
+        self.assertAlmostEqual(res_after["summary"]["points"][-1]["est_used_gb"], 23.1, places=1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

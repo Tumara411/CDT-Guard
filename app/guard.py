@@ -402,7 +402,18 @@ def _refresh(server: dict[str, Any], with_traffic: bool = True) -> None:
         region_id=info.region_id,
     )
     if with_traffic and not empty_reading:
-        repo.add_sample(int(server["id"]), traffic, info.status)
+        est_used: float | None = None
+        try:
+            if repo.get_settings().get("probe_enabled") == "1":
+                cal = repo.get_probe_calibration(int(server["id"]))
+                if cal is not None:
+                    now_i = int(time.time())
+                    saved_cdt = float(cal.get("last_cdt_gb") or 0.0)
+                    if str(cal.get("month_key") or "") == _month_key(now_i) and float(traffic) >= saved_cdt - 1.0:
+                        est_used = max(float(traffic), float(cal.get("watermark_gb") or 0.0))
+        except Exception:  # noqa: BLE001
+            est_used = None
+        repo.add_sample(int(server["id"]), traffic, info.status, est_used=est_used)
     if (
         with_traffic
         and repo.get_flag(f"traffic_empty:{int(server['id'])}")
