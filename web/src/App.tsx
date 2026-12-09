@@ -898,7 +898,7 @@ export default function App() {
           onClick={() => goTo('dashboard')}
         >
           <div className="brand-mark">
-            <svg width="24" height="24" viewBox="0 0 28 28" aria-hidden="true">
+            <svg width="19" height="19" viewBox="0 0 28 28" aria-hidden="true">
               <rect x="2" y="11" width="4" height="4" rx="1" fill="currentColor" opacity="0.45" />
               <rect x="7" y="7" width="4" height="4" rx="1" fill="currentColor" opacity="0.72" />
               <rect x="7" y="12" width="4" height="4" rx="1" fill="currentColor" opacity="0.88" />
@@ -915,6 +915,8 @@ export default function App() {
             <strong>{overview.brand}</strong>
           </div>
         </button>
+
+        <span className="brand-divider" aria-hidden="true" />
 
         <nav className="nav-list" aria-label="主视图">
           <div className="nav-group">

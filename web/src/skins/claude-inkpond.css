@@ -60,11 +60,12 @@
   --violet: #8a74b0;
   --violet-soft: rgba(138, 116, 176, 0.12);
 
-  /* 圆角（与 Inkpond --radius: 0.75rem 对齐） */
+  /* 圆角（同心阶梯：弹窗 18 / 页卡 16 / 分区卡 12 / 嵌套子卡与控件 8 / 小徽标 6） */
   --radius-xl: 18px;
   --radius-lg: 16px;
-  --radius-md: 10px;
+  --radius-md: 12px;
   --radius-sm: 8px;
+  --radius-xs: 6px;
 
   /* 轻描淡写阴影：靠纸面色阶与细边建立层次，不靠大黑影 */
   --shadow-1: 0 1px 2px rgba(38, 37, 35, 0.045);
@@ -131,7 +132,6 @@ body::after {
 body {
   background: var(--bg);
   color: var(--ink);
-  transition: background-color 0.28s ease, color 0.28s ease;
 }
 
 .tnum {
@@ -167,13 +167,13 @@ h4 {
   flex-direction: row;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 8px;
-  padding: 10px max(16px, calc((100% - 1320px) / 2 + 24px));
+  gap: 6px;
+  padding: 11px max(24px, calc((100% - 1320px) / 2 + 24px));
   border-right: 0;
   border-bottom: 1px solid var(--line);
   background: color-mix(in srgb, var(--bg) 86%, transparent);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(14px) saturate(1.2);
+  -webkit-backdrop-filter: blur(14px) saturate(1.2);
 }
 
 .sidebar::after {
@@ -181,36 +181,62 @@ h4 {
 }
 
 .sidebar .brand {
-  margin: 0 8px 0 0;
-  padding: 4px 8px 4px 4px;
+  position: relative;
+  margin: 0;
+  padding: 0;
   gap: 9px;
   flex-shrink: 0;
   border-radius: 10px;
 }
 
+.sidebar .brand::before {
+  content: '';
+  position: absolute;
+  inset: -5px -9px;
+  border-radius: 11px;
+  background: transparent;
+  transition: background 150ms ease;
+  pointer-events: none;
+  z-index: -1;
+}
+
 .sidebar .brand:hover {
+  background: transparent;
+}
+
+.sidebar .brand:hover::before {
   background: var(--panel-inset);
 }
 
 .brand-mark {
   width: 28px;
   height: 28px;
-  border-radius: 8px;
-  background: transparent;
-  box-shadow: none;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--panel-solid);
+  box-shadow: var(--shadow-1);
   color: var(--ink);
 }
 
 :root[data-theme='dark'] .brand-mark {
-  background: transparent;
-  box-shadow: none;
+  background: var(--panel-soft);
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-1);
 }
 
 .brand-text strong {
   font-size: 15px;
-  font-weight: 600;
-  letter-spacing: -0.02em;
+  font-weight: 620;
+  letter-spacing: -0.022em;
   color: var(--ink);
+}
+
+.brand-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--line);
+  margin: 0 8px 0 12px;
+  flex-shrink: 0;
 }
 
 /* 顶栏中间导航：清爽横向分组药丸 */
@@ -332,6 +358,7 @@ h4 {
 .sidebar-foot {
   margin-top: 0;
   margin-left: auto;
+  margin-right: -8px;
   padding-top: 0;
   border-top: 0;
   flex-direction: row;
@@ -424,7 +451,7 @@ h4 {
   gap: 9px;
   width: 100%;
   padding: 8px 10px;
-  border-radius: 9px;
+  border-radius: var(--radius-sm);
   border: 1px solid transparent;
   background: transparent;
   color: var(--ink-soft);
@@ -1093,7 +1120,7 @@ select.select:focus {
 /* -------------------------------------------------------------- 按钮（克制陶土橙主按钮 + 暖纸次按钮） */
 
 .btn {
-  border-radius: var(--radius-md);
+  border-radius: 10px;
   border-color: var(--line-strong);
   background: var(--panel-solid);
   color: var(--ink);
@@ -1463,8 +1490,12 @@ select.select:focus {
 
   .sidebar .brand {
     margin: 0;
-    padding: 2px 4px;
-    gap: 7px;
+    padding: 0;
+    gap: 8px;
+  }
+
+  .brand-divider {
+    display: none;
   }
 
   .sidebar .brand-text {
@@ -1491,6 +1522,7 @@ select.select:focus {
   .sidebar-foot {
     gap: 2px;
     padding-left: 0;
+    margin-right: 0;
   }
 
   .sidebar-foot .nav-item {
