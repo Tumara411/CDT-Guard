@@ -752,7 +752,7 @@ def _persist_calibration(sid: int, anchor: dict[str, Any], track: dict[str, Any]
                 "bias_gb": round(float(anchor.get("bias_gb") or 0.0), 4),
                 "last_cdt_gb": round(float(anchor.get("cdt_gb") or 0.0), 4),
                 "last_cdt_change_ts": int(anchor.get("last_cdt_change_ts") or ts),
-                "last_tx_gb": round(float(track.get("last_raw_tx") or 0.0) / GIB, 4),
+                "last_tx_gb": float(track.get("last_raw_tx") or 0.0) / GIB,
                 "last_tx_active_ts": int(anchor.get("last_tx_active_ts") or ts),
                 "watermark_gb": round(float(anchor.get("watermark_gb") or 0.0), 4),
                 "calibrated_at": int(anchor.get("calibrated_at") or ts),
@@ -857,7 +857,9 @@ def _advance_tx_track(
 
     raw_step = cur_tx - float(track["last_raw_tx"])
     elapsed = max(1.0, ts - float(track["last_ts"]))
-    if raw_step < 0:
+    # 容忍 <= 0.01 GiB（~10 MB）的浮点舍入/旧库精度或接口轻微抖动，
+    # 只有明显回落才判定为网卡计数器归零，避免容器重启瞬间因几十 KB 舍入误差误触发 reset 洗掉水位。
+    if raw_step < -0.01 * GIB:
         # 计数器归零（重启网卡 / 跨月重置）：安全重锚，不产生负数或尖峰
         ring = deque(maxlen=1500)
         ring.append((ts, float(track["mono_gb"])))
@@ -865,6 +867,8 @@ def _advance_tx_track(
         track["last_ts"] = ts
         track["ring"] = ring
         return "reset", 0.0, track
+    if raw_step < 0:
+        raw_step = 0.0
 
     step_gb = raw_step / GIB
     max_plausible_gb = max(5.0, elapsed * 0.25)
@@ -943,9 +947,11 @@ def _restore_persisted_state(
     mono_gb = float(ring[-1][1]) if ring else max(0.0, saved_tx_gb)
     if not ring:
         ring.append((saved_ts, mono_gb))
+    # 兼容旧版 4 位小数落盘导致的几十 KB 向上舍入：恢复基线绝不高于当前真实 cur_tx
+    restored_raw_tx = min(float(cur_tx), saved_tx_gb * GIB)
     track: dict[str, Any] = {
         "node_id": nid,
-        "last_raw_tx": saved_tx_gb * GIB,
+        "last_raw_tx": restored_raw_tx,
         "last_ts": saved_ts,
         "mono_gb": mono_gb,
         "ring": ring,

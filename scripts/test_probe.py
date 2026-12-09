@@ -1223,6 +1223,78 @@ class TestProbeIntegration(unittest.TestCase):
         self.assertAlmostEqual(res_after["summary"]["effective_current_gb"], 23.1, places=1)
         self.assertAlmostEqual(res_after["summary"]["points"][-1]["est_used_gb"], 23.1, places=1)
 
+    def test_16_restore_rounding_jitter_never_false_resets(self) -> None:
+        """复现并回归测试：重启恢复旧版 4 位小数向上舍入（+53KB）与轻微回落抖动绝不误触发 reset 洗掉水位。"""
+        t0 = 1_765_100_000.0
+        srv = _add_server(
+            label="HK-CDT-1",
+            ip="47.242.53.119",
+            instance_id="i-hk-round-1",
+            used_gb=23.107,
+            quota_gb=200.0,
+            threshold_gb=190.0,
+            status="Running",
+            checked_at=int(t0),
+        )
+        sid = int(srv["id"])
+        month_key = probe._bill_month_key(t0)
+
+        # 1) 模拟旧版 v1.0.4 落库：真实 month_tx = 31.51506 GiB，但旧代码 round(..., 4) 向上舍入存成 31.5151
+        repo.upsert_probe_calibration(
+            sid,
+            {
+                "node_id": 1,
+                "month_key": month_key,
+                "bias_gb": -0.7597,
+                "last_cdt_gb": 23.107,
+                "last_cdt_change_ts": int(t0 - 10800),
+                "last_tx_gb": 31.5151,
+                "last_tx_active_ts": int(t0 - 8),
+                "watermark_gb": 32.2749,
+                "calibrated_at": int(t0 - 14400),
+                "calibration_kind": "init",
+                "ring_json": f"[[{int(t0 - 14400)}, 0.0], [{int(t0 - 8)}, 9.1679]]",
+                "updated_at": int(t0 - 8),
+            },
+        )
+        probe.reset_runtime_state()  # 清空内存缓存模拟容器重启
+
+        # 2) 重启 8 秒后拉到真实 cur_tx = 31.51506 GiB（比库里 31.5151 少约 43 KB）
+        n_same = probe.normalize_node(_sample_node(1, "香港 CDT 1", "47.242.53.119", month_tx_gb=31.51506))
+        r_after = probe.compute_unbilled_delta(srv, n_same, now_ts=t0)
+        self.assertNotEqual(r_after["calibration_kind"], "reset")
+        self.assertAlmostEqual(r_after["estimated_total_gb"], 32.275, places=2)
+        self.assertAlmostEqual(r_after["unbilled_tx_gb"], 9.168, places=2)
+        self.assertAlmostEqual(r_after["bias_gb"], -0.76, places=2)
+
+        # 3) 稳态运行期间遇到 <= 10 MB 的轻微负抖动（例如 -2 MB），绝不误触发 reset
+        n_jitter = probe.normalize_node(_sample_node(1, "香港 CDT 1", "47.242.53.119", month_tx_gb=31.513))
+        r_jitter = probe.compute_unbilled_delta(srv, n_jitter, now_ts=t0 + 15)
+        self.assertNotEqual(r_jitter["calibration_kind"], "reset")
+        self.assertAlmostEqual(r_jitter["estimated_total_gb"], 32.275, places=2)
+
+        # 4) 随后继续跑 +4.03 GB -> 水位正确累加到 36.305 GB（偏置保持 -0.76 GB）
+        n_grow = probe.normalize_node(_sample_node(1, "香港 CDT 1", "47.242.53.119", month_tx_gb=35.54506))
+        r_grow = probe.compute_unbilled_delta(srv, n_grow, now_ts=t0 + 1800)
+        self.assertAlmostEqual(r_grow["estimated_total_gb"], 36.305, places=2)
+        self.assertAlmostEqual(r_grow["bias_gb"], -0.76, places=2)
+
+        # 5) 再次重启并落盘全精度 float64 last_tx_gb：验证再次重启后仍零误差恢复
+        probe._persist_calibration(sid, probe._anchors[sid], probe._tx_tracks[sid], t0 + 1800, force=True)
+        saved_row = repo.get_probe_calibration(sid)
+        assert saved_row is not None
+        self.assertAlmostEqual(float(saved_row["last_tx_gb"]), 35.54506, places=5)
+        probe.reset_runtime_state()
+        r_restart2 = probe.compute_unbilled_delta(srv, n_grow, now_ts=t0 + 1810)
+        self.assertAlmostEqual(r_restart2["estimated_total_gb"], 36.305, places=2)
+        self.assertAlmostEqual(r_restart2["bias_gb"], -0.76, places=2)
+
+        # 6) 真正大幅度归零（35.54 GB -> 0.1 GB）依然正常触发 reset 安全重锚
+        n_real_reset = probe.normalize_node(_sample_node(1, "香港 CDT 1", "47.242.53.119", month_tx_gb=0.1))
+        r_real_reset = probe.compute_unbilled_delta(srv, n_real_reset, now_ts=t0 + 1850)
+        self.assertEqual(r_real_reset["calibration_kind"], "reset")
+        self.assertEqual(r_real_reset["unbilled_tx_gb"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
