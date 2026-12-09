@@ -1833,22 +1833,37 @@ def register(app: FastAPI) -> None:
 
     @app.get("/api/v1/fuse/heartbeat/{server_id}")
     def fuse_heartbeat(server_id: int, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
-        """供被控 ECS 定时心跳（支持只读保险丝 Token），返回官方 CDT 锚点与停机阈值。"""
+        """供被控 ECS 定时心跳（支持只读保险丝 Token），返回权威官方 CDT、持久化水位与停机阈值。"""
         snap = guard.snapshot(server_id)
         if snap is None:
             raise HTTPException(status_code=404, detail="实例不存在")
+        sid = int(snap["server_id"])
+        official = float(snap["official_cdt_gb"])
+        est = official
+
+        # 1) 优先叠入 SQLite 持久化的 24h 探针校准水位：即使 Monitor Hub 暂时离线或刚重启，仍保留未入账估算
+        try:
+            cal = repo.get_probe_calibration(sid)
+            if cal is not None:
+                cur_month = guard._month_key(int(snap["server_time"]))
+                saved_cdt = float(cal.get("last_cdt_gb") or 0.0)
+                if str(cal.get("month_key") or "") == cur_month and official >= saved_cdt - 1.0:
+                    est = max(est, float(cal.get("watermark_gb") or 0.0))
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 2) 若 Monitor 探针在线且已匹配，进一步叠加实时在途估算（含同流量池合并）
         config = repo.get_settings()
         if config.get("probe_enabled") == "1" and (config.get("probe_url") or "").strip():
             try:
                 _, overlays = probe.overview_snapshot(repo.list_servers(), config)
-                ov = overlays.get(int(snap["server_id"]))
-                if ov and ov.get("est_plausible"):
-                    snap["estimated_total_gb"] = round(
-                        max(float(snap["official_cdt_gb"]), float(ov.get("estimated_total_gb") or 0.0)),
-                        3,
-                    )
+                ov = overlays.get(sid)
+                if ov and float(ov.get("estimated_total_gb") or 0.0) > 0:
+                    est = max(est, float(ov.get("estimated_total_gb") or 0.0))
             except Exception:  # noqa: BLE001
                 pass
+
+        snap["estimated_total_gb"] = round(est, 3)
         return snap
 
     @app.post("/api/v1/fuse/script")

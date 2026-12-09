@@ -6196,6 +6196,7 @@ input[type='number']::-webkit-inner-spin-button {
   padding: 2px;
   border-radius: 999px;
   border: 1px solid var(--line);
+  background: var(--panel-solid);
   background: color-mix(in srgb, var(--panel-solid) 86%, transparent);
   margin-left: auto;
   gap: 2px;
@@ -6211,6 +6212,9 @@ input[type='number']::-webkit-inner-spin-button {
   padding: 3px 9px;
   border-radius: 999px;
   cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  -webkit-tap-highlight-color: transparent;
   white-space: nowrap;
   transition: background 140ms ease, color 140ms ease;
 }
@@ -6220,13 +6224,23 @@ input[type='number']::-webkit-inner-spin-button {
 }
 
 .ink-hero-switch button.on {
-  background: var(--fill-strong, color-mix(in srgb, var(--ink) 10%, var(--panel-solid)));
+  background: var(--fill-strong, #e4e0d8);
   color: var(--ink);
   font-weight: 600;
 }
 
+:root[data-theme='dark'] .ink-hero-switch {
+  background: #232120;
+  border-color: var(--line);
+}
+
+:root[data-theme='dark'] .ink-hero-switch button.on {
+  background: var(--fill-strong, #35322e);
+  color: var(--ink);
+}
+
 .ink-flow-dd {
-  font-size: 15.5px !important;
+  font-size: clamp(13px, 3.6vw, 15.5px) !important;
   white-space: nowrap;
 }
 
@@ -6245,6 +6259,9 @@ input[type='number']::-webkit-inner-spin-button {
   text-align: left;
   font-family: inherit;
   cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  -webkit-tap-highlight-color: transparent;
   transition: background 140ms ease;
 }
 
@@ -6851,11 +6868,11 @@ input[type='number']::-webkit-inner-spin-button {
 }
 
 .pr-rate-line .is-rx {
-  color: #4a739c;
+  color: var(--blue);
 }
 
 .pr-rate-line .is-tx {
-  color: #c45c3e;
+  color: var(--accent);
 }
 
 .pr-stat-sub {

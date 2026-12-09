@@ -134,8 +134,8 @@ export default function SettingsFuse() {
           <Badge tone="green">零 AK/SK · 自动解封</Badge>
         </div>
         <div className="hint" style={{ marginTop: 0 }}>
-          在被控 ECS 上部署 1 条轻量 cron（纯 POSIX sh，兼容 Alpine / Debian / Ubuntu）。当 CDT Guard
-          宿主机意外宕机且本地计数撞上停机阈值时，ECS 自动阻断非 SSH 出向止损；管理端恢复后自动解封。
+          在被控 ECS 上部署 1 分钟轻量 cron（纯 POSIX sh，兼容 Alpine / Debian / Ubuntu）。当 CDT Guard
+          宿主机掉线且本地估算撞上停机线时，失联 3 分钟内立刻阻断非 SSH 出向止损；若管理端恢复时阿里云账单仍滞后，绝不误解封，重启或规则丢失 1 分钟内自愈补回。
         </div>
 
         <div className="grid-2">
@@ -276,19 +276,19 @@ export default function SettingsFuse() {
                 />
                 <div className="hint">
                   {triggerMode === 'threshold'
-                    ? '连续失联满宽限且本地估算总流量撞上停机阈值才熔断，未达线照常运行。'
-                    : '连续失联满宽限后，无论当前流量多少均直接执行保护动作。'}
+                    ? '未达线照常运行；一旦失联满 3 分钟且本地推算峰值撞上停机线，立即快熔断并防恢复误解封。'
+                    : '连续失联满设定宽限分钟数后，无论当前流量多少均直接执行保护动作（未超线时恢复自动解封）。'}
                 </div>
               </div>
 
               <div className="grid-2">
                 <div className="field">
-                  <label htmlFor="fuseGrace">失联宽限（分钟，6–1440）</label>
+                  <label htmlFor="fuseGrace">超时宽限（分钟，3–1440）</label>
                   <input
                     id="fuseGrace"
                     className="input tnum"
                     type="number"
-                    min={6}
+                    min={3}
                     max={1440}
                     value={grace}
                     onChange={(e) => {

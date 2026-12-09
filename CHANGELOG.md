@@ -4,6 +4,20 @@
 
 ---
 
+## v1.0.2
+
+### ECS 失联自保保险丝四项关键加固
+- **防恢复误解封与断联流量防丢失**：本地持久化 `PEAK_EST_GB`、`LAST_SERVER_CDT_GB` 与账期月 `LAST_MONTH`；当因本地估算达线触发阻断后，即便 CDT Guard 恢复上线时阿里云账单仍滞后 5–6 小时，脚本也绝不提前解封放行，也不会洗掉失联期间消耗的流量（直到跨月清零、阈值上调、云端停机或人工 `--reset`）；短暂失联恢复同样完整保留断联增量。
+- **1 分钟轻量检测 + 3 分钟撞线快熔断**：Cron 升级为每分钟执行（`* * * * *`）；「超时即熔断」仍遵守用户设定的宽限分钟数（防容器更新误杀），而「达线熔断」在失联满 **3 分钟** 且本地推算撞线时立刻止损，防止高带宽在 15 分钟等待期内打穿 200 GB。
+- **防火墙规则自检自愈**：新增 `is_fuse_active()` 实时核验 `iptables` / `nftables` / `tc` 规则是否真正生效；即使 ECS 重启或 Docker/UFW 重载冲掉链规则，1 分钟内自动补回阻断。
+- **后端持久化水位兜底 + 全 IP/IPv6 心跳放行**：`/api/v1/fuse/heartbeat/{id}` 即使在 Monitor Hub 离线或容器刚重启时也会自动回退读取 SQLite `probe_calibrations.watermark_gb`（并返回 `billing_month`）；脚本自动放行域名解析出的全部 IPv4/IPv6 地址，并在 `curl` 异常时自动回退 `-4` 避免双栈假失联。
+
+### 移动端暗黑模式（iPhone）UI 修复
+- **3D 地球暗色同步与深墨渲染**：为 `RegionGlobe` 与 `KoiPondCanvas` 补齐 `data-theme` `MutationObserver` 与 `prefers-color-scheme` 监听，修复移动端离屏/冷启或系统自动切换夜间模式时地球仍保持浅色的问题；将暗色球体调深至 `#141312` 暖墨黑，并修复地球下方「全部地域」激活胶囊在暗色下过白发亮的问题。
+- **实时上下行与 Hero 移动端暗色修复**：修正 `index.html` / `theme.ts` 在「跟随系统」模式下白天缓存 `light` 干扰夜间冷启的逻辑；补齐 `--fill-strong` / `--bg-soft` 变量与 iOS Safari 显式按钮样式（消除无 `color-mix` 或原生高亮异常），收敛暗色 `.ink-hero-text` 光晕并修复无探针时移动端 Hero 两列错位。
+
+---
+
 ## v1.0.1
 
 ### 探针 24h 超长滞后窗与自动偏差校准

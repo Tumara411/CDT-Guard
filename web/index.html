@@ -3,50 +3,39 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="light" />
+    <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#f5f4f1" />
     <script>
       if (typeof window.__BOOT_THEME__ === 'undefined') window.__BOOT_THEME__ = null
     </script>
     <script>
       (function () {
+        var sysDark = false
+        try {
+          sysDark = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)
+        } catch (e) {}
+        var theme = sysDark ? 'dark' : 'light'
+        var scene = ''
         try {
           var boot = window.__BOOT_THEME__
-          var saved = localStorage.getItem('cdt_theme')
+          var savedMode = localStorage.getItem('cdt_theme_mode')
           var mode =
             boot === 'light' || boot === 'dark' || boot === 'system'
               ? boot
-              : saved === 'dark' || saved === 'light'
-                ? saved
+              : savedMode === 'light' || savedMode === 'dark' || savedMode === 'system'
+                ? savedMode
                 : 'system'
-          var theme =
-            mode === 'dark'
-              ? 'dark'
-              : mode === 'light'
-                ? 'light'
-                : window.matchMedia('(prefers-color-scheme: dark)').matches
-                  ? 'dark'
-                  : 'light'
-          if (theme === 'dark') document.documentElement.dataset.theme = 'dark'
-          var scene = localStorage.getItem('cdt_scene')
-          if (scene === 'wraith') document.documentElement.dataset.scene = 'wraith'
-          var scheme = document.querySelector('meta[name="color-scheme"]')
-          if (scheme) scheme.setAttribute('content', theme)
-          var color = document.querySelector('meta[name="theme-color"]')
-          if (color) {
-            color.setAttribute(
-              'content',
-              scene === 'wraith'
-                ? theme === 'dark'
-                  ? '#060808'
-                  : '#b8bfbd'
-                : theme === 'dark'
-                  ? '#1a1917'
-                  : '#f5f4f1',
-            )
-          }
+          theme = mode === 'dark' ? 'dark' : mode === 'light' ? 'light' : sysDark ? 'dark' : 'light'
+          scene = localStorage.getItem('cdt_scene') || ''
         } catch (e) {
-          /* localStorage 被禁用（隐私模式）：退回默认浅色 */
+          /* 隐私模式下 localStorage 不可写：直接跟随系统深浅色 */
+        }
+        document.documentElement.dataset.theme = theme
+        var scheme = document.querySelector('meta[name="color-scheme"]')
+        if (scheme) scheme.setAttribute('content', theme)
+        var color = document.querySelector('meta[name="theme-color"]')
+        if (color) {
+          color.setAttribute('content', theme === 'dark' ? '#1a1917' : '#f5f4f1')
         }
       })()
     </script>

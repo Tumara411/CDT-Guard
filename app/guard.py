@@ -689,6 +689,7 @@ def snapshot(server_id: int) -> dict[str, Any] | None:
     if srv is None:
         return None
     official = float(srv.get("traffic_used") or 0.0)
+    now_ts = int(time.time())
     return {
         "ok": True,
         "server_id": int(srv["id"]),
@@ -700,5 +701,6 @@ def snapshot(server_id: int) -> dict[str, Any] | None:
         "quota_gb": round(float(srv.get("quota_gb") or 0.0), 3),
         "traffic_checked_at": int(srv.get("traffic_checked_at") or 0),
         "hold_remaining": hold_remaining(int(srv["id"])),
-        "server_time": int(time.time()),
+        "billing_month": _month_key(now_ts),
+        "server_time": now_ts,
     }

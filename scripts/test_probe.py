@@ -1054,6 +1054,92 @@ class TestProbeIntegration(unittest.TestCase):
         self.assertAlmostEqual(cal_data["bias_gb"], 23.0, places=2)
         self.assertFalse(probe.is_probe_held(srv["id"], now_ts=t_day2 + 70))
 
+    def test_14_fuse_hardening_persisted_watermark_and_script_invariants(self) -> None:
+        """验证保险丝四项加固：心跳持久化水位兜底、跨月回落、1m/3m 快熔断、防误解封、防火墙自愈与多 IP 放行。"""
+        now_ts = time.time()
+        srv = _add_server(
+            label="HK-FUSE-2",
+            ip="8.218.144.159",
+            instance_id="i-hk-fuse-2",
+            used_gb=175.0,
+            quota_gb=200.0,
+            threshold_gb=192.0,
+            status="Running",
+            checked_at=int(now_ts),
+        )
+        sid = int(srv["id"])
+        cur_month = probe._bill_month_key(now_ts)
+
+        # 1) 写入持久化 probe_calibrations（模拟 Monitor Hub 随后彻底断线 / 探针关闭）
+        repo.upsert_probe_calibration(
+            sid,
+            {
+                "node_id": 2,
+                "month_key": cur_month,
+                "bias_gb": 0.0,
+                "last_cdt_gb": 175.0,
+                "last_cdt_change_ts": int(now_ts - 3600),
+                "last_tx_gb": 186.5,
+                "last_tx_active_ts": int(now_ts - 60),
+                "watermark_gb": 186.5,
+                "calibrated_at": int(now_ts - 3600),
+                "calibration_kind": "init_month_tx",
+                "ring_json": "[]",
+                "updated_at": int(now_ts - 30),
+            },
+        )
+        repo.set_settings({"probe_enabled": "0", "probe_url": ""})
+
+        client = TestClient(main.app)
+        self.assertEqual(
+            client.post("/api/v1/auth/login", json={"username": "admin", "password": "AdminPass12345"}).status_code,
+            200,
+        )
+        tok = client.get("/api/v1/fuse/token").json()["token"]
+        ro = TestClient(main.app)
+        hb = ro.get(f"/api/v1/fuse/heartbeat/{sid}", headers={"Authorization": f"Bearer {tok}"})
+        self.assertEqual(hb.status_code, 200, hb.text)
+        hb_data = hb.json()
+        self.assertAlmostEqual(hb_data["official_cdt_gb"], 175.0, places=2)
+        # 即使 Monitor Hub 离线，心跳也必须从 SQLite 持久化水位兜底返回 186.5 GB！
+        self.assertAlmostEqual(hb_data["estimated_total_gb"], 186.5, places=2)
+        self.assertEqual(hb_data["billing_month"], cur_month)
+
+        # 2) 若官方 CDT 跨月清零回落到 0.2 GB，心跳不再沿用上月旧水位
+        repo.update_server_runtime(sid, traffic=0.2)
+        hb_roll = ro.get(f"/api/v1/fuse/heartbeat/{sid}", headers={"Authorization": f"Bearer {tok}"}).json()
+        self.assertAlmostEqual(hb_roll["estimated_total_gb"], 0.2, places=2)
+
+        # 3) 生成加固后的 POSIX sh 保险丝脚本并验证关键护栏
+        gen = fuse.build_fuse_script(
+            srv,
+            guard_url="https://guard.example.com:8443",
+            api_token=tok,
+            action="block_outbound",
+            trigger_mode="threshold",
+            grace_minutes=15,
+            ssh_port=2222,
+        )
+        script = gen["script"]
+        self.assertEqual(gen["fast_threshold_grace"], 3)
+        self.assertIn("* * * * * /usr/local/bin/cdt-guard-fuse.sh", gen["install_cmd"])
+        for marker in (
+            "STEP_MINUTES='1'",
+            "FAST_THRESHOLD_GRACE='3'",
+            "PEAK_EST_GB=",
+            "LAST_SERVER_CDT_GB=",
+            "LAST_MONTH=",
+            "TRIP_REASON=",
+            "is_fuse_active()",
+            "HOLD_FUSE",
+            "SELF_HEAL",
+            "resolve_guard_ips()",
+            "resolve_guard_ips6()",
+            "curl -4 -fsS",
+            "billing_month",
+        ):
+            self.assertIn(marker, script, f"保险丝脚本缺少加固项：{marker}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

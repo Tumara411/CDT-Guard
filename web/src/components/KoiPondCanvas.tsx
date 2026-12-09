@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import type { SceneMode } from '../types'
 import type { Box, PondInstance } from '../vendor/ascii-pond/pond.js'
+import { isResolvedDark } from '../theme'
 
 export type { SceneMode }
 
@@ -9,7 +10,7 @@ const COARSE_MQ = '(pointer: coarse), (max-width: 639px)'
 const sceneDpr = () => (window.matchMedia?.(COARSE_MQ).matches ? 1 : 2)
 
 function isDarkTheme(): boolean {
-  return document.documentElement.dataset.theme === 'dark'
+  return isResolvedDark()
 }
 
 /** 收集页面中标记了 data-pond-dim 的文本行矩形，让锦鲤游过文字下方时柔和变淡 */
@@ -114,19 +115,23 @@ export default function KoiPondCanvas({ scene }: { scene: SceneMode }) {
         const unfollow = followHostLayout(canvas.parentElement, () => pond.measure())
 
         let lastDark = isDarkTheme()
-        themeObserver = new MutationObserver(() => {
+        const onThemeChange = () => {
           const nextDark = isDarkTheme()
           if (nextDark === lastDark) return
           lastDark = nextDark
           pond.setTheme(!nextDark)
-        })
+        }
+        themeObserver = new MutationObserver(onThemeChange)
         themeObserver.observe(document.documentElement, {
           attributes: true,
           attributeFilter: ['data-theme'],
         })
+        const darkMq = window.matchMedia?.('(prefers-color-scheme: dark)')
+        darkMq?.addEventListener?.('change', onThemeChange)
 
         cleanup = () => {
           themeObserver?.disconnect()
+          darkMq?.removeEventListener?.('change', onThemeChange)
           unfollow()
           pond.destroy()
         }

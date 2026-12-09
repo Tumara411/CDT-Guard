@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { regionLabel } from '../regions'
 import { LAND_BITS, LAND_H, LAND_W } from '../lib/land'
 import { cruiseLat, type Region, regionsOf, shortestArc, springStep, wrapLon } from '../lib/globe'
+import { isResolvedDark } from '../theme'
 
 /** 阿里云地域经纬度映射 [lat, lon] */
 const REGION_COORDS: Record<string, [number, number]> = {
@@ -102,12 +103,12 @@ type GlobeColors = {
 }
 
 function readColors(): GlobeColors {
-  const dark = document.documentElement.dataset.theme === 'dark'
+  const dark = isResolvedDark()
   return dark
     ? {
         fg: '#f2ece5',
-        globe: '#24221f',
-        land: '#e6ded4',
+        globe: '#141312',
+        land: '#d8cfc5',
         marker: '#e8906f',
         offline: '#7d776f',
         dark: true,
@@ -333,13 +334,13 @@ export default function RegionGlobe({
 
       const gradKey = `${size}:${colors.dark ? 1 : 0}`
       if (!cachedGrad || cachedGrad.key !== gradKey) {
-        const haloColor = colors.dark ? 'rgba(255,247,240,0.07)' : 'rgba(38,37,35,0.06)'
+        const haloColor = colors.dark ? 'rgba(255,247,240,0.04)' : 'rgba(38,37,35,0.06)'
         const halo = ctx.createRadialGradient(cx, cy, r * 0.96, cx, cy, r + PAD)
         halo.addColorStop(0, haloColor)
         halo.addColorStop(1, 'rgba(0,0,0,0)')
 
-        const shadeColor = colors.dark ? 'rgba(0,0,0,0.24)' : 'rgba(38,37,35,0.08)'
-        const shade = ctx.createRadialGradient(cx, cy, r * 0.8, cx, cy, r)
+        const shadeColor = colors.dark ? 'rgba(0,0,0,0.42)' : 'rgba(38,37,35,0.08)'
+        const shade = ctx.createRadialGradient(cx, cy, r * 0.78, cx, cy, r)
         shade.addColorStop(0, 'rgba(0,0,0,0)')
         shade.addColorStop(1, shadeColor)
         cachedGrad = { key: gradKey, halo, shade }
@@ -547,7 +548,7 @@ export default function RegionGlobe({
         spin.lat = nextLat.velocity
       }
 
-      if (colors.dark !== (document.documentElement.dataset.theme === 'dark')) {
+      if (colors.dark !== isResolvedDark()) {
         colors = readColors()
         cachedGrad = null
       }
@@ -635,12 +636,29 @@ export default function RegionGlobe({
       if (!drag) setPointed(null)
     }
 
+    const syncTheme = () => {
+      const next = readColors()
+      if (next.dark !== colors.dark) {
+        colors = next
+        cachedGrad = null
+        draw(performance.now())
+      }
+    }
+    const themeObs = new MutationObserver(syncTheme)
+    themeObs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    })
+    const darkMq = window.matchMedia?.('(prefers-color-scheme: dark)')
+    darkMq?.addEventListener?.('change', syncTheme)
+
     const sized = new ResizeObserver(resize)
     sized.observe(canvas)
     const seen = new IntersectionObserver(([entry]) => {
       const was = inView
       inView = entry.isIntersecting
       if (inView && !was) {
+        syncTheme()
         last = performance.now()
         if (!raf) raf = requestAnimationFrame(tick)
       } else if (!inView && raf) {
@@ -661,6 +679,8 @@ export default function RegionGlobe({
 
     return () => {
       cancelAnimationFrame(raf)
+      themeObs.disconnect()
+      darkMq?.removeEventListener?.('change', syncTheme)
       sized.disconnect()
       seen.disconnect()
       canvas.removeEventListener('pointerdown', onDown)

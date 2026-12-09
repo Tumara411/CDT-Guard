@@ -139,12 +139,12 @@ function SpeedWakeChart({
       <svg className="ink-spark-svg" viewBox="0 0 600 56" preserveAspectRatio="none" aria-hidden="true">
         <defs>
           <linearGradient id="inkRxFill" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="var(--blue)" stopOpacity="0.22" />
-            <stop offset="100%" stopColor="var(--blue)" stopOpacity="0.01" />
+            <stop offset="0%" className="ink-stop-rx" stopOpacity="0.2" />
+            <stop offset="100%" className="ink-stop-rx" stopOpacity="0.01" />
           </linearGradient>
           <linearGradient id="inkTxFill" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.14" />
-            <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.01" />
+            <stop offset="0%" className="ink-stop-tx" stopOpacity="0.14" />
+            <stop offset="100%" className="ink-stop-tx" stopOpacity="0.01" />
           </linearGradient>
         </defs>
         <path d={rxArea} fill="url(#inkRxFill)" />
@@ -569,7 +569,7 @@ export default function DashboardView({
                   <span className="tnum">{telemetry.topPct.toFixed(1)}%</span>
                 </button>
               ) : (
-                <span />
+                <span className="ink-grid-spacer" />
               )}
 
               {hasLiveProbe ? (
@@ -590,7 +590,7 @@ export default function DashboardView({
                   </button>
                 </div>
               ) : (
-                <span />
+                <span className="ink-grid-spacer" />
               )}
 
               {showSpeedHero && probe ? (
@@ -636,7 +636,7 @@ export default function DashboardView({
                   </div>
                 </>
               )}
-              <span />
+              <span className="ink-grid-spacer" />
             </div>
 
             {showSpeedHero && probe ? (

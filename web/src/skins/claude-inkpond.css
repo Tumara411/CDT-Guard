@@ -24,6 +24,8 @@
   --panel-soft: #ebe8e2;
   --panel-inset: rgba(38, 37, 35, 0.042);
   --fill-subtle: #efece6;
+  --fill-strong: #e4e0d8;
+  --bg-soft: #efece6;
   --fill-field: #f6f4ef;
   --popover: #fdfcfa;
 
@@ -82,6 +84,8 @@
   --panel-soft: #2f2d2a;
   --panel-inset: rgba(255, 247, 240, 0.045);
   --fill-subtle: #2b2926;
+  --fill-strong: #35322e;
+  --bg-soft: #2b2926;
   --fill-field: #292724;
   --popover: #2a2826;
 
@@ -498,12 +502,15 @@ h4 {
   align-items: center;
 }
 
-/* 前景文字微弱光晕，确保压过游动的锦鲤时依然清晰锐利 */
+/* 前景文字微弱光晕，确保压过游动的锦鲤时依然清晰锐利；暗色模式收敛防 iPhone 夜晚发白发亮 */
 .ink-hero-text {
   text-shadow:
     0 0 4px var(--bg),
-    0 0 12px var(--bg),
-    0 0 22px var(--bg);
+    0 0 10px var(--bg);
+}
+
+:root[data-theme='dark'] .ink-hero-text {
+  text-shadow: 0 1px 6px rgba(26, 25, 23, 0.85);
 }
 
 .ink-hero-left {
@@ -536,6 +543,9 @@ h4 {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     column-gap: 20px;
   }
+  .ink-hero-head-grid .ink-grid-spacer {
+    display: none;
+  }
   .ink-hero-head-grid .ink-hero-switch {
     grid-column: 1 / -1;
     justify-self: start;
@@ -557,11 +567,15 @@ h4 {
   padding: 0 11px;
   border-radius: 999px;
   border: 1px solid var(--line-strong);
+  background: var(--panel-solid);
   background: color-mix(in srgb, var(--panel-solid) 86%, transparent);
   box-shadow: var(--shadow-1);
   font-size: 12px;
   color: var(--ink);
   cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  -webkit-tap-highlight-color: transparent;
   justify-self: start;
   white-space: nowrap;
   transition: border-color 150ms ease;
@@ -676,6 +690,22 @@ h4 {
   height: 38px;
   display: block;
   overflow: visible;
+}
+
+.ink-stop-rx {
+  stop-color: #4f7ea6;
+}
+
+.ink-stop-tx {
+  stop-color: #c8623f;
+}
+
+:root[data-theme='dark'] .ink-stop-rx {
+  stop-color: #8fb6d8;
+}
+
+:root[data-theme='dark'] .ink-stop-tx {
+  stop-color: #e08b6e;
 }
 
 .ink-spark-meta {
@@ -853,12 +883,16 @@ h4 {
   padding: 0 9px;
   border-radius: 999px;
   border: 1px solid var(--line);
+  background: var(--panel-solid);
   background: color-mix(in srgb, var(--panel-solid) 88%, transparent);
   color: var(--ink-soft);
   font-family: inherit;
   font-size: 11.5px;
   font-weight: 500;
   cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  -webkit-tap-highlight-color: transparent;
   box-shadow: var(--shadow-1);
   transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
 }
@@ -872,6 +906,12 @@ h4 {
   background: var(--ink);
   border-color: var(--ink);
   color: var(--panel-solid);
+}
+
+:root[data-theme='dark'] .ink-pill.is-active {
+  background: var(--panel-soft);
+  border-color: var(--accent-ring);
+  color: var(--ink);
 }
 
 .ink-pill em {
@@ -1129,7 +1169,7 @@ select.select:focus {
 }
 
 :root[data-theme='dark'] .meter-fill {
-  background: #ded7d0;
+  background: #a49c93;
 }
 
 .meter-fill.warn {

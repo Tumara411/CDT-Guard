@@ -29,8 +29,15 @@ export function readStoredScene(): SceneMode {
   return 'koi'
 }
 
+export function isResolvedDark(): boolean {
+  const attr = document.documentElement.dataset.theme
+  if (attr === 'dark') return true
+  if (attr === 'light') return false
+  return systemTheme() === 'dark'
+}
+
 function syncMetaThemeColor() {
-  const dark = document.documentElement.dataset.theme === 'dark'
+  const dark = isResolvedDark()
   document
     .querySelector('meta[name="theme-color"]')
     ?.setAttribute('content', dark ? '#1a1917' : '#f5f4f1')
@@ -47,18 +54,16 @@ export function applyScene(scene: SceneMode): SceneMode {
   return scene
 }
 
-/** 把主题落到 DOM。同步 <meta> 的 color-scheme / theme-color */
+/** 把主题落到 DOM。显式写 dark / light 并持久化用户选择的模式（避免白天把 system 冻结成 light） */
 export function applyTheme(mode: ThemeMode | undefined): ResolvedTheme {
-  const resolved = resolveTheme(mode)
+  const normalized: ThemeMode = mode === 'dark' || mode === 'light' ? mode : 'system'
+  const resolved = resolveTheme(normalized)
   const root = document.documentElement
-  if (resolved === 'dark') {
-    root.dataset.theme = 'dark'
-  } else {
-    delete root.dataset.theme
-  }
+  root.dataset.theme = resolved
   document.querySelector('meta[name="color-scheme"]')?.setAttribute('content', resolved)
   syncMetaThemeColor()
   try {
+    localStorage.setItem('cdt_theme_mode', normalized)
     localStorage.setItem('cdt_theme', resolved)
   } catch {
     /* 隐私模式下 localStorage 可能不可写，忽略 */
