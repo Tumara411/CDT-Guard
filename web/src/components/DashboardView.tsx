@@ -34,7 +34,10 @@ import { ownerIcon, ownerLabel } from '../owners'
 import { Badge, Empty, Meter, OwnerIcon, money, statusLabel, statusTone } from './ui'
 import KoiPondCanvas, { type SceneMode } from './KoiPondCanvas'
 import RegionGlobe from './RegionGlobe'
-import TrafficHistoryModal, { type DrawerTab } from './TrafficHistoryModal'
+import TrafficHistoryModal, {
+  pickDefaultAnalysisServer,
+  type DrawerTab,
+} from './TrafficHistoryModal'
 
 const EVENT_ICON: Record<string, typeof Info> = {
   shift_done: Zap,
@@ -365,6 +368,23 @@ export default function DashboardView({
     setHistoryState({ server: srv, tab: tab === 'probe' && srv.probe ? 'probe' : 'cdt' })
   }
 
+  const dutyServerIds = useMemo(() => {
+    const ids = new Set<number>()
+    for (const g of overview.groups) {
+      if (!g.enabled) continue
+      for (const m of g.members) {
+        if (m.enabled && m.is_duty) ids.add(m.server_id)
+      }
+    }
+    for (const b of overview.balances ?? []) {
+      if (!b.enabled) continue
+      for (const m of b.members) {
+        if (m.enabled && m.is_duty) ids.add(m.server_id)
+      }
+    }
+    return ids
+  }, [overview.groups, overview.balances])
+
   const servers = overview.servers
   const running = servers.filter((s) => s.instance_status === 'Running').length
   const overLimit = servers.filter((s) => s.traffic_used !== null && s.traffic_used >= s.threshold_gb).length
@@ -631,9 +651,12 @@ export default function DashboardView({
                   <button
                     type="button"
                     className="ink-summary-cell"
-                    onClick={() =>
-                      servers.length > 0 && openHistory(telemetry.topServer ?? servers[0], 'cdt')
-                    }
+                    onClick={() => {
+                      const target = pickDefaultAnalysisServer(servers, servers, (s) =>
+                        dutyServerIds.has(s.id),
+                      )
+                      if (target) openHistory(target, 'cdt')
+                    }}
                   >
                     <dt>CDT 已用</dt>
                     <dd className="tnum">{telemetry.totalUsed.toFixed(1)} GB</dd>
@@ -798,12 +821,13 @@ export default function DashboardView({
               <button
                 type="button"
                 className="btn sm"
-                onClick={() =>
-                  openHistory(
-                    telemetry.topServer ?? servers[0],
-                    showSpeedHero && (telemetry.topServer ?? servers[0]).probe ? 'probe' : 'cdt',
+                onClick={() => {
+                  const target = pickDefaultAnalysisServer(filteredServers, servers, (s) =>
+                    dutyServerIds.has(s.id),
                   )
-                }
+                  if (!target) return
+                  openHistory(target, showSpeedHero && target.probe ? 'probe' : 'cdt')
+                }}
               >
                 <BarChart3 size={13} /> 流量分析
               </button>

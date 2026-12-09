@@ -47,7 +47,10 @@ import {
   statusTone,
   stoppedModeLabel,
 } from './ui'
-import TrafficHistoryModal, { type DrawerTab } from './TrafficHistoryModal'
+import TrafficHistoryModal, {
+  pickDefaultAnalysisServer,
+  type DrawerTab,
+} from './TrafficHistoryModal'
 
 /**
  * 归属胶囊：卡片和列表共用这一份。
@@ -277,7 +280,12 @@ export default function ServersView({
             <button
               type="button"
               className="btn"
-              onClick={() => openHistory(visible[0] ?? servers[0], 'cdt')}
+              onClick={() => {
+                const target = pickDefaultAnalysisServer(visible, servers, (s) =>
+                  Boolean(owners.get(s.id)?.duty),
+                )
+                if (target) openHistory(target, 'cdt')
+              }}
             >
               <BarChart3 size={14} /> 流量分析
             </button>
