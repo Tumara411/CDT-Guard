@@ -494,46 +494,6 @@ export type ServerSamplesResponse = {
   probe?: ServerProbe | null
 }
 
-export type UpdateStatus = {
-  state: 'idle' | 'checking' | 'downloading' | 'verifying' | 'extracting' | 'activating' | 'restarting' | 'error'
-  target_version: string
-  progress_pct: number
-  downloaded_bytes: number
-  total_bytes: number
-  message: string
-  error: string
-  started_at: number
-  finished_at: number
-  current_version?: string
-  builtin_version?: string
-  running_overlay?: boolean
-}
-
-export type UpdateCheck = {
-  repo: string
-  current_version: string
-  builtin_version: string
-  running_overlay: boolean
-  overlay_status: string
-  latest_tag: string
-  latest_version: string
-  has_update: boolean
-  release_url: string
-  published_at: string
-  notes: string
-  bundle_available: boolean
-  bundle_size: number
-  can_hot_update: boolean
-  disabled: boolean
-  can_rollback: boolean
-  previous_version: string
-  github_proxy: string
-  docker_upgrade_cmd: string
-  compose_upgrade_cmd: string
-  checked_at: number
-  upgrade_status: UpdateStatus
-}
-
 export type Overview = {
   now: string
   now_ts: number
@@ -557,7 +517,6 @@ export type Overview = {
   notifications: {
     channels: string[]
     telegram: boolean
-    email: boolean
     webhook: boolean
     bark?: boolean
   }
@@ -567,13 +526,14 @@ export type Overview = {
 /** 外观：存在后端，light / dark 固定，system 才跟随客户端系统主题 */
 export type ThemeMode = 'light' | 'dark' | 'system'
 
-/** 顶栏背景场景：锦鲤（ascii-pond）/ 幽灵（ascii-ghost）/ 收起 */
-export type SceneMode = 'koi' | 'wraith' | 'off'
+/** 顶栏背景场景：锦鲤（ascii-pond）/ 收起 */
+export type SceneMode = 'koi' | 'off'
 
 export type Settings = {
   admin_username: string
   theme: ThemeMode
   skin?: string
+  guard_preset?: 'balanced' | 'max'
   timezone: string
   traffic_threshold_pct: string
   traffic_warn_pct?: string
@@ -623,15 +583,6 @@ export type Settings = {
     proxy: string
     api_base?: string
   }
-  email: {
-    enabled: boolean
-    host: string
-    port: string
-    security: string
-    username: string
-    password_configured: boolean
-    to: string
-  }
   webhook: {
     enabled: boolean
     url: string
@@ -650,21 +601,10 @@ export type Settings = {
   }
   probe?: ProbeSettings
   channels: string[]
-  update_github_proxy?: string
   sdk_ready: boolean
   dry_run: boolean
   repo?: string
   version?: string
-}
-
-export type ApiTokenItem = {
-  id: number
-  name: string
-  prefix: string
-  scope: 'readonly' | 'admin'
-  created_at: number
-  last_used_at: number
-  token?: string
 }
 
 export type InitStatus = {

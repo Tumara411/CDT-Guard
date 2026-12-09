@@ -299,13 +299,6 @@ class BreakerAndOtherReports(unittest.TestCase):
         self.assertNotIn("CDT Guard 每日运行简报", bark_body)
         self.assertIn("流量：12.00 / 200 GB", bark_body)
 
-        # HTML 邮件使用暖宣纸编辑风卡片
-        mail_html = notify.render_email_html(report)
-        self.assertIn("#F5F4F1", mail_html)
-        self.assertIn("#FDFCFA", mail_html)
-        self.assertIn("#4F7EA6", mail_html)
-        self.assertIn("CDT Guard 每日运行简报", mail_html)
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

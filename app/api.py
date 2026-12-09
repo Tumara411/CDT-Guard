@@ -14,9 +14,9 @@ import time
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse
 
-from . import aliyun, balance, billing, ddns, dns, messages, notify, ops, owners, probe, repo, security, settings, updater
+from . import aliyun, balance, billing, ddns, dns, fuse, messages, notify, owners, probe, repo, security, settings
 from .shift import (
     PHASE_BREAKER,
     PHASE_ERROR,
@@ -129,6 +129,7 @@ def group_state(
 
 # 配置变更事件里给人看的字段名，避免把 ddns_cf_token 这种内部键直接甩到界面上
 SETTING_LABELS = {
+    "guard_preset": "护盾模式",
     "timezone": "时区",
     "traffic_threshold_pct": "流量阈值",
     "traffic_warn_pct": "流量预警线",
@@ -172,13 +173,6 @@ SETTING_LABELS = {
     "notify_tg_chat_id": "Telegram Chat",
     "notify_tg_proxy": "Telegram 代理",
     "notify_tg_api_base": "Telegram 反代地址",
-    "notify_mail_enabled": "邮件开关",
-    "notify_mail_host": "SMTP 主机",
-    "notify_mail_port": "SMTP 端口",
-    "notify_mail_security": "SMTP 加密",
-    "notify_mail_username": "SMTP 账号",
-    "notify_mail_password": "SMTP 密码",
-    "notify_mail_to": "收件人",
     "notify_wh_enabled": "Webhook 开关",
     "notify_wh_url": "Webhook 地址",
     "notify_wh_method": "Webhook 方法",
@@ -191,7 +185,6 @@ SETTING_LABELS = {
     "notify_bark_sound": "Bark 铃声",
     "notify_bark_level": "Bark 通知级别",
     "notify_bark_icon": "Bark 图标",
-    "update_github_proxy": "在线升级代理",
     "probe_enabled": "Monitor 探针开关",
     "probe_url": "Monitor Hub 地址",
     "probe_auth_mode": "探针认证方式",
@@ -283,17 +276,6 @@ def _config_from_draft(payload: dict[str, Any]) -> dict[str, str]:
         put("notify_tg_api_base", tg.get("api_base"))
         if tg.get("token"):
             cfg["notify_tg_token"] = str(tg["token"])
-
-    mail = payload.get("email") or {}
-    if mail:
-        put_bool("notify_mail_enabled", mail.get("enabled"))
-        put("notify_mail_host", mail.get("host"))
-        put("notify_mail_port", mail.get("port"))
-        put("notify_mail_security", mail.get("security"))
-        put("notify_mail_username", mail.get("username"))
-        put("notify_mail_to", mail.get("to"))
-        if mail.get("password"):
-            cfg["notify_mail_password"] = str(mail["password"])
 
     wh = payload.get("webhook") or {}
     if wh:
@@ -397,10 +379,8 @@ def _auth_context(request: Request) -> tuple[str | None, str, bool]:
     if user:
         return user, "admin", False
     bearer = _bearer_token(request)
-    if bearer:
-        tok = repo.lookup_api_token(bearer)
-        if tok is not None:
-            return f"token:{tok['name']}", str(tok.get("scope") or "readonly"), True
+    if bearer and repo.verify_fuse_token(bearer):
+        return "fuse:readonly", "readonly", True
     return None, "", False
 
 
@@ -409,12 +389,12 @@ def require_admin(request: Request) -> str:
     if not user:
         raise HTTPException(status_code=401, detail="未登录")
     if is_token and scope == "readonly" and request.method not in ("GET", "HEAD", "OPTIONS"):
-        raise HTTPException(status_code=403, detail="只读 API Token 无权执行修改操作")
+        raise HTTPException(status_code=403, detail="只读 Token 无权执行修改操作")
     return user
 
 
 def require_full_admin(request: Request) -> str:
-    """高危接口（Token 管理、加密备份导出/恢复）强制要求管理员权限，拒绝只读 Token。"""
+    """高危接口（保险丝 Token 轮换与脚本生成）强制要求管理员会话，拒绝只读 Token。"""
     user, scope, _ = _auth_context(request)
     if not user:
         raise HTTPException(status_code=401, detail="未登录")
@@ -926,7 +906,6 @@ def register(app: FastAPI) -> None:
             "notifications": {
                 "channels": channels,
                 "telegram": "telegram" in channels,
-                "email": "email" in channels,
                 "webhook": "webhook" in channels,
                 "bark": "bark" in channels,
             },
@@ -963,18 +942,6 @@ def register(app: FastAPI) -> None:
     def save_server(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
         return {"id": repo.upsert_server(payload)}
-
-    @app.post("/api/v1/servers/batch")
-    def batch_import(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
-        require_csrf(request)
-        result = ops.batch_import_servers(payload)
-        if result["created"]:
-            repo.add_event(
-                "system",
-                messages.ev("批量导入实例完成"),
-                f"成功导入 {len(result['created'])} 台，失败 {len(result['errors'])} 台",
-            )
-        return result
 
     @app.post("/api/v1/servers/reorder")
     def reorder_servers(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
@@ -1382,6 +1349,7 @@ def register(app: FastAPI) -> None:
             "theme": config.get("theme") or "system",
             # 统一墨池 · Claude 单套主题（保留 classic 兼容旧版备份与接口契约）
             "skin": "classic",
+            "guard_preset": config.get("guard_preset") or "balanced",
             "timezone": config.get("timezone"),
             "traffic_threshold_pct": config.get("traffic_threshold_pct"),
             "traffic_warn_pct": config.get("traffic_warn_pct") or "0",
@@ -1431,15 +1399,6 @@ def register(app: FastAPI) -> None:
                 "proxy": config.get("notify_tg_proxy") or "",
                 "api_base": config.get("notify_tg_api_base") or "",
             },
-            "email": {
-                "enabled": config.get("notify_mail_enabled") == "1",
-                "host": config.get("notify_mail_host") or "",
-                "port": config.get("notify_mail_port"),
-                "security": config.get("notify_mail_security") or "ssl",
-                "username": config.get("notify_mail_username") or "",
-                "password_configured": bool(config.get("notify_mail_password")),
-                "to": config.get("notify_mail_to") or "",
-            },
             "webhook": {
                 "enabled": config.get("notify_wh_enabled") == "1",
                 "url": config.get("notify_wh_url") or "",
@@ -1472,7 +1431,6 @@ def register(app: FastAPI) -> None:
                 "ping_hours": config.get("probe_ping_hours") or "6",
             },
             "channels": notify.enabled_channels(config),
-            "update_github_proxy": config.get("update_github_proxy") or "",
             "sdk_ready": aliyun.sdk_ready(),
             "dry_run": settings.DRY_RUN,
             "repo": settings.REPO,
@@ -1504,6 +1462,12 @@ def register(app: FastAPI) -> None:
         # 兼容旧版客户端传入的 skin 字段，统一落回默认墨池主题
         if payload.get("skin") is not None:
             updates["skin"] = "classic"
+        preset = payload.get("guard_preset")
+        if preset is not None:
+            preset_str = str(preset).strip()
+            if preset_str not in ("balanced", "max"):
+                raise ValueError("护盾模式只能是 balanced 或 max")
+            updates["guard_preset"] = preset_str
         if payload.get("traffic_threshold_pct") is not None:
             percent = _as_int(payload["traffic_threshold_pct"], "流量阈值百分比")
             if not 50 <= percent <= 100:
@@ -1627,17 +1591,6 @@ def register(app: FastAPI) -> None:
             if tg.get("token"):
                 updates["notify_tg_token"] = str(tg["token"])
 
-        mail = payload.get("email") or {}
-        if mail:
-            put_bool("notify_mail_enabled", mail.get("enabled"))
-            put_str("notify_mail_host", mail.get("host"))
-            put_str("notify_mail_port", mail.get("port"))
-            put_str("notify_mail_security", mail.get("security"))
-            put_str("notify_mail_username", mail.get("username"))
-            put_str("notify_mail_to", mail.get("to"))
-            if mail.get("password"):
-                updates["notify_mail_password"] = str(mail["password"])
-
         wh = payload.get("webhook") or {}
         if wh:
             put_bool("notify_wh_enabled", wh.get("enabled"))
@@ -1677,9 +1630,6 @@ def register(app: FastAPI) -> None:
                 updates["notify_bark_key"] = key_parsed
                 if str(bark["key"]).strip().startswith(("http://", "https://")):
                     updates["notify_bark_server"] = srv_parsed
-
-        if payload.get("update_github_proxy") is not None:
-            updates["update_github_proxy"] = updater.normalize_proxy(str(payload.get("update_github_proxy") or ""))
 
         probe_changed = False
         pr = payload.get("probe") or {}
@@ -1818,7 +1768,7 @@ def register(app: FastAPI) -> None:
                     "detail": notify.safe_error(exc, config),
                 }
 
-        if channel not in ("telegram", "email", "webhook", "bark"):
+        if channel not in ("telegram", "webhook", "bark"):
             raise ValueError("未知渠道")
         now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         body_html = (
@@ -1847,73 +1797,23 @@ def register(app: FastAPI) -> None:
             return {"ok": False, "detail": notify.safe_error(exc, config)}
         return {"ok": True, "detail": "已发送"}
 
-    # -- API Token 管理 --------------------------------------------------
-    @app.get("/api/v1/tokens")
-    def list_tokens(user: str = Depends(require_full_admin)):  # noqa: ANN202, ARG001
-        return {"items": repo.list_api_tokens()}
-
-    @app.post("/api/v1/tokens")
-    def create_token(request: Request, payload: dict[str, Any], user: str = Depends(require_full_admin)):  # noqa: ANN202, ARG001
-        require_csrf(request)
-        created = repo.create_api_token(
-            str(payload.get("name") or ""), str(payload.get("scope") or "readonly")
-        )
-        repo.add_event(
-            "system",
-            messages.ev("已创建 API Token"),
-            f"名称：{created['name']}（权限：{created['scope']}）",
-        )
-        return created
-
-    @app.delete("/api/v1/tokens/{token_id}")
-    def remove_token(request: Request, token_id: int, user: str = Depends(require_full_admin)):  # noqa: ANN202, ARG001
-        require_csrf(request)
-        if not repo.delete_api_token(token_id):
-            raise HTTPException(status_code=404, detail="API Token 不存在")
-        repo.add_event("system", messages.ev("已吊销 API Token"), f"Token #{token_id}")
-        return {"ok": True}
-
-    # -- 一键加密备份 / 恢复 --------------------------------------------
-    @app.post("/api/v1/backup/export")
-    def backup_export(request: Request, payload: dict[str, Any], user: str = Depends(require_full_admin)):  # noqa: ANN202, ARG001
-        require_csrf(request)
-        envelope = ops.export_backup(str(payload.get("passphrase") or ""))
-        repo.add_event("system", messages.ev("已导出加密配置备份"), "PBKDF2-SHA256 + AES-256-GCM")
-        return envelope
-
-    @app.post("/api/v1/backup/import")
-    def backup_import(request: Request, payload: dict[str, Any], user: str = Depends(require_full_admin)):  # noqa: ANN202, ARG001
-        require_csrf(request)
-        backup_data = payload.get("backup")
-        if isinstance(backup_data, str):
-            try:
-                backup_data = json.loads(backup_data)
-            except json.JSONDecodeError as exc:
-                raise ValueError("备份文件内容不是合法 JSON") from exc
-        summary = ops.import_backup(
-            backup_data,
-            str(payload.get("passphrase") or ""),
-            mode=str(payload.get("mode") or "merge"),
-        )
-        repo.add_event(
-            "system",
-            messages.ev("已恢复加密配置备份"),
-            f"模式 {summary['mode']} / 实例 {summary['servers']} 台、保活 {summary['keepalives']}、换班组 {summary['groups']}、均衡组 {summary['balances']}、DNS {summary['dns_records']}",
-        )
-        return summary
-
-    # -- Prometheus 监控指标 --------------------------------------------
-    @app.get("/metrics")
-    def prometheus_metrics(user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
-        return PlainTextResponse(
-            ops.render_prometheus_metrics(),
-            media_type="text/plain; version=0.0.4; charset=utf-8",
-        )
-
     # -- ECS 失联自保保险丝（Dead-Man Local Fuse） -----------------------
+    @app.get("/api/v1/fuse/token")
+    def get_fuse_token(user: str = Depends(require_full_admin)):  # noqa: ANN202, ARG001
+        """返回或自动签发唯一只读保险丝 Token，仅允许访问 GET 接口。"""
+        tok = repo.ensure_fuse_token()
+        return {"token": tok, "prefix": tok[:14] + "…"}
+
+    @app.post("/api/v1/fuse/token/rotate")
+    def rotate_fuse_token(request: Request, user: str = Depends(require_full_admin)):  # noqa: ANN202, ARG001
+        require_csrf(request)
+        tok = repo.rotate_fuse_token()
+        repo.add_event("system", messages.ev("已轮换保险丝只读 Token"), f"新前缀：{tok[:14]}…")
+        return {"token": tok, "prefix": tok[:14] + "…"}
+
     @app.get("/api/v1/fuse/heartbeat/{server_id}")
     def fuse_heartbeat(server_id: int, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
-        """供被控 ECS 定时心跳（支持 readonly API Token），返回官方 CDT 锚点与停机阈值。"""
+        """供被控 ECS 定时心跳（支持只读保险丝 Token），返回官方 CDT 锚点与停机阈值。"""
         srv = repo.get_server(server_id)
         if srv is None:
             raise HTTPException(status_code=404, detail="实例不存在")
@@ -1955,71 +1855,17 @@ def register(app: FastAPI) -> None:
         srv = repo.get_server(sid)
         if srv is None:
             raise HTTPException(status_code=404, detail="实例不存在")
-        return ops.build_fuse_script(
+        raw_tok = str(payload.get("api_token") or "").strip() or repo.ensure_fuse_token()
+        return fuse.build_fuse_script(
             srv,
             guard_url=str(payload.get("guard_url") or ""),
-            api_token=str(payload.get("api_token") or ""),
+            api_token=raw_tok,
             action=str(payload.get("action") or "block_outbound"),
             trigger_mode=str(payload.get("trigger_mode") or "threshold"),
             grace_minutes=int(payload.get("grace_minutes") or 15),
             ssh_port=int(payload.get("ssh_port") or 22),
             rate_mbps=float(payload.get("rate_mbps") or 1.0),
         )
-
-    # -- 在线自升级 -----------------------------------------------------
-    @app.get("/api/v1/system/update")
-    def check_system_update(force: bool = False, proxy: str | None = None, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
-        config = repo.get_settings()
-        eff_proxy = (
-            proxy
-            if proxy is not None
-            else (config.get("update_github_proxy") or os.environ.get("CDT_GITHUB_PROXY") or "")
-        )
-        try:
-            return updater.check_update(settings.REPO, proxy=eff_proxy, force=force)
-        except ValueError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=502, detail=str(exc)) from None
-
-    @app.get("/api/v1/system/update/status")
-    def system_update_status(user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
-        return updater.get_status()
-
-    @app.post("/api/v1/system/update/apply")
-    def apply_system_update(
-        request: Request,
-        payload: dict[str, Any] | None = None,
-        user: str = Depends(require_full_admin),  # noqa: ARG001
-    ):  # noqa: ANN202
-        require_csrf(request)
-        body = payload or {}
-        config = repo.get_settings()
-        if "proxy" in body and body["proxy"] is not None:
-            norm_proxy = updater.normalize_proxy(str(body["proxy"] or ""))
-            repo.set_settings({"update_github_proxy": norm_proxy})
-        else:
-            norm_proxy = config.get("update_github_proxy") or os.environ.get("CDT_GITHUB_PROXY") or ""
-
-        restart_cb = getattr(request.app.state, "request_restart", None)
-        status = updater.start_upgrade(
-            settings.REPO,
-            proxy=norm_proxy,
-            force=bool(body.get("force", False)),
-            on_restart=restart_cb,
-            on_event=lambda title, detail: repo.add_event("system", messages.ev(title), detail),
-        )
-        return {"ok": True, "status": status}
-
-    @app.post("/api/v1/system/update/rollback")
-    def rollback_system_update(request: Request, user: str = Depends(require_full_admin)):  # noqa: ANN202, ARG001
-        require_csrf(request)
-        restart_cb = getattr(request.app.state, "request_restart", None)
-        status = updater.rollback(
-            on_restart=restart_cb,
-            on_event=lambda title, detail: repo.add_event("system", messages.ev(title), detail),
-        )
-        return {"ok": True, "status": status}
 
     # -- 事件 -----------------------------------------------------------
     @app.get("/api/v1/events")

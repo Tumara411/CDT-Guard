@@ -1,6 +1,6 @@
 # 架构说明
 
-本文记录 **CDT Guard（v1.0）** 的系统设计、并发与状态机约束、在线热升级护栏与安全模型，便于维护者快速把握全局。
+本文记录 **CDT Guard（v1.3）** 的系统设计、并发与状态机约束及安全模型，便于维护者快速把握全局。
 
 ## 进程模型
 
@@ -16,7 +16,6 @@ uvicorn (asyncio + GZipMiddleware + 静态强缓存)
  │     ├─ Monitor 探针线程（可选）→ 按 3–60s 拉取 Hub /api/nodes、维护 10 分钟双线速率环形缓冲、突发告警与可选辅助预停机
  │     ├─ 每分钟                 → 检查每日简报时间
  │     └─ 每小时                 → 清理过期事件、采样与失效会话
- └── updater 后台任务（按需）    → 下载、SHA-256 校验、解压激活热更包并触发原地 os.execv 重启
 ```
 
 没有外部数据库、没有消息队列。对账是幂等的，进程内通过全局锁与按组细粒度锁防止并发踩踏。
@@ -346,12 +345,12 @@ idle → starting（已下发开机、等 Running）
 
 `master.key` 丢失等于所有凭据无法解密，所以 README 里反复强调要跟 db 一起备份。
 
-## 通知、运维与在线热升级（v2.x 演进）
+## 通知、采样与失联自保（v1.3 架构收口）
 
-- **统一通知与并发派发（`app/messages.py` + `app/notify.py`）**：文案采用「墨池 · Claude」极简编辑风，统一写入结构化 `fields`（`tone / badge / summary / body_html / body_text`），分别渲染为 Telegram HTML、Bark iOS 锁屏精简正文（紧急告警自动升级 `timeSensitive`）、暖宣纸 HTML 邮件卡片与 Webhook JSON；多渠道通过线程池并发派发并共享 `requests.Session` 连接池。
+- **统一通知与并发派发（`app/messages.py` + `app/notify.py`）**：文案采用「墨池 · Claude」极简编辑风，统一写入结构化 `fields`（`tone / badge / summary / body_html / body_text`），分别渲染为 Telegram HTML、Bark iOS 锁屏精简正文（紧急告警自动升级 `timeSensitive`）与 Webhook JSON；三渠道通过线程池并发派发并共享 `requests.Session` 连接池。
 - **历史采样聚合与账期预测（`app/repo.py`）**：`traffic_samples` 默认保留 90 天（近 3 个自然月账期），提供全盘 24h 去重趋势（`traffic_trend`）与单实例 5 档周期分析（`server_traffic_history`，支持 `24h / 7d / month / 30d / 90d`，输出自然日均 vs 在线实速双口径速率、在线占比、月底预测总量与过月判定，自动处理跨月清零与边界线性插值）。
-- **无 `docker.sock` 在线热升级（`app/updater.py` + `docker-entrypoint.py`）**：CI 随 Release 发布 `cdt-guard-bundle.tar.gz` 与 `.sha256`；在线升级经 SHA-256 校验、防目录穿越解压、Python 依赖核验后落盘至 `/data/updates/releases/vX.Y.Z`，通过 `uvicorn` 优雅退出 + `os.execv` 原地替换进程保持容器 PID 1 不掉线；若连续 2 次未完成健康启动自动回滚，若基础镜像升级到 ≥ 热更版本则自动清理过期热更目录。
-- **运维与可观测（`app/ops.py`）**：提供 `PBKDF2-SHA256 + AES-256-GCM` 跨机加密备份/恢复、`readonly` / `admin` 分权 API Token（SHA-256 哈希落库）与标准 Prometheus `/metrics` 指标输出。
+- **ECS 失联自保保险丝（`app/fuse.py`）**：独立生成兼容 Alpine Linux 与 Debian/Ubuntu 的纯 POSIX `sh` + `cron` 自保脚本；认证收敛为系统自动签发且可随时轮换的唯一只读 `fuse_token`（AES-256-GCM 加密存储，同时向后兼容旧版只读 `api_tokens` 记录），默认失联达线自动阻断非 SSH 出向，管理端恢复后自动解封。
+- **无痛升级与降权启动（`app/main.py`）**：容器默认直接执行 `python -m app.main`，若为 `root` 则先将 `/data` 属主修正为 `PUID:PGID`（默认 `10001:10001`）后立即降权运行；升级统一走标准 `docker compose pull && docker compose up -d`。
 
 ## 运行环境与本地调试
 

@@ -1,9 +1,9 @@
-"""v2.0 强力优化全量回归与专项验证测试。
+"""核心增强全量回归与专项验证测试。
 
 覆盖：
 1. 核心性能与防烧钱：AcsClient 池、轮内 CDT 流量去重、并发刷新、ForceStop 紧急强停、流量/低余额/预算预警；
-2. DDNS 与通知增强：多级公共后缀识别、IPv6(AAAA)、CF 缓存与自动创建、阿里云 DNS(Alidns)、TG 反代地址；
-3. 安全与运维：HTTPS Secure Cookie、安全响应头、只读/管理 API Token、Prometheus /metrics、加密备份导出/恢复、CSV/JSON 批量导入。
+2. DDNS 与通知增强：多级公共后缀识别、IPv6(AAAA)、CF 缓存与自动创建、阿里云 DNS(Alidns)、TG 反代地址、Bark 推送；
+3. 安全与双预设：HTTPS Secure Cookie、安全响应头、唯一只读保险丝 Token（含旧版兼容）与护盾双模式预设。
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ if str(ROOT) not in sys.path:
 
 from fastapi.testclient import TestClient
 
-from app import aliyun, api, billing, db, ddns, dns, main, notify, ops, repo, settings, shift, updater
+from app import aliyun, api, billing, db, ddns, dns, fuse, main, notify, repo, settings, shift
 
 
 def _reset_db() -> None:
@@ -310,8 +310,8 @@ class TestV2Enhancements(unittest.TestCase):
             billing.refresh_server(s1, force=True)
             self.assertEqual(len(bill_warns), 2)
 
-    # 6) 安全响应头 + HTTPS Secure Cookie + API Token + Prometheus /metrics
-    def test_security_tokens_and_metrics(self) -> None:
+    # 6) 安全响应头 + HTTPS Secure Cookie + 唯一只读保险丝 Token（含旧版 readonly 兼容）+ 护盾双模式预设
+    def test_security_fuse_token_and_guard_preset(self) -> None:
         https_client = TestClient(self.app, base_url="https://testserver")
         r_setup = https_client.post(
             "/api/v1/setup",
@@ -333,7 +333,6 @@ class TestV2Enhancements(unittest.TestCase):
         set_cookies = login_res.headers.get_list("set-cookie")
         self.assertTrue(any("Secure" in c for c in set_cookies), set_cookies)
 
-        # 同时验证 HTTP 反代透传 X-Forwarded-Proto: https 也会下发 Secure Cookie
         proxy_res = self.client.post(
             "/api/v1/auth/login",
             json={"username": "admin", "password": "StrongPassword123!"},
@@ -345,32 +344,23 @@ class TestV2Enhancements(unittest.TestCase):
         csrf = https_client.cookies.get("cdt_mgmt_csrf", "")
         headers = {"X-CDT-CSRF": csrf}
 
-        # 创建 readonly 与 admin API Token
-        r_ro = https_client.post(
-            "/api/v1/tokens", json={"name": "prom", "scope": "readonly"}, headers=headers
-        )
-        self.assertEqual(r_ro.status_code, 200, r_ro.text)
-        ro_token = r_ro.json()["token"]
+        # 自动签发唯一只读保险丝 Token，且数据库内为加密密文
+        r_tok = https_client.get("/api/v1/fuse/token")
+        self.assertEqual(r_tok.status_code, 200, r_tok.text)
+        ro_token = r_tok.json()["token"]
+        self.assertTrue(ro_token.startswith("cdt_fuse_"))
+        raw_row = db.query_one("SELECT value FROM settings WHERE key='fuse_token'")
+        self.assertIsNotNone(raw_row)
+        self.assertNotEqual(raw_row["value"], ro_token)
 
-        r_adm = https_client.post(
-            "/api/v1/tokens", json={"name": "ci", "scope": "admin"}, headers=headers
-        )
-        self.assertEqual(r_adm.status_code, 200)
-        adm_token = r_adm.json()["token"]
-
-        # 新建无 Cookie 客户端测 Bearer Token
         raw_client = TestClient(self.app)
-        # 无认证访问 /metrics 被 401 拒绝
-        self.assertEqual(raw_client.get("/metrics").status_code, 401)
-        # readonly Token 可以读取 /metrics 和 /api/v1/overview
-        m_res = raw_client.get("/metrics", headers={"Authorization": f"Bearer {ro_token}"})
-        self.assertEqual(m_res.status_code, 200)
-        self.assertIn("cdt_servers_total", m_res.text)
+        # 无认证访问 /api/v1/overview 被 401 拒绝
+        self.assertEqual(raw_client.get("/api/v1/overview").status_code, 401)
+        # 唯一只读 Token 允许 GET，禁止任何 POST 写操作及读取 /api/v1/fuse/token
         self.assertEqual(
             raw_client.get("/api/v1/overview", headers={"Authorization": f"Bearer {ro_token}"}).status_code,
             200,
         )
-        # readonly Token 写操作被 403 拦截，且不能读取 /api/v1/tokens
         self.assertEqual(
             raw_client.post(
                 "/api/v1/dns/records",
@@ -380,89 +370,35 @@ class TestV2Enhancements(unittest.TestCase):
             403,
         )
         self.assertEqual(
-            raw_client.get("/api/v1/tokens", headers={"Authorization": f"Bearer {ro_token}"}).status_code,
+            raw_client.get("/api/v1/fuse/token", headers={"Authorization": f"Bearer {ro_token}"}).status_code,
             403,
         )
-        # admin Token 可以写操作（且无需 Cookie/CSRF）
-        add_res = raw_client.post(
-            "/api/v1/dns/records",
-            json={"record": "adm.example.com", "record_type": "AAAA"},
-            headers={"Authorization": f"Bearer {adm_token}"},
-        )
-        self.assertEqual(add_res.status_code, 200, add_res.text)
-        self.assertEqual(add_res.json()["record_type"], "AAAA")
 
-        # 吊销 Token 后立即失效
-        tok_id = r_ro.json()["id"]
-        self.assertEqual(https_client.delete(f"/api/v1/tokens/{tok_id}", headers=headers).status_code, 200)
-        self.assertEqual(
-            raw_client.get("/metrics", headers={"Authorization": f"Bearer {ro_token}"}).status_code, 401
-        )
+        # 旧版遗留 readonly api_tokens 仍可平滑通过验证，而旧版 admin token 不再放行写权限
+        legacy_ro = repo.create_api_token("legacy-ecs", "readonly")["token"]
+        legacy_adm = repo.create_api_token("legacy-adm", "admin")["token"]
+        self.assertTrue(repo.verify_fuse_token(legacy_ro))
+        self.assertFalse(repo.verify_fuse_token(legacy_adm))
 
-    # 7) 批量导入（CSV + JSON）与一键加密备份/恢复
-    def test_batch_import_and_encrypted_backup(self) -> None:
-        headers = self._setup_admin()
-        csv_text = (
-            "label,access_key_id,access_key_secret,region_id,instance_id,site,quota_gb,threshold_gb,force_stop\n"
-            "香港-A,LTAI111,SEC111,cn-hongkong,i-hk-a,china,200,180,true\n"
-            "香港-B,LTAI222,SEC222,cn-hongkong,i-hk-b,china,200,180,false\n"
-            "坏行,LTAI333,,cn-hongkong,i-bad,china,200,180,false\n"
-        )
-        res = self.client.post("/api/v1/servers/batch", json={"csv": csv_text}, headers=headers)
-        self.assertEqual(res.status_code, 200, res.text)
-        body = res.json()
-        self.assertEqual(len(body["created"]), 2)
-        self.assertEqual(len(body["errors"]), 1)
-
-        s1_id = body["created"][0]["id"]
-        s2_id = body["created"][1]["id"]
-        repo.add_keepalive(s1_id, True, start_time="08:00", end_time="22:00")
-        repo.ensure_dns_record("v6.example.com", record_type="AAAA")
-        repo.bind_dns_record("v6.example.com", "server", s2_id)
-        repo.set_settings({"traffic_warn_pct": "85", "notify_tg_api_base": "https://tg.example.com"})
-
-        # 导出加密备份
-        exp = self.client.post(
-            "/api/v1/backup/export", json={"passphrase": "BackupSecret99!"}, headers=headers
-        )
-        self.assertEqual(exp.status_code, 200, exp.text)
-        envelope = exp.json()
-        self.assertEqual(envelope["format"], ops.BACKUP_FORMAT)
-
-        # 错误口令应失败
-        bad = self.client.post(
-            "/api/v1/backup/import",
-            json={"backup": envelope, "passphrase": "WrongPassword", "mode": "replace"},
+        # 护盾双模式预设读写与校验
+        r_preset = https_client.post(
+            "/api/v1/settings",
+            json={"guard_preset": "max", "traffic_threshold_pct": 96},
             headers=headers,
         )
-        self.assertEqual(bad.status_code, 400)
-
-        # 清空并覆盖恢复
-        imp = self.client.post(
-            "/api/v1/backup/import",
-            json={"backup": envelope, "passphrase": "BackupSecret99!", "mode": "replace"},
+        self.assertEqual(r_preset.status_code, 200, r_preset.text)
+        got_s = https_client.get("/api/v1/settings").json()
+        self.assertEqual(got_s["guard_preset"], "max")
+        self.assertEqual(got_s["traffic_threshold_pct"], "96")
+        self.assertNotIn("email", got_s)
+        self.assertNotIn("update_github_proxy", got_s)
+        # 非法 preset 被拒绝
+        bad_preset = https_client.post(
+            "/api/v1/settings",
+            json={"guard_preset": "turbo"},
             headers=headers,
         )
-        self.assertEqual(imp.status_code, 200, imp.text)
-        summary = imp.json()
-        self.assertEqual(summary["servers"], 2)
-        self.assertEqual(summary["keepalives"], 1)
-        self.assertEqual(summary["dns_records"], 1)
-
-        # 验证恢复后凭据明文可解、保活窗口保留、DNS AAAA 绑定指向新映射的 server_id
-        restored = {s["label"]: s for s in repo.list_servers(decrypt_secret=True)}
-        self.assertEqual(restored["香港-A"]["access_key_secret"], "SEC111")
-        self.assertTrue(restored["香港-A"]["force_stop"])
-        self.assertEqual(restored["香港-B"]["access_key_secret"], "SEC222")
-        ka = repo.list_keepalives()
-        self.assertEqual(len(ka), 1)
-        self.assertEqual(ka[0]["server_id"], restored["香港-A"]["id"])
-        self.assertEqual(ka[0]["start_time"], "08:00")
-        rec = repo.get_dns_record("v6.example.com")
-        self.assertEqual(rec["record_type"], "AAAA")
-        self.assertEqual(rec["target_id"], restored["香港-B"]["id"])
-        self.assertEqual(repo.get_setting("traffic_warn_pct"), "85")
-        self.assertEqual(repo.get_setting("notify_tg_api_base"), "https://tg.example.com")
+        self.assertEqual(bad_preset.status_code, 400)
 
 
     def test_48h_duration_rotation_and_anchor_alignment(self) -> None:
@@ -805,153 +741,6 @@ class TestV2Enhancements(unittest.TestCase):
         ov_data = r_ov.json()
         self.assertIn("traffic_trend", ov_data)
         self.assertIn("bark", ov_data["notifications"])
-
-    # 12) 在线自升级：版本检查、SHA-256 校验、防穿越、依赖校验、热更激活与回滚
-    def test_online_updater_e2e_security_and_rollback(self) -> None:
-        import hashlib
-        import io
-        import tarfile
-        import time as _time
-
-        self.assertGreater(updater.parse_version("v2.10.0"), updater.parse_version("v2.3.0"))
-        self.assertEqual(updater.parse_version("2.3.0"), updater.parse_version("v2.3.0"))
-
-        def make_bundle(version: str = "9.9.9", extra_req: str = "", evil_path: str = "") -> tuple[bytes, str]:
-            buf = io.BytesIO()
-            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-                files = {
-                    "app/main.py": b"# upgraded app\n",
-                    "app/static/index.html": b"<!doctype html><html></html>",
-                    "manifest.json": json.dumps({"version": version}).encode("utf-8"),
-                    "requirements.txt": (extra_req or "fastapi>=0.115.0\nrequests>=2.32.0\n").encode("utf-8"),
-                }
-                if evil_path:
-                    files[evil_path] = b"pwned"
-                for name, raw in files.items():
-                    ti = tarfile.TarInfo(name=name)
-                    ti.size = len(raw)
-                    tf.addfile(ti, io.BytesIO(raw))
-            data = buf.getvalue()
-            return data, hashlib.sha256(data).hexdigest()
-
-        repo_slug = settings.REPO
-        bundle_url = f"https://github.com/{repo_slug}/releases/download/v9.9.9/{updater.BUNDLE_NAME}"
-        sha_url = f"https://github.com/{repo_slug}/releases/download/v9.9.9/{updater.CHECKSUM_NAME}"
-        release_json = {
-            "tag_name": "v9.9.9",
-            "html_url": f"https://github.com/{repo_slug}/releases/tag/v9.9.9",
-            "published_at": "2026-12-09T00:00:00Z",
-            "body": "- 新增在线升级测试版",
-            "assets": [
-                {"name": updater.BUNDLE_NAME, "browser_download_url": bundle_url, "size": 1024},
-                {"name": updater.CHECKSUM_NAME, "browser_download_url": sha_url, "size": 96},
-            ],
-        }
-
-        def fake_get_factory(bundle_bytes: bytes, sha_text: str):
-            def _fake_get(url: str, **_kwargs):
-                resp = mock.Mock()
-                resp.status_code = 200
-                resp.__enter__ = lambda s: s
-                resp.__exit__ = lambda s, *a: False
-                if "api.github.com" in url:
-                    resp.json.return_value = release_json
-                    resp.headers = {}
-                elif url.endswith(".sha256"):
-                    raw = sha_text.encode("utf-8")
-                    resp.headers = {"content-length": str(len(raw))}
-                    resp.iter_content = lambda chunk_size=32768: [raw]
-                else:
-                    resp.headers = {"content-length": str(len(bundle_bytes))}
-                    resp.iter_content = lambda chunk_size=32768: [bundle_bytes]
-                return resp
-
-            return _fake_get
-
-        headers = self._setup_admin()
-        updater._check_cache.clear()
-        updater._set_state(state="idle", error="", message="", target_version="")
-
-        # 1) SHA-256 篡改拦截
-        good_bytes, good_sha = make_bundle("9.9.9")
-        with mock.patch("app.updater.requests.get", side_effect=fake_get_factory(good_bytes, "0" * 64)):
-            updater._run_upgrade_worker(repo_slug, "", False, None, None)
-        self.assertEqual(updater.get_status()["state"], "error")
-        self.assertIn("SHA-256", updater.get_status()["error"])
-        self.assertIsNone(updater.read_active())
-
-        # 2) 目录穿越 tar 拦截
-        evil_bytes, evil_sha = make_bundle("9.9.9", evil_path="../../escape.txt")
-        with mock.patch("app.updater.requests.get", side_effect=fake_get_factory(evil_bytes, evil_sha)):
-            updater._run_upgrade_worker(repo_slug, "", False, None, None)
-        self.assertEqual(updater.get_status()["state"], "error")
-        self.assertIn("非法路径", updater.get_status()["error"])
-
-        # 3) 新增未安装 Python 依赖拦截
-        req_bytes, req_sha = make_bundle("9.9.9", extra_req="nonexistent-cdt-dep-xyz>=9.0\n")
-        with mock.patch("app.updater.requests.get", side_effect=fake_get_factory(req_bytes, req_sha)):
-            updater._run_upgrade_worker(repo_slug, "", False, None, None)
-        self.assertEqual(updater.get_status()["state"], "error")
-        self.assertIn("Python 依赖", updater.get_status()["error"])
-
-        # 4) 完整合法升级流程（通过 HTTP API 触发，校验激活状态 + 重启回调 + 权限拦截）
-        updater._set_state(state="idle", error="", message="")
-        restarted: list[bool] = []
-        self.app.state.request_restart = lambda: restarted.append(True)
-
-        r_tok = self.client.post("/api/v1/tokens", json={"name": "ro-upd", "scope": "readonly"}, headers=headers)
-        ro_tok = r_tok.json()["token"]
-        raw_client = TestClient(self.app)
-        self.assertEqual(
-            raw_client.post("/api/v1/system/update/apply", headers={"Authorization": f"Bearer {ro_tok}"}).status_code,
-            403,
-        )
-
-        with mock.patch(
-            "app.updater.requests.get",
-            side_effect=fake_get_factory(good_bytes, f"{good_sha}  {updater.BUNDLE_NAME}\n"),
-        ):
-            r_chk = self.client.get("/api/v1/system/update?force=1")
-            self.assertEqual(r_chk.status_code, 200, r_chk.text)
-            chk = r_chk.json()
-            self.assertTrue(chk["has_update"])
-            self.assertTrue(chk["can_hot_update"])
-            self.assertEqual(chk["latest_version"], "9.9.9")
-
-            r_apply = self.client.post(
-                "/api/v1/system/update/apply",
-                json={"proxy": "https://gh-proxy.com"},
-                headers=headers,
-            )
-            self.assertEqual(r_apply.status_code, 200, r_apply.text)
-
-            deadline = _time.time() + 5.0
-            while _time.time() < deadline:
-                st = self.client.get("/api/v1/system/update/status").json()
-                if st["state"] in ("restarting", "error"):
-                    break
-                _time.sleep(0.05)
-
-        st_final = updater.get_status()
-        self.assertEqual(st_final["state"], "restarting", st_final)
-        self.assertEqual(len(restarted), 1)
-        active = updater.read_active()
-        self.assertIsNotNone(active)
-        self.assertEqual(active["version"], "9.9.9")
-        self.assertEqual(active["status"], "pending")
-        self.assertTrue((Path(active["path"]) / "app" / "main.py").is_file())
-
-        # 5) 模拟重启后标记健康 & 执行一键回滚
-        with mock.patch.object(settings, "VERSION", "9.9.9"):
-            updater.mark_boot_healthy()
-        self.assertEqual(updater.read_active()["status"], "healthy")
-
-        updater._set_state(state="idle", error="", message="")
-        r_rb = self.client.post("/api/v1/system/update/rollback", headers=headers)
-        self.assertEqual(r_rb.status_code, 200, r_rb.text)
-        self.assertIsNone(updater.read_active())
-        self.assertEqual(len(restarted), 2)
-        updater._set_state(state="idle", error="", message="")
 
     # 13) 实例级 7 天 / 24 小时历史流量曲线、跨月归零兼容与 ETA 预测
     def test_server_traffic_history_7d_eta_and_month_reset(self) -> None:

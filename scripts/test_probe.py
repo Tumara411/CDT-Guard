@@ -37,7 +37,7 @@ if str(ROOT) not in sys.path:
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import aliyun, balance, db, main, notify, ops, probe, repo, scheduler, security, shift  # noqa: E402
+from app import aliyun, balance, db, fuse, main, notify, probe, repo, scheduler, security, shift  # noqa: E402
 
 
 def _cleanup_tmp() -> None:
@@ -603,13 +603,6 @@ class TestProbeIntegration(unittest.TestCase):
         )
         self.assertEqual(bad_res.status_code, 400)
 
-        # 测试加密备份导出/恢复保留 monitor_node_id
-        env = ops.export_backup("BackupPassphrase99")
-        ops.import_backup(env, "BackupPassphrase99", mode="replace")
-        restored = repo.list_servers()
-        self.assertEqual(len(restored), 1)
-        self.assertEqual(int(restored[0]["monitor_node_id"]), 42)
-
     def test_10_lag_aware_watermark_pool_aggregation_and_adaptive_poll(self) -> None:
         t0 = 1_700_040_000.0
         srv = _add_server(label="香港-主", ip="47.243.12.32", instance_id="i-hk-lag", used_gb=170.0, threshold_gb=190.0, checked_at=int(t0))
@@ -864,11 +857,11 @@ class TestProbeIntegration(unittest.TestCase):
             h2 = probe.fetch_node_history(repo.get_settings(), 1, hours=168, now_ts=t0 + 90)
             self.assertTrue(h2["cached"])
 
-        # 2) 只读 API Token 可正常调 /api/v1/fuse/heartbeat/{id}，但不能调 /api/v1/fuse/script
-        tok_res = client.post("/api/v1/tokens", headers=hdrs, json={"name": "fuse-test", "scope": "readonly"})
+        # 2) 自动签发唯一只读保险丝 Token，可调 /api/v1/fuse/heartbeat/{id}，写操作被 403 拒绝
+        tok_res = client.get("/api/v1/fuse/token")
         self.assertEqual(tok_res.status_code, 200, tok_res.text)
         ro_token = tok_res.json()["token"]
-        self.assertTrue(ro_token.startswith("cdt_"))
+        self.assertTrue(ro_token.startswith("cdt_fuse_"))
 
         ro_client = TestClient(main.app)
         hb = ro_client.get(
@@ -889,7 +882,7 @@ class TestProbeIntegration(unittest.TestCase):
         )
         self.assertEqual(denied.status_code, 403)
 
-        # 3) 管理员生成默认「阻断非 SSH 出向」脚本，校验防注入、防锁死护栏与 base64 一致性
+        # 3) 管理员生成默认「阻断非 SSH 出向」脚本（留空 api_token 时自动嵌入唯一 fuse_token）
         bad_url = client.post(
             "/api/v1/fuse/script",
             headers=hdrs,
@@ -903,7 +896,6 @@ class TestProbeIntegration(unittest.TestCase):
             json={
                 "server_id": srv["id"],
                 "guard_url": "https://guard.example.com/",
-                "api_token": ro_token,
                 "action": "block_outbound",
                 "trigger_mode": "threshold",
                 "grace_minutes": 15,
@@ -916,6 +908,7 @@ class TestProbeIntegration(unittest.TestCase):
         self.assertEqual(data["ssh_port"], 2222)
         script = data["script"]
         self.assertIn("CDT_GUARD_FUSE", script)
+        self.assertIn(ro_token, script)
         self.assertIn("SSH_PORT='2222'", script)
         self.assertIn("HAS_ANCHOR", script)
         self.assertIn("--reset)", script)
@@ -925,11 +918,25 @@ class TestProbeIntegration(unittest.TestCase):
         b64_part = data["install_cmd"].split("printf '%s' '")[1].split("' | base64")[0]
         self.assertEqual(base64.b64decode(b64_part).decode("utf-8"), script)
 
+        # 轮换 Token 后旧 Token 失效，新 Token 生效
+        rot = client.post("/api/v1/fuse/token/rotate", headers=hdrs)
+        self.assertEqual(rot.status_code, 200, rot.text)
+        new_tok = rot.json()["token"]
+        self.assertNotEqual(new_tok, ro_token)
+        self.assertEqual(
+            ro_client.get(f"/api/v1/fuse/heartbeat/{srv['id']}", headers={"Authorization": f"Bearer {ro_token}"}).status_code,
+            401,
+        )
+        self.assertEqual(
+            ro_client.get(f"/api/v1/fuse/heartbeat/{srv['id']}", headers={"Authorization": f"Bearer {new_tok}"}).status_code,
+            200,
+        )
+
         # 校验 rate_limit 与 poweroff 动作同样可用
-        gen_tc = ops.build_fuse_script(srv, guard_url="http://100.100.1.2:8000", action="rate_limit", rate_mbps=2.5)
+        gen_tc = fuse.build_fuse_script(srv, guard_url="http://100.100.1.2:8000", action="rate_limit", rate_mbps=2.5)
         self.assertIn("RATE_MBPS='2.5'", gen_tc["script"])
         self.assertIn("41641", gen_tc["script"])
-        gen_off = ops.build_fuse_script(srv, guard_url="https://guard.example.com", action="poweroff", trigger_mode="timeout")
+        gen_off = fuse.build_fuse_script(srv, guard_url="https://guard.example.com", action="poweroff", trigger_mode="timeout")
         self.assertIn("TRIGGER_MODE='timeout'", gen_off["script"])
         self.assertIn("poweroff", gen_off["script"])
 

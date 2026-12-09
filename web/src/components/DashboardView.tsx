@@ -519,7 +519,7 @@ export default function DashboardView({
   return (
     <>
       {/* Hero 遥测带（状态胶囊与双主指标共用两列垂线网格） */}
-      <section className={`ink-hero-bleed${scene === 'wraith' ? ' is-wraith' : ''}`} aria-label="运行总览">
+      <section className="ink-hero-bleed" aria-label="运行总览">
         <KoiPondCanvas scene={scene} />
         <div className="ink-hero-inner">
           <div className="ink-hero-left ink-hero-text" data-pond-dim="" data-sky-dim="">

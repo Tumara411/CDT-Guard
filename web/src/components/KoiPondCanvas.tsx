@@ -1,7 +1,6 @@
 import { useEffect, useRef } from 'react'
 import type { SceneMode } from '../types'
 import type { Box, PondInstance } from '../vendor/ascii-pond/pond.js'
-import type { Sky } from '../vendor/ascii-ghost/scene.js'
 
 export type { SceneMode }
 
@@ -75,9 +74,8 @@ function followHostLayout(host: Element | null, measure: () => void): () => void
 }
 
 /**
- * 墨池互动字符场景画布（直接集成两个 MIT 原版开源引擎）：
- * - 锦鲤（stqfdyr/ascii-pond）：点击留白投食泛起水波，锦鲤争相游来啄食；鼠标悬停拨水吸引游鱼。
- * - 幽灵（Ethan2258/ascii-ghost）：点击留白激起涟漪引来好奇幽灵探查；静置鼠标吸引幽灵靠拢。
+ * 墨池锦鲤字符场景画布（集成 MIT 原版开源引擎 stqfdyr/ascii-pond）：
+ * - 锦鲤（koi）：点击留白投食泛起水波，锦鲤争相游来啄食；鼠标悬停拨水吸引游鱼。
  * - 收起（off）：不挂载任何画布与动画循环，零性能开销。
  */
 export default function KoiPondCanvas({ scene }: { scene: SceneMode }) {
@@ -131,35 +129,6 @@ export default function KoiPondCanvas({ scene }: { scene: SceneMode }) {
           themeObserver?.disconnect()
           unfollow()
           pond.destroy()
-        }
-      })
-    } else if (scene === 'wraith') {
-      void import('../vendor/ascii-ghost/scene.js').then(({ mount }) => {
-        if (disposed || !canvas.isConnected) return
-        const sky: Sky = mount(canvas, {
-          theme: isDarkTheme() ? 'dark' : 'light',
-          leftTree: false,
-          fps: SCENE_FPS,
-          maxDpr: sceneDpr,
-        })
-        const unfollow = followHostLayout(canvas.parentElement, () => sky.measure())
-
-        let lastDark = isDarkTheme()
-        themeObserver = new MutationObserver(() => {
-          const nextDark = isDarkTheme()
-          if (nextDark === lastDark) return
-          lastDark = nextDark
-          void sky.setTheme(!nextDark, { duration: 420 })
-        })
-        themeObserver.observe(document.documentElement, {
-          attributes: true,
-          attributeFilter: ['data-theme'],
-        })
-
-        cleanup = () => {
-          themeObserver?.disconnect()
-          unfollow()
-          sky.destroy()
         }
       })
     }

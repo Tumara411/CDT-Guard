@@ -6,44 +6,17 @@ from contextlib import asynccontextmanager
 import json
 import logging
 import os
-import sys
-import threading
-import time
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import AsyncIterator
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import api, db, dns, repo, scheduler, security, settings, updater
+from . import api, db, dns, repo, scheduler, security, settings
 
 log = logging.getLogger("cdt-guard")
-_uvicorn_server: Any = None
-_restart_requested = False
-
-
-def request_restart(delay: float = 0.6) -> None:
-    """标记重启并在极短延迟后触发 Uvicorn 优雅退出，随后由 run() 原地 execv 拉起新版本。"""
-    global _restart_requested
-    _restart_requested = True
-
-    def _trigger() -> None:
-        time.sleep(max(0.1, delay))
-        srv = _uvicorn_server
-        if srv is not None:
-            srv.should_exit = True
-        else:
-            # 兜底：若以非 run() 方式启动，发 SIGTERM 给自身让外部守护进程/容器拉起
-            try:
-                import signal
-
-                os.kill(os.getpid(), signal.SIGTERM)
-            except OSError:
-                pass
-
-    threading.Thread(target=_trigger, name="cdt-restart-trigger", daemon=True).start()
 
 
 def _static_dir() -> Path | None:
@@ -78,7 +51,6 @@ def create_app() -> FastAPI:
         except Exception:  # noqa: BLE001
             log.exception("DNS 绑定初始化失败，等待下次对账重试")
         scheduler.start()
-        updater.mark_boot_healthy()
         log.info("%s v%s 已启动，数据目录 %s", settings.BRAND, settings.VERSION, settings.DATA_DIR)
         try:
             yield
@@ -112,7 +84,6 @@ def create_app() -> FastAPI:
             response.headers.setdefault("Cache-Control", "no-cache")
         return response
 
-    app.state.request_restart = request_restart
     api.register(app)
 
     static = _static_dir()
@@ -180,54 +151,57 @@ def _bootstrap_admin() -> None:
     log.info("已根据环境变量创建管理员 %s", username)
 
 
-app = create_app()
-
-
-def _exec_restart() -> None:
-    """原地替换进程（保持容器 PID 1 不退出），重新走入口脚本加载激活的新版本。"""
-    entrypoint = (os.environ.get("CDT_ENTRYPOINT") or "").strip()
-    if entrypoint and Path(entrypoint).is_file():
-        log.info("正在通过入口脚本原地重启：%s", entrypoint)
-        os.execv(sys.executable, [sys.executable, entrypoint])
-
-    # 裸机直接 python -m app.main 启动时的原地重启路径
-    active = updater.read_active()
-    if active and active.get("path"):
-        target = Path(str(active["path"])).resolve()
-        if (target / "app" / "main.py").is_file():
-            os.chdir(str(target))
-            old_pp = os.environ.get("PYTHONPATH") or ""
-            os.environ["PYTHONPATH"] = f"{target}{os.pathsep}{old_pp}" if old_pp else str(target)
-            os.environ["CDT_ACTIVE_OVERLAY"] = str(target)
-            log.info("正在切换至在线升级目录原地重启：%s", target)
-            os.execv(sys.executable, [sys.executable, "-m", "app.main"])
-
-    builtin_dir = updater.builtin_app_dir()
-    os.chdir(str(builtin_dir))
-    os.environ.pop("CDT_ACTIVE_OVERLAY", None)
-    log.info("正在切回内置目录原地重启：%s", builtin_dir)
-    os.execv(sys.executable, [sys.executable, "-m", "app.main"])
+def _drop_privileges_if_root() -> None:
+    """容器以 root 启动时先修正 /data 属主，再降权到非 root 用户运行。"""
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return
+    if os.environ.get("CDT_ALLOW_ROOT") == "1":
+        return
+    try:
+        uid = int(os.environ.get("PUID") or "10001")
+        gid = int(os.environ.get("PGID") or "10001")
+    except ValueError:
+        uid, gid = 10001, 10001
+    if uid <= 0:
+        return
+    data_dir = settings.DATA_DIR
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chown(data_dir, uid, gid)
+        except OSError:
+            pass
+        for root_dir, dirs, files in os.walk(data_dir):
+            for name in (*dirs, *files):
+                target = os.path.join(root_dir, name)
+                if not os.path.islink(target):
+                    try:
+                        os.chown(target, uid, gid)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    os.setgroups([])
+    os.setgid(gid)
+    os.setuid(uid)
+    os.environ["HOME"] = "/home/cdt" if uid == 10001 else "/tmp"
 
 
 def run() -> None:
-    global _uvicorn_server
     import uvicorn
 
-    # 直接传 app 对象，避免 uvicorn 再 import 一次 app.main（那样会重复建 app、重复初始化）
-    config = uvicorn.Config(
-        app,
+    _drop_privileges_if_root()
+    application = create_app()
+    uvicorn.run(
+        application,
         host=settings.LISTEN_HOST,
         port=settings.LISTEN_PORT,
         log_level=os.environ.get("CDT_LOG_LEVEL", "info").lower(),
         access_log=False,
     )
-    server = uvicorn.Server(config)
-    _uvicorn_server = server
-    server.run()
-    _uvicorn_server = None
-    if _restart_requested:
-        _exec_restart()
 
 
 if __name__ == "__main__":
     run()
+else:
+    app = create_app()

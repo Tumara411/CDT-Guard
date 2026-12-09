@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Activity, Globe2, KeyRound, MapPin, Server, TriangleAlert } from 'lucide-react'
+import { Activity, ChevronDown, ChevronUp, Globe2, KeyRound, MapPin, Server, SlidersHorizontal, TriangleAlert } from 'lucide-react'
 import { api, post } from '../api'
 import { DEFAULT_REGION, GROUP_ORDER, poolOf, regionsFor } from '../regions'
 import type { ProbeNodeOption, Server as ServerType, SiteType, StopMode } from '../types'
@@ -85,6 +85,7 @@ export default function ServerDialog({
   const [badField, setBadField] = useState('')
   const [busy, setBusy] = useState(false)
   const [confirmStop, setConfirmStop] = useState(false)
+  const [advOpen, setAdvOpen] = useState(false)
 
   function update<K extends keyof typeof form>(key: K, value: (typeof form)[K]) {
     setForm((current) => ({ ...current, [key]: value }))
@@ -180,6 +181,7 @@ export default function ServerDialog({
     const quota = Number(form.quota_gb)
     const threshold = Number(form.threshold_gb)
     if (!Number.isFinite(quota) || quota <= 0) {
+      setAdvOpen(true)
       fail('quota', '总配额必须是大于 0 的数字')
       return
     }
@@ -326,99 +328,121 @@ export default function ServerDialog({
         />
       </div>
 
-      <div className="grid-2">
-        <div className="field">
-          <label htmlFor="quota">
-            总配额（GB）<span className="req" aria-hidden="true">*</span>
-          </label>
-          <input
-            id="quota"
-            aria-invalid={badField === 'quota'}
-            className="input"
-            type="number"
-            min={1}
-            value={form.quota_gb}
-            onChange={(event) => changeQuota(Number(event.target.value))}
-          />
-        </div>
-        <div className="field">
-          <label htmlFor="threshold">
-            停机阈值（GB）<span className="req" aria-hidden="true">*</span>
-          </label>
-          <input
-            id="threshold"
-            aria-invalid={badField === 'threshold'}
-            className="input"
-            type="number"
-            min={1}
-            max={form.quota_gb}
-            value={form.threshold_gb}
-            onChange={(event) => update('threshold_gb', Number(event.target.value))}
-          />
-          <div className="hint">达线自动停机或故障转移（探针预停机开启时可安全上调至 192–196 GB）</div>
-        </div>
-      </div>
-
       <div className="field">
-        <label>
-          停机模式<span className="req" aria-hidden="true">*</span>
+        <label htmlFor="threshold">
+          停机阈值（GB）<span className="req" aria-hidden="true">*</span>
         </label>
-        <Segmented value={form.stop_mode} options={STOP_MODE_OPTIONS} onChange={(value) => update('stop_mode', value)} />
+        <input
+          id="threshold"
+          aria-invalid={badField === 'threshold'}
+          className="input tnum"
+          type="number"
+          min={1}
+          max={form.quota_gb}
+          value={form.threshold_gb}
+          onChange={(event) => update('threshold_gb', Number(event.target.value))}
+        />
         <div className="hint">
-          保活、换班休班、超限与手动关机的所有停机动作都按这里执行。普通停机仍按规格收费；
-          本地盘 / 包年包月 / GPU 等规格不支持节省停机，会自动退化为普通停机。
+          当前默认配额 {form.quota_gb} GB，达线自动停机或故障转移（开启极限榨干可安全设为 192–196 GB）
         </div>
       </div>
 
-      <Switch
-        label="默认强制停机（ForceStop）"
-        hint="开启后每次停机直接强制断电，响应更快且不会因系统卡死超时；未开启时仅在流量超限/全局熔断时自动强制停机（可在「设置 → 常规设置」调整）。"
-        checked={form.force_stop}
-        onChange={(value) => update('force_stop', value)}
-      />
+      <div className="probe-guide" style={{ marginTop: 4 }}>
+        <button
+          type="button"
+          className="probe-guide-toggle"
+          aria-expanded={advOpen}
+          onClick={() => setAdvOpen((v) => !v)}
+        >
+          <span>
+            <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
+              <SlidersHorizontal size={13} />
+              高级选项
+            </strong>
+            <em>
+              配额 {form.quota_gb} GB · {form.stop_mode === 'StopCharging' ? '节省停机' : '普通停机'}
+              {form.monitor_node_id > 0 ? ` · 探针 #${form.monitor_node_id}` : ''}
+            </em>
+          </span>
+          {advOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+        </button>
 
-      {(probeEnabled || form.monitor_node_id !== 0) && (
-        <div className="field">
-          <label htmlFor="monitorNode">
-            <Activity size={12} /> Monitor 探针节点绑定
-          </label>
-          <select
-            id="monitorNode"
-            className="select"
-            value={form.monitor_node_id}
-            onChange={(event) => update('monitor_node_id', Number(event.target.value))}
-          >
-            <option value={0}>自动匹配（默认 · 优先 IP，其次别名）</option>
-            <option value={-1}>不绑定探针</option>
-            {probeNodes.map((n) => (
-              <option key={n.id} value={n.id}>
-                #{n.id} {n.name}
-                {n.ip ? ` (${n.ip})` : ''}
-                {n.online ? ' · 在线' : ' · 离线'}
-              </option>
-            ))}
-            {form.monitor_node_id > 0 &&
-              !probeNodes.some((n) => n.id === form.monitor_node_id) && (
-                <option value={form.monitor_node_id}>
-                  #{form.monitor_node_id}（当前节点未在缓存列表）
-                </option>
-              )}
-          </select>
-          <div className="hint">
-            自动匹配在 NAT / 多 IP / 别名不同时可手动指定；设为「不绑定」则该实例不展示探针遥测。
+        {advOpen && (
+          <div className="probe-guide-body ops-card" style={{ background: 'transparent', border: 0 }}>
+            <div className="grid-2">
+              <div className="field">
+                <label htmlFor="quota">
+                  总配额（GB）<span className="req" aria-hidden="true">*</span>
+                </label>
+                <input
+                  id="quota"
+                  aria-invalid={badField === 'quota'}
+                  className="input tnum"
+                  type="number"
+                  min={1}
+                  value={form.quota_gb}
+                  onChange={(event) => changeQuota(Number(event.target.value))}
+                />
+              </div>
+              <div className="field">
+                <label>停机模式</label>
+                <Segmented
+                  value={form.stop_mode}
+                  options={STOP_MODE_OPTIONS}
+                  onChange={(value) => update('stop_mode', value)}
+                />
+              </div>
+            </div>
+
+            <Switch
+              label="默认强制停机（ForceStop）"
+              hint="关闭时仅流量超限/熔断强停；开启后常规休班与手动关机也直接强停。"
+              checked={form.force_stop}
+              onChange={(value) => update('force_stop', value)}
+            />
+
+            {(probeEnabled || form.monitor_node_id !== 0) && (
+              <div className="field">
+                <label htmlFor="monitorNode">
+                  <Activity size={12} /> Monitor 探针节点绑定
+                </label>
+                <select
+                  id="monitorNode"
+                  className="select"
+                  value={form.monitor_node_id}
+                  onChange={(event) => update('monitor_node_id', Number(event.target.value))}
+                >
+                  <option value={0}>自动匹配（默认 · 优先 IP，其次别名）</option>
+                  <option value={-1}>不绑定探针</option>
+                  {probeNodes.map((n) => (
+                    <option key={n.id} value={n.id}>
+                      #{n.id} {n.name}
+                      {n.ip ? ` (${n.ip})` : ''}
+                      {n.online ? ' · 在线' : ' · 离线'}
+                    </option>
+                  ))}
+                  {form.monitor_node_id > 0 &&
+                    !probeNodes.some((n) => n.id === form.monitor_node_id) && (
+                      <option value={form.monitor_node_id}>
+                        #{form.monitor_node_id}（当前节点未在缓存列表）
+                      </option>
+                    )}
+                </select>
+              </div>
+            )}
+
+            <div className="field">
+              <label htmlFor="remark">备注</label>
+              <input
+                id="remark"
+                className="input"
+                value={form.remark}
+                onChange={(event) => update('remark', event.target.value)}
+                placeholder="可选"
+              />
+            </div>
           </div>
-        </div>
-      )}
-
-      <div className="field">
-        <label htmlFor="remark">备注</label>
-        <input
-          id="remark"
-          className="input"
-          value={form.remark}
-          onChange={(event) => update('remark', event.target.value)}
-          placeholder="可选"
-        />
+        )}
       </div>
 
       {error && (

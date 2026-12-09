@@ -147,44 +147,6 @@ jobs:
           # 完整拉取历史与全部 tag 对象，配合下面显式重拉 annotated tag 使用
           fetch-depth: 0
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: web/package-lock.json
-
-      - name: 构建在线升级包（app + 前端静态资源 + SHA-256）
-        run: |
-          set -euo pipefail
-          cd web
-          npm ci --ignore-scripts
-          npm run build
-          cd ..
-
-          ver="$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' app/settings.py)"
-          sha="$(git rev-parse HEAD)"
-          built_at="$(git log -1 --format=%cI)"
-          req_sha="$(sha256sum requirements.txt | awk '{print $1}')"
-
-          rm -rf dist stage_bundle
-          mkdir -p dist stage_bundle
-          cp -r app stage_bundle/app
-          find stage_bundle/app -name '__pycache__' -type d -exec rm -rf {} +
-          find stage_bundle/app -name '*.pyc' -delete
-          cp requirements.txt stage_bundle/requirements.txt
-          cat > stage_bundle/manifest.json <<EOF
-          {
-            "version": "${ver}",
-            "commit": "${sha}",
-            "built_at": "${built_at}",
-            "requirements_sha256": "${req_sha}"
-          }
-          EOF
-
-          tar -czf dist/cdt-guard-bundle.tar.gz -C stage_bundle .
-          (cd dist && sha256sum cdt-guard-bundle.tar.gz > cdt-guard-bundle.tar.gz.sha256)
-          ls -lh dist/
-
       - name: 读取标签变更说明
         id: notes
         run: |
@@ -207,6 +169,3 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
           body: ${{ steps.notes.outputs.body }}
-          files: |
-            dist/cdt-guard-bundle.tar.gz
-            dist/cdt-guard-bundle.tar.gz.sha256

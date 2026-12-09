@@ -84,6 +84,17 @@ const RANGE_TITLES: Record<RangeKey, string> = {
 const CACHE_TTL_MS = 40_000
 const PROBE_BG_REFRESH_MS = 45_000
 const DRAWER_WIDE_KEY = 'cdt_drawer_wide'
+const PROBE_HOURS_KEY = 'cdt_probe_hours'
+
+function readStoredProbeHours(fallback: number): number {
+  try {
+    const raw = Number(localStorage.getItem(PROBE_HOURS_KEY))
+    if ([1, 6, 24, 168].includes(raw)) return raw
+  } catch {
+    /* ignore */
+  }
+  return [1, 6, 24, 168].includes(fallback) ? fallback : 6
+}
 
 function readDrawerWide(): boolean {
   try {
@@ -169,10 +180,18 @@ export default function TrafficHistoryModal({
   const [hoverIdx, setHoverIdx] = useState<number | null>(null)
   const [hoverBarIdx, setHoverBarIdx] = useState<number | null>(null)
 
-  // Monitor 探针历史与延迟曲线状态
-  const [pingHours, setPingHours] = useState<number>(() =>
-    [1, 6, 24].includes(defaultPingHours) ? defaultPingHours : 6,
+  // Monitor 探针历史与延迟曲线状态（窗口偏好存在本地浏览器，无需占用后端设置）
+  const [pingHours, setPingHoursState] = useState<number>(() =>
+    readStoredProbeHours(defaultPingHours),
   )
+  const setPingHours = (hours: number) => {
+    setPingHoursState(hours)
+    try {
+      localStorage.setItem(PROBE_HOURS_KEY, String(hours))
+    } catch {
+      /* ignore */
+    }
+  }
   const [trimPeaks, setTrimPeaks] = useState(false)
   const [probeLoading, setProbeLoading] = useState(false)
   const [probeRefreshing, setProbeRefreshing] = useState(false)

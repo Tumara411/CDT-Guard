@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "cdt-guard"
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 
 DATA_DIR = Path(os.environ.get("CDT_DATA_DIR", "./data")).resolve()
 _LEGACY_DB_PATH = DATA_DIR / "cdt-management.db"
@@ -130,8 +130,8 @@ def ensure_dirs() -> None:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         LOG_DIR.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        # 正常路径下 docker-entrypoint.py 已经把属主修好了，走到这里基本是
-        # 只读挂载、NFS root_squash，或者有人绕过了入口脚本直接跑 app.main。
+        # 正常路径下容器启动阶段已自动把 /data 属主修为 10001:10001，走到这里基本是
+        # 只读挂载、NFS root_squash，或宿主机手动以只读用户启动。
         uid = os.getuid() if hasattr(os, "getuid") else "?"
         raise RuntimeError(
             f"数据目录 {DATA_DIR} 不可写（当前 uid {uid}，{type(exc).__name__}: {exc}）。\n"

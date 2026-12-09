@@ -99,34 +99,10 @@ type GlobeColors = {
   marker: string
   offline: string
   dark: boolean
-  wraith: boolean
 }
 
 function readColors(): GlobeColors {
-  const root = document.documentElement
-  const dark = root.dataset.theme === 'dark'
-  const wraith = root.dataset.scene === 'wraith'
-  if (wraith) {
-    return dark
-      ? {
-          fg: '#e6e9e8',
-          globe: '#101312',
-          land: '#d8dfdc',
-          marker: '#b8d0ff',
-          offline: '#66706c',
-          dark: true,
-          wraith: true,
-        }
-      : {
-          fg: '#151918',
-          globe: '#cdd3d1',
-          land: '#1d2321',
-          marker: '#2f5a92',
-          offline: '#5f6763',
-          dark: false,
-          wraith: true,
-        }
-  }
+  const dark = document.documentElement.dataset.theme === 'dark'
   return dark
     ? {
         fg: '#f2ece5',
@@ -135,7 +111,6 @@ function readColors(): GlobeColors {
         marker: '#e8906f',
         offline: '#7d776f',
         dark: true,
-        wraith: false,
       }
     : {
         fg: '#262523',
@@ -144,7 +119,6 @@ function readColors(): GlobeColors {
         marker: '#c8623f',
         offline: '#8f8a83',
         dark: false,
-        wraith: false,
       }
 }
 
@@ -357,24 +331,14 @@ export default function RegionGlobe({
       const cy = size / 2
       ctx.clearRect(0, 0, size, size)
 
-      const gradKey = `${size}:${colors.dark ? 1 : 0}:${colors.wraith ? 1 : 0}`
+      const gradKey = `${size}:${colors.dark ? 1 : 0}`
       if (!cachedGrad || cachedGrad.key !== gradKey) {
-        const haloColor = colors.dark
-          ? colors.wraith
-            ? 'rgba(216,223,220,0.08)'
-            : 'rgba(255,247,240,0.07)'
-          : colors.wraith
-            ? 'rgba(29,35,33,0.07)'
-            : 'rgba(38,37,35,0.06)'
+        const haloColor = colors.dark ? 'rgba(255,247,240,0.07)' : 'rgba(38,37,35,0.06)'
         const halo = ctx.createRadialGradient(cx, cy, r * 0.96, cx, cy, r + PAD)
         halo.addColorStop(0, haloColor)
         halo.addColorStop(1, 'rgba(0,0,0,0)')
 
-        const shadeColor = colors.dark
-          ? 'rgba(0,0,0,0.24)'
-          : colors.wraith
-            ? 'rgba(29,35,33,0.09)'
-            : 'rgba(38,37,35,0.08)'
+        const shadeColor = colors.dark ? 'rgba(0,0,0,0.24)' : 'rgba(38,37,35,0.08)'
         const shade = ctx.createRadialGradient(cx, cy, r * 0.8, cx, cy, r)
         shade.addColorStop(0, 'rgba(0,0,0,0)')
         shade.addColorStop(1, shadeColor)
@@ -583,11 +547,7 @@ export default function RegionGlobe({
         spin.lat = nextLat.velocity
       }
 
-      const root = document.documentElement
-      if (
-        colors.dark !== (root.dataset.theme === 'dark') ||
-        colors.wraith !== (root.dataset.scene === 'wraith')
-      ) {
+      if (colors.dark !== (document.documentElement.dataset.theme === 'dark')) {
         colors = readColors()
         cachedGrad = null
       }

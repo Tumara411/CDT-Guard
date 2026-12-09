@@ -1,6 +1,8 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
-import './skins/classic.css'
+import './styles.css'
+import './layout.css'
+import './skins/claude-inkpond.css'
 import App from './App'
 
 const container = document.getElementById('root')

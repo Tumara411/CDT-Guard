@@ -21,12 +21,12 @@ SENSITIVE_SETTINGS = {
     "ddns_cf_key",
     "ddns_ali_sk",
     "notify_tg_token",
-    "notify_mail_password",
     "notify_wh_headers",
     "notify_bark_key",
     "probe_password",
     "probe_cookie",
     "probe_headers",
+    "fuse_token",
 }
 
 
@@ -182,6 +182,42 @@ def is_session_revoked(token_id: str) -> bool:
 # --------------------------------------------------------------------------
 
 API_TOKEN_SCOPES = ("readonly", "admin")
+
+
+def ensure_fuse_token() -> str:
+    """获取或自动生成单把全局只读失联保险丝 Token（AES-GCM 加密存 settings）。"""
+    import secrets as _secrets
+
+    cur = get_setting("fuse_token", "").strip()
+    if cur:
+        return cur
+    raw = "cdt_fuse_" + _secrets.token_urlsafe(28)
+    set_settings({"fuse_token": raw})
+    return raw
+
+
+def rotate_fuse_token() -> str:
+    """轮换全局只读失联保险丝 Token（旧 Token 立即失效）。"""
+    import secrets as _secrets
+
+    raw = "cdt_fuse_" + _secrets.token_urlsafe(28)
+    set_settings({"fuse_token": raw})
+    return raw
+
+
+def verify_fuse_token(raw: str) -> bool:
+    """校验只读保险丝 Bearer Token（兼容历史已签发的 readonly api_tokens 行）。"""
+    import hmac as _hmac
+
+    candidate = str(raw or "").strip()
+    if not candidate:
+        return False
+    saved = get_setting("fuse_token", "").strip()
+    if saved and _hmac.compare_digest(candidate, saved):
+        return True
+    # 兼容 v1.2.x 期间已部署到 ECS 的历史 readonly api_token，避免升级后失联
+    legacy = lookup_api_token(candidate)
+    return bool(legacy and str(legacy.get("scope") or "readonly") == "readonly")
 
 
 def _token_hash(raw: str) -> str:

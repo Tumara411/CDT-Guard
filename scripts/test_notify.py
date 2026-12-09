@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""通知渠道的健壮性测试：Webhook 模板转义、邮件发信人兜底。
+"""通知渠道的健壮性测试：Webhook 模板转义与敏感凭据脱敏。
 
-不真发任何请求 —— requests / smtplib 全部换成记录参数的桩。
+不真发任何请求 —— requests 全部换成记录参数的桩。
 跑法：python scripts/test_notify.py
 """
 
@@ -97,81 +97,6 @@ class WebhookTpl(unittest.TestCase):
         self.assertEqual(self.sent["data"].decode("utf-8"), "title=标题&text=甲\\n乙")
 
 
-class _FakeSMTP:
-    instances: list["_FakeSMTP"] = []
-
-    def __init__(self, host, port, *args, **kwargs):
-        self.host = host
-        self.port = port
-        self.login_args = None
-        self.mail = None
-        _FakeSMTP.instances.append(self)
-
-    def login(self, username, password):
-        self.login_args = (username, password)
-
-    def sendmail(self, sender, recipients, body):
-        self.mail = (sender, recipients, body)
-
-    def quit(self):
-        return None
-
-    def starttls(self, *args, **kwargs):
-        return None
-
-
-class EmailFrom(unittest.TestCase):
-    """只填主机 + 收件人（不填 SMTP 账号）是合法配置，MAIL FROM 不能是空的。"""
-
-    def setUp(self) -> None:
-        _FakeSMTP.instances.clear()
-        self._orig_ssl = notify.smtplib.SMTP_SSL
-        self._orig_smtp = notify.smtplib.SMTP
-        notify.smtplib.SMTP_SSL = _FakeSMTP
-        notify.smtplib.SMTP = _FakeSMTP
-
-    def tearDown(self) -> None:
-        notify.smtplib.SMTP_SSL = self._orig_ssl
-        notify.smtplib.SMTP = self._orig_smtp
-
-    def _config(self, **overrides: str) -> dict[str, str]:
-        config = {
-            "notify_mail_enabled": "1",
-            "notify_mail_host": "smtp.example.com",
-            "notify_mail_port": "465",
-            "notify_mail_security": "ssl",
-            "notify_mail_username": "",
-            "notify_mail_password": "",
-            "notify_mail_to": "admin@example.com",
-        }
-        config.update(overrides)
-        return config
-
-    def test_sender_falls_back_to_recipient(self):
-        """没填 SMTP 账号时用收件人兜底，否则空 from 会被 SMTP 直接拒信。"""
-        notify.send(self._config(), "email", notify.Message("test", "标题", "<p>x</p>", "x"))
-
-        server = _FakeSMTP.instances[-1]
-        self.assertIsNotNone(server.mail)
-        sender, recipients, _body = server.mail
-        self.assertEqual(sender, "admin@example.com")
-        self.assertEqual(recipients, ["admin@example.com"])
-        self.assertIsNone(server.login_args)  # 没密码就别去登录
-
-    def test_username_used_when_present(self):
-        """填了账号就用账号，别被兜底逻辑盖掉。"""
-        notify.send(
-            self._config(notify_mail_username="bot@example.com", notify_mail_password="pass1234"),
-            "email",
-            notify.Message("test", "标题", "<p>x</p>", "x"),
-        )
-
-        server = _FakeSMTP.instances[-1]
-        assert server.mail is not None
-        self.assertEqual(server.mail[0], "bot@example.com")
-        self.assertEqual(server.login_args, ("bot@example.com", "pass1234"))
-
-
 class ErrorRedaction(unittest.TestCase):
     """通知失败时不能把 token / 密码弹到浏览器或写进日志。
 
@@ -196,17 +121,17 @@ class ErrorRedaction(unittest.TestCase):
         text = notify.safe_error("连接失败 /botabc123SECRET_TOKEN/sendMessage timeout")
         self.assertNotIn("abc123SECRET_TOKEN", text)
 
-    def test_safe_error_masks_webhook_url_and_mail_password(self):
+    def test_safe_error_masks_webhook_url_and_fuse_token(self):
         config = {
             "notify_wh_url": "https://example.com/hook?key=TOPSECRET123",
-            "notify_mail_password": "pass1234",
+            "fuse_token": "cdtg_secret_fuse_9999",
         }
         text = notify.safe_error(
-            "发送到 https://example.com/hook?key=TOPSECRET123 失败，登录密码 pass1234 被拒",
+            "发送到 https://example.com/hook?key=TOPSECRET123 失败，附带 cdtg_secret_fuse_9999 被拒",
             config,
         )
         self.assertNotIn("TOPSECRET123", text)
-        self.assertNotIn("pass1234", text)
+        self.assertNotIn("cdtg_secret_fuse_9999", text)
 
     def test_send_all_result_and_log_are_redacted(self):
         token = "abc123SECRET_TOKEN"

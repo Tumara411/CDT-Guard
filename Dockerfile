@@ -29,15 +29,14 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 COPY --from=frontend /src/app/static ./app/static
-COPY docker-entrypoint.py ./docker-entrypoint.py
 
 RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin cdt \
     && mkdir -p /data \
     && chown -R cdt:cdt /data /app
 
-# 故意不写 USER：入口脚本要先以 root 修好 bind mount 目录的属主（宿主机目录通常属于 root），
-# 修完立刻 setuid 降权到 10001 再拉起应用。业务进程始终不以 root 运行。
-# 想彻底不给容器 root 也可以：docker run --user 10001:10001，脚本会跳过降权那一步。
+# 故意不写 USER：应用启动前会先以 root 修好 bind mount 目录 /data 的属主，
+# 修完立刻 setuid 降权到 10001（或 PUID/PGID）再拉起服务。业务进程始终不以 root 运行。
+# 想彻底不给容器 root 也可以：docker run --user 10001:10001，应用会自动跳过降权步骤。
 VOLUME ["/data"]
 EXPOSE 8080
 
@@ -54,4 +53,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 
 STOPSIGNAL SIGTERM
 
-ENTRYPOINT ["python", "/app/docker-entrypoint.py"]
+ENTRYPOINT ["python", "-m", "app.main"]

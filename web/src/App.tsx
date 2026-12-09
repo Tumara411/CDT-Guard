@@ -5,7 +5,6 @@ import {
   EyeOff,
   Fish,
   Gauge,
-  Ghost,
   Globe2,
   HeartPulse,
   LoaderCircle,
@@ -210,7 +209,7 @@ export default function App() {
   // 轮询连续失败两轮以上才置 true：偶发一次抖动静默跳过，别每分钟弹一次提示
   const [stale, setStale] = useState(false)
   const [scene, setScene] = useState<SceneMode>(() => readStoredScene())
-  const [openMenu, setOpenMenu] = useState<'scene' | 'theme' | null>(null)
+  const [openMenu, setOpenMenu] = useState<'theme' | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
   const polling = useRef<number | null>(null)
   const pollingBusy = useRef(false)
@@ -929,57 +928,16 @@ export default function App() {
         </nav>
 
         <div className="sidebar-foot" ref={menuRef}>
-          <div className="header-menu-wrap">
-            <button
-              type="button"
-              className={`header-icon-btn icon-only${openMenu === 'scene' ? ' is-active' : ''}`}
-              title={`场景：${scene === 'koi' ? '锦鲤' : scene === 'wraith' ? '幽灵' : '收起'}`}
-              aria-label="背景场景"
-              onClick={() => setOpenMenu((cur) => (cur === 'scene' ? null : 'scene'))}
-            >
-              {scene === 'koi' ? (
-                <Fish size={15} />
-              ) : scene === 'wraith' ? (
-                <Ghost size={15} />
-              ) : (
-                <EyeOff size={15} />
-              )}
-            </button>
-            {openMenu === 'scene' && (
-              <div className="ink-popover" role="menu">
-                <button
-                  type="button"
-                  role="menuitem"
-                  className={`ink-popover-item${scene === 'koi' ? ' is-selected' : ''}`}
-                  onClick={() => selectScene('koi')}
-                >
-                  <Fish size={14} />
-                  <span>锦鲤</span>
-                  {scene === 'koi' && <Check size={14} className="check" />}
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className={`ink-popover-item${scene === 'wraith' ? ' is-selected' : ''}`}
-                  onClick={() => selectScene('wraith')}
-                >
-                  <Ghost size={14} />
-                  <span>幽灵</span>
-                  {scene === 'wraith' && <Check size={14} className="check" />}
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className={`ink-popover-item${scene === 'off' ? ' is-selected' : ''}`}
-                  onClick={() => selectScene('off')}
-                >
-                  <EyeOff size={14} />
-                  <span>收起</span>
-                  {scene === 'off' && <Check size={14} className="check" />}
-                </button>
-              </div>
-            )}
-          </div>
+          <button
+            type="button"
+            className={`header-icon-btn icon-only${scene === 'koi' ? ' is-active' : ''}`}
+            title={scene === 'koi' ? '顶栏锦鲤：开启（点击收起）' : '顶栏锦鲤：已收起（点击开启）'}
+            aria-label="切换锦鲤背景"
+            aria-pressed={scene === 'koi'}
+            onClick={() => selectScene(scene === 'koi' ? 'off' : 'koi')}
+          >
+            {scene === 'koi' ? <Fish size={15} /> : <EyeOff size={15} />}
+          </button>
 
           <div className="header-menu-wrap">
             <button
@@ -1063,7 +1021,7 @@ export default function App() {
               goTo(next)
             }}
             onOpenProbeSettings={() => {
-              setSettingsTab('probe')
+              setSettingsTab('integrations')
               goTo('settings')
             }}
           />
@@ -1117,7 +1075,6 @@ export default function App() {
             busyId={busyServer}
             billingId={billingServer}
             onAdd={() => setServerDialog({ open: true, server: null })}
-            onBatchDone={(msg) => void refreshAfterSave(msg)}
             onEdit={(server) => setServerDialog({ open: true, server })}
             onDelete={deleteServer}
             onRefresh={(server) => refreshServer(server.id)}
@@ -1127,7 +1084,7 @@ export default function App() {
             probeEnabled={Boolean(overview.probe?.enabled)}
             defaultPingHours={overview.probe?.ping_hours ?? 6}
             onOpenProbeSettings={() => {
-              setSettingsTab('probe')
+              setSettingsTab('integrations')
               goTo('settings')
             }}
             onAddToKeepalive={(server) => {
@@ -1209,10 +1166,10 @@ export default function App() {
                 type="button"
                 className="ink-footer-ver"
                 onClick={() => {
-                  setSettingsTab('about')
+                  setSettingsTab('account')
                   goTo('settings')
                 }}
-                title="查看版本、在线升级与开源致谢"
+                title="查看版本、升级命令与开源致谢"
               >
                 <span className="ink-footer-brand">{overview.brand || 'CDT Guard'}</span>
                 <span>v{overview.version}</span>

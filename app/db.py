@@ -300,9 +300,11 @@ DEFAULTS: dict[str, str] = {
     # 改密码时递增，用来让所有已发出的会话票据失效
     "session_epoch": "0",
     "timezone": "Asia/Shanghai",
+    # 顶层护盾模式预设：balanced（省心防超限，90% / 官方权威） | max（极限榨干，96% / 探针双轨+动态变频）
+    "guard_preset": "balanced",
     "traffic_threshold_pct": "90",
-    # 流量提前预警比例（占超限阈值的 %，0 表示关闭，如填 85 表示达到阈值 85% 时预警）
-    "traffic_warn_pct": "0",
+    # 流量提前预警比例（占超限阈值的 %，0 表示关闭，默认 85% 提前提醒）
+    "traffic_warn_pct": "85",
     # 流量超限 / 全局熔断时自动启用 ForceStop=true 紧急强停，防止系统卡死继续跑流量
     "force_stop_on_limit": "1",
     # 余额与账单预警阈值（0 表示关闭）
@@ -341,8 +343,8 @@ DEFAULTS: dict[str, str] = {
     # 阿里云 DNS（Alidns）凭据
     "ddns_ali_ak": "",
     "ddns_ali_sk": "",
-    # 记录不存在时是否自动创建（1=自动创建）
-    "ddns_auto_create": "0",
+    # 记录不存在时自动创建（唯一最优解默认开启）
+    "ddns_auto_create": "1",
     # 多条记录存 JSON 数组，第一条是默认记录（单机保活用它）
     "ddns_records": "[]",
     "ddns_record": "",
@@ -357,14 +359,6 @@ DEFAULTS: dict[str, str] = {
     "notify_tg_chat_id": "",
     "notify_tg_proxy": "",
     "notify_tg_api_base": "",
-    # 邮件
-    "notify_mail_enabled": "0",
-    "notify_mail_host": "",
-    "notify_mail_port": "465",
-    "notify_mail_security": "ssl",
-    "notify_mail_username": "",
-    "notify_mail_password": "",
-    "notify_mail_to": "",
     # Webhook
     "notify_wh_enabled": "0",
     "notify_wh_url": "",
@@ -379,8 +373,8 @@ DEFAULTS: dict[str, str] = {
     "notify_bark_sound": "",
     "notify_bark_level": "auto",
     "notify_bark_icon": "",
-    # 在线升级：可选 GitHub 加速前缀（例如 https://gh-proxy.com/）
-    "update_github_proxy": "",
+    # ECS 失联自保保险丝单把只读 Token（AES-GCM 加密存储，首次打开或生成脚本自动签发）
+    "fuse_token": "",
     # Monitor 探针集成（兼容 monitor-probe/monitor，默认关闭，零侵入）
     "probe_enabled": "0",
     "probe_url": "",

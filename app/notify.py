@@ -1,6 +1,6 @@
-"""通知渠道：Telegram / 邮件 / Webhook / Bark（iOS）。
+"""通知渠道：Telegram / Bark（iOS）/ Webhook。
 
-文案由 shift 模块统一构造（HTML + 纯文本双版本），这里只负责把消息送出去。
+文案由 messages 模块统一构造（HTML + 纯文本双版本），这里只负责把消息送出去。
 多渠道并发派发且共用 HTTP 连接池，所有渠道失败只记日志，绝不阻塞换班主流程。
 """
 
@@ -10,13 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import re
-import smtplib
-import ssl
 import threading
 from dataclasses import dataclass, field
-from email.header import Header
-from email.mime.text import MIMEText
-from email.utils import formataddr, formatdate
 from typing import Any
 from urllib.parse import urlparse
 
@@ -113,12 +108,6 @@ def enabled_channels(config: dict[str, str]) -> list[str]:
         "notify_tg_chat_id"
     ):
         channels.append("telegram")
-    if (
-        config.get("notify_mail_enabled") == "1"
-        and config.get("notify_mail_host")
-        and config.get("notify_mail_to")
-    ):
-        channels.append("email")
     if config.get("notify_wh_enabled") == "1" and config.get("notify_wh_url"):
         channels.append("webhook")
     if config.get("notify_bark_enabled") == "1":
@@ -135,8 +124,6 @@ def enabled_channels(config: dict[str, str]) -> list[str]:
 _SECRET_KEYS = (
     "notify_tg_token",
     "notify_tg_proxy",
-    "notify_mail_password",
-    "notify_mail_username",
     "notify_wh_url",
     "notify_wh_headers",
     "notify_bark_key",
@@ -146,6 +133,7 @@ _SECRET_KEYS = (
     "probe_password",
     "probe_cookie",
     "probe_headers",
+    "fuse_token",
 )
 _BOT_PATH_RE = re.compile(r"(/bot)[^/\s]+", re.IGNORECASE)
 
@@ -217,8 +205,6 @@ def note_notify(event_id: int, results: dict[str, str], what: str = "通知") ->
 def send(config: dict[str, str], channel: str, message: Message) -> None:
     if channel == "telegram":
         _send_telegram(config, message)
-    elif channel == "email":
-        _send_email(config, message)
     elif channel == "webhook":
         _send_webhook(config, message)
     elif channel == "bark":
@@ -415,150 +401,6 @@ def _send_bark(config: dict[str, str], message: Message) -> None:
 # --------------------------------------------------------------------------
 # 邮件
 # --------------------------------------------------------------------------
-
-_EMAIL_ACCENT = {
-    "ok": ("#5F8A52", "#EDF4EB", "正常"),
-    "warn": ("#C8623F", "#FBF0EC", "注意"),
-    "danger": ("#C53B3B", "#FCEEEE", "紧急"),
-    "info": ("#4F7EA6", "#EEF3F8", "简报"),
-}
-
-
-def render_email_html(message: Message) -> str:
-    """渲染与 WebUI 一致的「墨池 · Claude」暖宣纸编辑风 HTML 邮件卡片。"""
-    import html as _html
-
-    tone = str(message.fields.get("tone") or "")
-    if tone not in _EMAIL_ACCENT:
-        if message.kind in _URGENT_KINDS:
-            tone = "danger"
-        elif "warn" in message.kind or "failover" in message.kind or "error" in message.kind:
-            tone = "warn"
-        elif message.kind in ("daily_report", "test"):
-            tone = "info"
-        else:
-            tone = "ok"
-    accent, pill_bg, default_badge = _EMAIL_ACCENT[tone]
-    badge = _html.escape(str(message.fields.get("badge") or default_badge))
-    title_text = _html.escape(message.title or settings.BRAND)
-
-    raw_body = str(message.fields.get("body_html") or message.html or "").replace("\r\n", "\n").strip()
-    # 把细线分隔符转成真正的 HTML 发丝横线，连续键值行收敛为标准 <table> 严格左缘对齐
-    sections: list[str] = []
-    kv_buf: list[tuple[str, str]] = []
-
-    def _flush_kv() -> None:
-        if not kv_buf:
-            return
-        rows_html = "".join(
-            "<tr>"
-            '<td style="width:46px;padding:2px 12px 2px 0;font-size:12.5px;line-height:1.7;'
-            f'color:#7D776E;white-space:nowrap;vertical-align:baseline;">{k}</td>'
-            '<td style="padding:2px 0;font-size:12.5px;line-height:1.7;color:#262523;'
-            f'font-variant-numeric:tabular-nums;vertical-align:baseline;">{v}</td>'
-            "</tr>"
-            for k, v in kv_buf
-        )
-        sections.append(
-            f'<table role="presentation" width="100%" cellspacing="0" cellpadding="0" '
-            f'style="border-collapse:collapse;margin:3px 0;">{rows_html}</table>'
-        )
-        kv_buf.clear()
-
-    for line in raw_body.splitlines():
-        if _RULE_RE.match(line.strip()):
-            _flush_kv()
-            sections.append(
-                '<div style="height:1px;background:#E6E1D8;margin:12px 0;"></div>'
-            )
-            continue
-        styled = line.replace(
-            "<code>",
-            '<code style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-            'font-size:12px;color:#262523;background:#EFECE6;padding:1px 5px;margin-left:-5px;'
-            'border-radius:4px;">',
-        )
-        if styled.startswith("  "):
-            parts = re.split(r"\s{2,}", styled.strip(), maxsplit=1)
-            if len(parts) == 2:
-                kv_buf.append((parts[0], parts[1]))
-                continue
-        _flush_kv()
-        sections.append(
-            f'<div style="font-size:13px;line-height:1.7;color:#262523;margin:2px 0;">{styled or "&nbsp;"}</div>'
-        )
-    _flush_kv()
-
-    content_html = "\n".join(sections)
-    brand_esc = _html.escape(settings.BRAND)
-
-    return (
-        '<!doctype html><html lang="zh-CN"><body style="margin:0;padding:24px 16px;background:#F5F4F1;'
-        "font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','Segoe UI','PingFang SC',"
-        '\'Microsoft YaHei\',sans-serif;color:#262523;">'
-        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0">'
-        '<tr><td align="center">'
-        '<div style="max-width:560px;width:100%;text-align:left;background:#FDFCFA;'
-        'border:1px solid #E3DFD7;border-radius:14px;overflow:hidden;">'
-        f'<div style="height:3px;background:{accent};"></div>'
-        '<div style="padding:14px 20px;border-bottom:1px solid #ECE8E1;background:#FAF8F4;">'
-        f'<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:{accent};'
-        'vertical-align:middle;margin-right:8px;"></span>'
-        f'<span style="font-size:12.5px;font-weight:600;color:#262523;letter-spacing:-0.01em;">{brand_esc}</span>'
-        f'<span style="float:right;font-size:11px;font-weight:600;color:{accent};background:{pill_bg};'
-        f'padding:2px 8px;border-radius:999px;">{badge}</span>'
-        "</div>"
-        '<div style="padding:18px 20px 20px;">'
-        f'<div style="font-size:16px;font-weight:650;color:#1D1C1A;letter-spacing:-0.02em;margin:0 0 12px;">{title_text}</div>'
-        f"{content_html}"
-        "</div>"
-        '<div style="padding:11px 20px;border-top:1px solid #ECE8E1;background:#FAF8F4;'
-        'font-size:11.5px;color:#8A8379;">'
-        f"由 {brand_esc} 自动巡检推送 · 可在面板「系统设置 → 通知」调整规则"
-        "</div>"
-        "</div>"
-        "</td></tr></table></body></html>"
-    )
-
-
-def _email_html(message: Message) -> str:
-    return render_email_html(message)
-
-
-def _send_email(config: dict[str, str], message: Message) -> None:
-    host = config.get("notify_mail_host", "")
-    port = int(config.get("notify_mail_port") or 465)
-    username = config.get("notify_mail_username", "")
-    password = config.get("notify_mail_password", "")
-    recipient = config.get("notify_mail_to", "")
-    security = (config.get("notify_mail_security") or "ssl").lower()
-
-    mime = MIMEText(_email_html(message), "html", "utf-8")
-    subject = message.title
-    if not subject.startswith(settings.BRAND):
-        subject = f"{settings.BRAND} · {subject}"
-    mime["Subject"] = Header(subject, "utf-8")
-    mime["From"] = formataddr((str(Header(settings.BRAND, "utf-8")), username or recipient))
-    mime["To"] = recipient
-    mime["Date"] = formatdate(localtime=True)
-
-    context = ssl.create_default_context()
-    if security == "ssl" or port == 465:
-        server = smtplib.SMTP_SSL(host, port, timeout=settings.HTTP_TIMEOUT, context=context)
-    else:
-        server = smtplib.SMTP(host, port, timeout=settings.HTTP_TIMEOUT)
-        if security in ("tls", "starttls"):
-            server.starttls(context=context)
-    try:
-        if password:
-            server.login(username, password)
-        server.sendmail(username or recipient, [recipient], mime.as_string())
-    finally:
-        try:
-            server.quit()
-        except Exception:
-            pass
-
 
 # --------------------------------------------------------------------------
 # Webhook
