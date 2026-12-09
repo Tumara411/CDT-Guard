@@ -1719,6 +1719,7 @@ export default function SettingsView({
                         <option value="1">最近 1 小时</option>
                         <option value="6">最近 6 小时（推荐）</option>
                         <option value="24">最近 24 小时</option>
+                        <option value="168">最近 7 天</option>
                       </select>
                     </div>
                   </div>
@@ -2406,7 +2407,106 @@ function BackupOpsPanel({
   const [msg, setMsg] = useState('')
   const [err, setErr] = useState('')
 
+  // ECS 失联自保保险丝（折叠式生成器，默认「阻断非 SSH 出向」）
+  const [fuseOpen, setFuseOpen] = useState(false)
+  const [fuseServers, setFuseServers] = useState<
+    { id: number; label: string; instance_id: string; threshold_gb: number }[]
+  >([])
+  const [fuseLoaded, setFuseLoaded] = useState(false)
+  const [fuseServerId, setFuseServerId] = useState<number>(0)
+  const [fuseUrl, setFuseUrl] = useState(() => window.location.origin)
+  const [fuseToken, setFuseToken] = useState('')
+  const [fuseAction, setFuseAction] = useState<'block_outbound' | 'rate_limit' | 'poweroff'>(
+    'block_outbound',
+  )
+  const [fuseMode, setFuseMode] = useState<'threshold' | 'timeout'>('threshold')
+  const [fuseGrace, setFuseGrace] = useState('15')
+  const [fuseSshPort, setFuseSshPort] = useState('22')
+  const [fuseRate, setFuseRate] = useState('1')
+  const [fuseBusy, setFuseBusy] = useState(false)
+  const [fuseTokBusy, setFuseTokBusy] = useState(false)
+  const [fuseShowCode, setFuseShowCode] = useState(false)
+  const [fuseResult, setFuseResult] = useState<{
+    server_id: number
+    label: string
+    install_cmd: string
+    uninstall_cmd: string
+    script: string
+  } | null>(null)
+
   const promSnippet = `curl -H "Authorization: Bearer cdt_你的Token" ${window.location.origin}/metrics`
+
+  useEffect(() => {
+    if (!fuseOpen || fuseLoaded) return
+    setFuseLoaded(true)
+    void api<{ items: { id: number; label: string; instance_id: string; threshold_gb: number }[] }>(
+      '/api/v1/servers',
+    )
+      .then((res) => {
+        const list = res.items || []
+        setFuseServers(list)
+        if (list.length > 0) setFuseServerId((cur) => cur || list[0].id)
+      })
+      .catch(() => {
+        /* 忽略加载失败，保留重试空间 */
+      })
+  }, [fuseOpen, fuseLoaded])
+
+  async function issueFuseToken() {
+    setFuseTokBusy(true)
+    setErr('')
+    setMsg('')
+    try {
+      const target = fuseServers.find((s) => s.id === fuseServerId)
+      const suffix = target ? target.label.replace(/[^\w\u4e00-\u9fa5-]/g, '').slice(0, 12) : 'ecs'
+      const created = await post<ApiTokenItem>('/api/v1/tokens', {
+        name: `fuse-${suffix || 'ecs'}-${new Date().toISOString().slice(5, 10).replace('-', '')}`,
+        scope: 'readonly',
+      })
+      if (created.token) {
+        setFuseToken(created.token)
+        setMsg(`已签发只读 Token「${created.name}」并自动填入（可在「安全」中随时吊销）`)
+      }
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '签发 Token 失败')
+    } finally {
+      setFuseTokBusy(false)
+    }
+  }
+
+  async function generateFuse() {
+    if (!fuseServerId) {
+      setErr('请先添加至少一台 ECS 实例')
+      return
+    }
+    setFuseBusy(true)
+    setErr('')
+    setMsg('')
+    try {
+      const res = await post<{
+        server_id: number
+        label: string
+        install_cmd: string
+        uninstall_cmd: string
+        script: string
+      }>('/api/v1/fuse/script', {
+        server_id: fuseServerId,
+        guard_url: fuseUrl.trim(),
+        api_token: fuseToken.trim(),
+        action: fuseAction,
+        trigger_mode: fuseMode,
+        grace_minutes: Number(fuseGrace || 15),
+        ssh_port: Number(fuseSshPort || 22),
+        rate_mbps: Number(fuseRate || 1),
+      })
+      setFuseResult(res)
+      setFuseShowCode(false)
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '生成脚本失败')
+    } finally {
+      setFuseBusy(false)
+    }
+  }
 
   function copyText(key: string, value: string) {
     void navigator.clipboard?.writeText(value)
@@ -2613,6 +2713,261 @@ function BackupOpsPanel({
             </button>
           </div>
         </div>
+      </div>
+      )}
+
+      {section === 'ops' && (
+      <div className="probe-guide">
+        <button
+          type="button"
+          className="probe-guide-toggle"
+          aria-expanded={fuseOpen}
+          onClick={() => setFuseOpen((v) => !v)}
+        >
+          <span>
+            <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
+              <ShieldCheck size={14} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+              ECS 失联自保保险丝
+            </strong>
+            <em>CDT Guard 宕机时自动阻断非 SSH 出向 · 恢复自愈</em>
+          </span>
+          {fuseOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+        </button>
+
+        {fuseOpen && (
+          <div className="probe-guide-body fuse-form ops-card" style={{ background: 'transparent', border: 0 }}>
+            <div className="grid-2">
+              <div className="field">
+                <label htmlFor="fuseSrv">目标 ECS 实例</label>
+                <select
+                  id="fuseSrv"
+                  className="select"
+                  value={fuseServerId}
+                  onChange={(e) => {
+                    setFuseServerId(Number(e.target.value))
+                    setFuseResult(null)
+                  }}
+                >
+                  {fuseServers.length === 0 ? (
+                    <option value={0}>暂无实例</option>
+                  ) : (
+                    fuseServers.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.label}（{s.instance_id} · 阈值 {s.threshold_gb} GB）
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="fuseUrl">CDT Guard 访问地址（ECS 可达）</label>
+                <input
+                  id="fuseUrl"
+                  className="input mono"
+                  value={fuseUrl}
+                  onChange={(e) => {
+                    setFuseUrl(e.target.value)
+                    setFuseResult(null)
+                  }}
+                  placeholder="https://guard.example.com"
+                />
+              </div>
+            </div>
+
+            <div className="grid-2">
+              <div className="field">
+                <label>触发模式</label>
+                <Segmented
+                  value={fuseMode}
+                  options={[
+                    { value: 'threshold', label: '达线熔断（推荐）' },
+                    { value: 'timeout', label: '超时即熔断' },
+                  ]}
+                  onChange={(v) => {
+                    setFuseMode(v as 'threshold' | 'timeout')
+                    setFuseResult(null)
+                  }}
+                />
+                <div className="hint">
+                  {fuseMode === 'threshold'
+                    ? '连续失联满宽限且估算总流量撞上停机阈值才熔断，未达线照常跑。'
+                    : '只要连续失联满宽限时长，无论当前流量多少直接执行保护。'}
+                </div>
+              </div>
+              <div className="field">
+                <label>保护动作</label>
+                <Segmented
+                  value={fuseAction}
+                  options={[
+                    { value: 'block_outbound', label: '阻断非 SSH 出向' },
+                    { value: 'rate_limit', label: '限速' },
+                    { value: 'poweroff', label: '软停机' },
+                  ]}
+                  onChange={(v) => {
+                    setFuseAction(v as 'block_outbound' | 'rate_limit' | 'poweroff')
+                    setFuseResult(null)
+                  }}
+                />
+                <div className="hint">
+                  {fuseAction === 'block_outbound'
+                    ? '放行 SSH、DNS、内网与心跳目标；CDT Guard 上线后自动解封。'
+                    : fuseAction === 'rate_limit'
+                      ? '用 tc 限制公网出向速率（1 Mbps ≈ 0.45 GB/h），恢复自动解限。'
+                      : '直接执行系统关机停流量（注：内部关机在阿里云侧为普通停机）。'}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid-2">
+              <div className="field">
+                <label htmlFor="fuseGrace">失联宽限（分钟，6–1440）</label>
+                <input
+                  id="fuseGrace"
+                  className="input"
+                  type="number"
+                  min={6}
+                  max={1440}
+                  value={fuseGrace}
+                  onChange={(e) => {
+                    setFuseGrace(e.target.value)
+                    setFuseResult(null)
+                  }}
+                />
+              </div>
+              {fuseAction === 'rate_limit' ? (
+                <div className="field">
+                  <label htmlFor="fuseRate">出向限速（Mbps）</label>
+                  <input
+                    id="fuseRate"
+                    className="input"
+                    type="number"
+                    min={0.5}
+                    max={100}
+                    step={0.5}
+                    value={fuseRate}
+                    onChange={(e) => {
+                      setFuseRate(e.target.value)
+                      setFuseResult(null)
+                    }}
+                  />
+                </div>
+              ) : (
+                <div className="field">
+                  <label htmlFor="fuseSsh">SSH 端口（永久放行防锁死）</label>
+                  <input
+                    id="fuseSsh"
+                    className="input"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={fuseSshPort}
+                    onChange={(e) => {
+                      setFuseSshPort(e.target.value)
+                      setFuseResult(null)
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="field">
+              <label htmlFor="fuseTok">只读 API Token（零 AK/SK 落盘）</label>
+              <div className="ops-inline-input">
+                <input
+                  id="fuseTok"
+                  className="input mono"
+                  type="password"
+                  autoComplete="off"
+                  value={fuseToken}
+                  onChange={(e) => {
+                    setFuseToken(e.target.value)
+                    setFuseResult(null)
+                  }}
+                  placeholder="粘贴已有只读 Token，或点右侧一键签发"
+                />
+                <button
+                  type="button"
+                  className="btn ghost"
+                  disabled={fuseTokBusy}
+                  onClick={() => void issueFuseToken()}
+                >
+                  {fuseTokBusy ? <LoaderCircle size={13} className="spin" /> : <KeyRound size={13} />}
+                  一键签发只读 Token
+                </button>
+              </div>
+            </div>
+
+            <div className="ops-action-row">
+              <button
+                type="button"
+                className="btn primary"
+                disabled={fuseBusy || !fuseServerId}
+                onClick={() => void generateFuse()}
+              >
+                {fuseBusy ? <LoaderCircle size={14} className="spin" /> : <ShieldCheck size={14} />}
+                生成安装命令
+              </button>
+              <span className="hint" style={{ margin: 0 }}>
+                纯 POSIX sh + cron（每 3 分钟），兼容 Alpine Linux 与 Debian / Ubuntu
+              </span>
+            </div>
+
+            {fuseResult && (
+              <div className="update-cmd-group" style={{ gap: 10, paddingTop: 10 }}>
+                <div className="update-cmd-row">
+                  <span className="update-cmd-label">一键安装（root）</span>
+                  <code className="mono">{fuseResult.install_cmd}</code>
+                  <button
+                    type="button"
+                    className="btn ghost icon sm"
+                    title="复制安装命令"
+                    onClick={() => copyText('fuse-install', fuseResult.install_cmd)}
+                  >
+                    {copiedKey === 'fuse-install' ? <Check size={12} /> : <Copy size={12} />}
+                  </button>
+                </div>
+                <div className="update-cmd-row">
+                  <span className="update-cmd-label">一键卸载清理</span>
+                  <code className="mono">{fuseResult.uninstall_cmd}</code>
+                  <button
+                    type="button"
+                    className="btn ghost icon sm"
+                    title="复制卸载命令"
+                    onClick={() => copyText('fuse-uninstall', fuseResult.uninstall_cmd)}
+                  >
+                    {copiedKey === 'fuse-uninstall' ? <Check size={12} /> : <Copy size={12} />}
+                  </button>
+                </div>
+                <div className="probe-guide-foot">
+                  <span>
+                    首次握手成功才布防；随时可 SSH 执行{' '}
+                    <code>/usr/local/bin/cdt-guard-fuse.sh --status</code> 或 <code>--reset</code>
+                  </span>
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    onClick={() => setFuseShowCode((v) => !v)}
+                  >
+                    {fuseShowCode ? '收起脚本源码' : '查看脚本源码'}
+                  </button>
+                </div>
+                {fuseShowCode && (
+                  <div className="probe-guide-code">
+                    <button
+                      type="button"
+                      className="btn ghost sm probe-guide-copy"
+                      onClick={() => copyText('fuse-script', fuseResult.script)}
+                    >
+                      {copiedKey === 'fuse-script' ? <Check size={12} /> : <Copy size={12} />}
+                      {copiedKey === 'fuse-script' ? '已复制' : '复制'}
+                    </button>
+                    <pre style={{ maxHeight: 280, overflowY: 'auto' }}>{fuseResult.script}</pre>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
       )}
 

@@ -69,6 +69,7 @@ const PING_WINDOWS: { value: string; label: string }[] = [
   { value: '1', label: '1h' },
   { value: '6', label: '6h' },
   { value: '24', label: '24h' },
+  { value: '168', label: '7天' },
 ]
 
 const RANGE_TITLES: Record<RangeKey, string> = {

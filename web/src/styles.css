@@ -5380,12 +5380,6 @@ input[type='number']::-webkit-inner-spin-button {
   .update-cmd-row code {
     flex: 1 1 0;
   }
-
-  .probe-guide-toggle span {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 2px;
-  }
 }
 
 /* -------------------------------------------------------------- 通知样式实时预览卡片 */
@@ -6703,6 +6697,11 @@ input[type='number']::-webkit-inner-spin-button {
   color: var(--ink-soft);
 }
 
+.probe-guide-body.fuse-form {
+  padding-top: 14px;
+  gap: 14px;
+}
+
 .probe-guide-steps {
   margin: 10px 0 0;
   padding-left: 18px;
@@ -7341,6 +7340,11 @@ input[type='number']::-webkit-inner-spin-button {
   }
   .ink-hero-switch {
     margin-left: 0;
+  }
+  .probe-guide-toggle span {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
   }
 }
 

@@ -1732,8 +1732,8 @@ def register(app: FastAPI) -> None:
             put_bool("probe_adaptive_poll", pr.get("adaptive_poll"))
             if pr.get("ping_hours") is not None:
                 ph = _as_int(pr["ping_hours"], "延迟色块窗口")
-                if ph not in (1, 6, 24):
-                    ph = max(1, min(24, ph))
+                if ph not in (1, 6, 24, 168):
+                    ph = max(1, min(168, ph))
                 updates["probe_ping_hours"] = str(ph)
             probe_changed = True
 
@@ -1908,6 +1908,62 @@ def register(app: FastAPI) -> None:
         return PlainTextResponse(
             ops.render_prometheus_metrics(),
             media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
+
+    # -- ECS 失联自保保险丝（Dead-Man Local Fuse） -----------------------
+    @app.get("/api/v1/fuse/heartbeat/{server_id}")
+    def fuse_heartbeat(server_id: int, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+        """供被控 ECS 定时心跳（支持 readonly API Token），返回官方 CDT 锚点与停机阈值。"""
+        srv = repo.get_server(server_id)
+        if srv is None:
+            raise HTTPException(status_code=404, detail="实例不存在")
+        config = repo.get_settings()
+        official = float(srv.get("traffic_used") or 0.0)
+        estimated = official
+        if config.get("probe_enabled") == "1" and (config.get("probe_url") or "").strip():
+            try:
+                _, overlays = probe.overview_snapshot(repo.list_servers(), config)
+                ov = overlays.get(int(srv["id"]))
+                if ov and ov.get("est_plausible"):
+                    estimated = max(official, float(ov.get("estimated_total_gb") or official))
+            except Exception:  # noqa: BLE001
+                pass
+        return {
+            "ok": True,
+            "server_id": int(srv["id"]),
+            "label": str(srv.get("label") or f"#{server_id}"),
+            "instance_status": str(srv.get("instance_status") or "Unknown"),
+            "official_cdt_gb": round(official, 3),
+            "estimated_total_gb": round(estimated, 3),
+            "threshold_gb": round(float(srv.get("threshold_gb") or 0.0), 3),
+            "quota_gb": round(float(srv.get("quota_gb") or 0.0), 3),
+            "traffic_checked_at": int(srv.get("traffic_checked_at") or 0),
+            "server_time": int(time.time()),
+        }
+
+    @app.post("/api/v1/fuse/script")
+    def fuse_script(
+        request: Request,
+        payload: dict[str, Any],
+        user: str = Depends(require_full_admin),  # noqa: ANN202, ARG001
+    ):
+        require_csrf(request)
+        try:
+            sid = int(payload.get("server_id") or 0)
+        except (TypeError, ValueError):
+            raise ValueError("请选择目标实例") from None
+        srv = repo.get_server(sid)
+        if srv is None:
+            raise HTTPException(status_code=404, detail="实例不存在")
+        return ops.build_fuse_script(
+            srv,
+            guard_url=str(payload.get("guard_url") or ""),
+            api_token=str(payload.get("api_token") or ""),
+            action=str(payload.get("action") or "block_outbound"),
+            trigger_mode=str(payload.get("trigger_mode") or "threshold"),
+            grace_minutes=int(payload.get("grace_minutes") or 15),
+            ssh_port=int(payload.get("ssh_port") or 22),
+            rate_mbps=float(payload.get("rate_mbps") or 1.0),
         )
 
     # -- 在线自升级 -----------------------------------------------------

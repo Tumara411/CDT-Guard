@@ -146,7 +146,8 @@ export function DualPingStrips({
               </div>
               <div className="ping-slot-bar" role="img" aria-label={`${line.name} 延迟色块`}>
                 {line.slots.map((slot, idx) => {
-                  const text = `${clockText(slot.ts)} · ${line.name} ${slot.tone === 'none' ? '无数据' : formatMs(slot.ms)}${line.typical_ms !== null ? `（常态 ${formatMs(line.typical_ms)}）` : ''}`
+                  const when = hours > 24 ? monthDayTimeText(slot.ts) : clockText(slot.ts)
+                  const text = `${when} · ${line.name} ${slot.tone === 'none' ? '无数据' : formatMs(slot.ms)}${line.typical_ms !== null ? `（常态 ${formatMs(line.typical_ms)}）` : ''}`
                   return (
                     <span
                       key={idx}
@@ -163,7 +164,7 @@ export function DualPingStrips({
               <div className="ping-dual-head is-right">
                 <span
                   className={`ping-dual-val tnum ${lossClass(line.loss_pct)}`}
-                  title={`${line.name} 近 ${hours}h 丢包率 ${line.loss_pct.toFixed(1)}%`}
+                  title={`${line.name} 近 ${hours > 24 && hours % 24 === 0 ? `${hours / 24} 天` : `${hours}h`} 丢包率 ${line.loss_pct.toFixed(1)}%`}
                 >
                   {line.loss_pct.toFixed(1)} %
                 </span>
@@ -180,7 +181,8 @@ export function DualPingStrips({
                         : lp < 20
                           ? 'warn'
                           : 'hot')
-                  const text = `${clockText(slot.ts)} · ${line.name} ${lp === null || lp === undefined ? '无数据' : `丢包 ${lp.toFixed(1)} %`}`
+                  const when = hours > 24 ? monthDayTimeText(slot.ts) : clockText(slot.ts)
+                  const text = `${when} · ${line.name} ${lp === null || lp === undefined ? '无数据' : `丢包 ${lp.toFixed(1)} %`}`
                   return (
                     <span
                       key={idx}
@@ -316,7 +318,7 @@ function MirroredLatencyLossChart({
       const ts = refPts[idx]?.ts ?? 0
       return {
         x: xAt(idx, refPts.length),
-        label: hours >= 24 ? monthDayTimeText(ts).slice(6, 11) || clockText(ts) : clockText(ts),
+        label: hours > 24 ? monthDayTimeText(ts).slice(0, 5) : clockText(ts),
       }
     })
 
@@ -586,6 +588,7 @@ function ResourceMiniChart({
   maxY,
   formatY,
   legend,
+  hours = 6,
 }: {
   title: string
   peakText: string
@@ -594,6 +597,7 @@ function ResourceMiniChart({
   maxY: number
   formatY: (v: number) => string
   legend?: { label: string; color: string; dashed?: boolean }[]
+  hours?: number
 }) {
   const W = 396
   const H = 112
@@ -680,7 +684,11 @@ function ResourceMiniChart({
             textAnchor={i === 0 ? 'start' : i === tickXIdx.length - 1 ? 'end' : 'middle'}
             className="pr-mini-axis"
           >
-            {points[idx] ? clockText(points[idx].ts) : ''}
+            {points[idx]
+              ? hours > 24
+                ? monthDayTimeText(points[idx].ts).slice(0, 5)
+                : clockText(points[idx].ts)
+              : ''}
           </text>
         ))}
       </svg>
@@ -904,6 +912,7 @@ export default function ProbeLatencyPanel({
                 title="网络速率"
                 peakText={`峰值 ↓${formatRate(peakStats.rx)} ↑${formatRate(peakStats.tx)}`}
                 points={metrics}
+                hours={hours}
                 maxY={peakStats.netTop}
                 formatY={(v) => (v === 0 ? '0' : formatRate(v).replace(' ', ''))}
                 series={[
@@ -928,6 +937,7 @@ export default function ProbeLatencyPanel({
                 title="CPU & 内存"
                 peakText={`峰值 ${peakStats.cpu.toFixed(1)}% / ${peakStats.mem.toFixed(0)}%`}
                 points={metrics}
+                hours={hours}
                 maxY={Math.max(30, Math.ceil(Math.max(peakStats.cpu, peakStats.mem) / 20) * 20)}
                 formatY={(v) => `${Math.round(v)}%`}
                 series={[

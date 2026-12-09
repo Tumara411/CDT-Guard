@@ -813,6 +813,126 @@ class TestProbeIntegration(unittest.TestCase):
             assert refreshed is not None
             self.assertAlmostEqual(float(refreshed["traffic_used"]), 0.3, places=2)
 
+    def test_12_probe_7d_window_and_ecs_fuse_api(self) -> None:
+        import base64
+
+        t0 = 1_700_060_000.0
+        srv = _add_server(
+            label="HK-CDT-1",
+            ip="47.243.12.32",
+            instance_id="i-hk-fuse",
+            used_gb=140.0,
+            threshold_gb=192.0,
+            checked_at=int(t0),
+        )
+        client = TestClient(main.app)
+        login_res = client.post("/api/v1/auth/login", json={"username": "admin", "password": "AdminPass12345"})
+        self.assertEqual(login_res.status_code, 200)
+        hdrs = {"X-CDT-CSRF": client.cookies.get("cdt_mgmt_csrf", "")}
+
+        # 1) 探针默认窗口支持 168h（7 天），拉取历史使用 points=120 且缓存 120s
+        sv = client.post(
+            "/api/v1/settings",
+            headers=hdrs,
+            json={"probe": {"enabled": True, "url": "https://monitor.example.com", "ping_hours": 168}},
+        )
+        self.assertEqual(sv.status_code, 200, sv.text)
+        got = client.get("/api/v1/settings").json()
+        self.assertEqual(got["probe"]["ping_hours"], "168")
+
+        seen_urls: list[str] = []
+
+        def fake_get_7d(url: str, headers: dict, timeout: float):
+            seen_urls.append(url)
+            return _FakeResp(
+                200,
+                {
+                    "step": 3600,
+                    "metrics": [{"ts": int(t0 - 3600), "cpu": 5.0, "mem_used": 100, "mem_total": 1000, "net_rx": 10, "net_tx": 20}],
+                    "ping": [{"task_id": 1, "ts": int(t0 - 3600), "latency": 42.0, "loss": 0.0}],
+                    "probes": {"1": "电信"},
+                    "loss": {"1": 0.0},
+                },
+            )
+
+        with mock.patch.object(probe._http, "get", side_effect=fake_get_7d):
+            h1 = probe.fetch_node_history(repo.get_settings(), 1, hours=168, now_ts=t0)
+            self.assertEqual(h1["hours"], 168)
+            self.assertFalse(h1["cached"])
+            self.assertTrue(any("hours=168&points=120" in u for u in seen_urls))
+            # 90 秒后（>45s 但 <120s）7 天查询依然命中缓存
+            h2 = probe.fetch_node_history(repo.get_settings(), 1, hours=168, now_ts=t0 + 90)
+            self.assertTrue(h2["cached"])
+
+        # 2) 只读 API Token 可正常调 /api/v1/fuse/heartbeat/{id}，但不能调 /api/v1/fuse/script
+        tok_res = client.post("/api/v1/tokens", headers=hdrs, json={"name": "fuse-test", "scope": "readonly"})
+        self.assertEqual(tok_res.status_code, 200, tok_res.text)
+        ro_token = tok_res.json()["token"]
+        self.assertTrue(ro_token.startswith("cdt_"))
+
+        ro_client = TestClient(main.app)
+        hb = ro_client.get(
+            f"/api/v1/fuse/heartbeat/{srv['id']}",
+            headers={"Authorization": f"Bearer {ro_token}"},
+        )
+        self.assertEqual(hb.status_code, 200, hb.text)
+        hb_data = hb.json()
+        self.assertTrue(hb_data["ok"])
+        self.assertAlmostEqual(hb_data["official_cdt_gb"], 140.0, places=2)
+        self.assertAlmostEqual(hb_data["threshold_gb"], 192.0, places=2)
+
+        # readonly Token 写接口被 403 拒绝
+        denied = ro_client.post(
+            "/api/v1/fuse/script",
+            headers={"Authorization": f"Bearer {ro_token}"},
+            json={"server_id": srv["id"], "guard_url": "https://guard.example.com"},
+        )
+        self.assertEqual(denied.status_code, 403)
+
+        # 3) 管理员生成默认「阻断非 SSH 出向」脚本，校验防注入、防锁死护栏与 base64 一致性
+        bad_url = client.post(
+            "/api/v1/fuse/script",
+            headers=hdrs,
+            json={"server_id": srv["id"], "guard_url": "https://guard.example.com;rm -rf /"},
+        )
+        self.assertEqual(bad_url.status_code, 400)
+
+        gen = client.post(
+            "/api/v1/fuse/script",
+            headers=hdrs,
+            json={
+                "server_id": srv["id"],
+                "guard_url": "https://guard.example.com/",
+                "api_token": ro_token,
+                "action": "block_outbound",
+                "trigger_mode": "threshold",
+                "grace_minutes": 15,
+                "ssh_port": 2222,
+            },
+        )
+        self.assertEqual(gen.status_code, 200, gen.text)
+        data = gen.json()
+        self.assertEqual(data["action"], "block_outbound")
+        self.assertEqual(data["ssh_port"], 2222)
+        script = data["script"]
+        self.assertIn("CDT_GUARD_FUSE", script)
+        self.assertIn("SSH_PORT='2222'", script)
+        self.assertIn("HAS_ANCHOR", script)
+        self.assertIn("--reset)", script)
+        self.assertIn("--test)", script)
+        self.assertIn("--status)", script)
+        # 校验 install_cmd 里的 base64 精确还原为 script
+        b64_part = data["install_cmd"].split("printf '%s' '")[1].split("' | base64")[0]
+        self.assertEqual(base64.b64decode(b64_part).decode("utf-8"), script)
+
+        # 校验 rate_limit 与 poweroff 动作同样可用
+        gen_tc = ops.build_fuse_script(srv, guard_url="http://100.100.1.2:8000", action="rate_limit", rate_mbps=2.5)
+        self.assertIn("RATE_MBPS='2.5'", gen_tc["script"])
+        self.assertIn("41641", gen_tc["script"])
+        gen_off = ops.build_fuse_script(srv, guard_url="https://guard.example.com", action="poweroff", trigger_mode="timeout")
+        self.assertIn("TRIGGER_MODE='timeout'", gen_off["script"])
+        self.assertIn("poweroff", gen_off["script"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

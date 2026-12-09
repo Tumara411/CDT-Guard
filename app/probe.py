@@ -1173,7 +1173,7 @@ def overview_snapshot(
         "total_tx_gb": round(total_tx_gb, 1),
         "top_cpu": top_cpu,
         "speed_points": speed_points,
-        "ping_hours": max(1, min(24, _safe_int(config.get("probe_ping_hours"), 6) or 6)),
+        "ping_hours": max(1, min(168, _safe_int(config.get("probe_ping_hours"), 6) or 6)),
         "burst_mbps": _safe_float(config.get("probe_burst_mbps")),
         "assist_stop": config.get("probe_assist_stop") == "1",
         "adaptive_poll": config.get("probe_adaptive_poll") == "1",
@@ -1488,14 +1488,15 @@ def fetch_node_history(
         return {"hours": hrs, "metrics": [], "pings": [], "cached": False}
 
     ts = float(now_ts if now_ts is not None else time.time())
+    cache_ttl = 120 if hrs > 24 else HISTORY_CACHE_TTL
     cache_key = (raw_url, int(node_id), hrs)
     with _lock:
         hit = _history_cache.get(cache_key)
-        if hit and (ts - hit[0]) < HISTORY_CACHE_TTL:
+        if hit and (ts - hit[0]) < cache_ttl:
             return {**hit[1], "cached": True}
 
     hub_url = validate_hub_url(raw_url)
-    points = 60 if hrs <= 6 else 90
+    points = 60 if hrs <= 6 else (90 if hrs <= 24 else 120)
     path = f"/api/nodes/{int(node_id)}/metrics?hours={hrs}&points={points}"
 
     acquired = _history_sem.acquire(timeout=6.0)
