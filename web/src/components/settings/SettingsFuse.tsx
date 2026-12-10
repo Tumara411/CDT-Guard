@@ -16,6 +16,7 @@ import { Badge, Segmented } from '../ui'
 
 type FuseServer = { id: number; label: string; instance_id: string; threshold_gb: number }
 type FuseResult = {
+  short_install_cmd?: string
   install_cmd: string
   uninstall_cmd: string
   script: string
@@ -363,12 +364,12 @@ export default function SettingsFuse() {
           <div className="update-cmd-group" style={{ gap: 10, paddingTop: 10 }}>
             <div className="update-cmd-row">
               <span className="update-cmd-label">一键安装（root）</span>
-              <code className="mono">{result.install_cmd}</code>
+              <code className="mono">{result.short_install_cmd || result.install_cmd}</code>
               <button
                 type="button"
                 className="btn ghost icon sm"
-                title="复制安装命令"
-                onClick={() => copyText('install', result.install_cmd)}
+                title="复制短安装命令（支持 VNC 粘贴）"
+                onClick={() => copyText('install', result.short_install_cmd || result.install_cmd)}
               >
                 {copiedKey === 'install' ? <Check size={12} /> : <Copy size={12} />}
               </button>
@@ -387,15 +388,24 @@ export default function SettingsFuse() {
             </div>
             <div className="probe-guide-foot">
               <span>
-                运行状态排查：<code>/usr/local/bin/cdt-guard-fuse.sh --status</code>
+                状态排查：<code>/usr/local/bin/cdt-guard-fuse.sh --status</code>
               </span>
-              <button
-                type="button"
-                className="btn ghost sm"
-                onClick={() => setShowCode((v) => !v)}
-              >
-                {showCode ? '收起脚本源码' : '查看脚本源码'}
-              </button>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  onClick={() => copyText('full', result.install_cmd)}
+                >
+                  {copiedKey === 'full' ? '已复制离线命令' : '复制离线完整命令'}
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  onClick={() => setShowCode((v) => !v)}
+                >
+                  {showCode ? '收起脚本源码' : '查看脚本源码'}
+                </button>
+              </div>
             </div>
             {showCode && (
               <div className="probe-guide-code">

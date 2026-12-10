@@ -686,6 +686,26 @@ class TestZeroDowntimeShift(ZeroDowntimeBase):
         self.assertEqual(hb_data["shift_role"], "draining")
         self.assertFalse(hb_data["allow_untrap"])
 
+        # 校验短命令安装接口 GET /api/v1/fuse/install/{id}
+        tok_r = client.get("/api/v1/fuse/token")
+        self.assertEqual(tok_r.status_code, 200, tok_r.text)
+        fuse_tok = tok_r.json()["token"]
+        client_anon = TestClient(app_main.app)
+        self.assertEqual(client_anon.get(f"/api/v1/fuse/install/{other_id}").status_code, 401)
+        inst_r = client_anon.get(
+            f"/api/v1/fuse/install/{other_id}",
+            headers={
+                "Authorization": f"Bearer {fuse_tok}",
+                "X-Forwarded-Proto": "https",
+                "Host": "guard.example.com",
+            },
+        )
+        self.assertEqual(inst_r.status_code, 200, inst_r.text)
+        self.assertIn("text/x-shellscript", inst_r.headers.get("content-type", ""))
+        self.assertIn("GUARD_URL='https://guard.example.com'", inst_r.text)
+        self.assertIn("@reboot", inst_r.text)
+        self.assertIn("DOCKER-USER", inst_r.text)
+
         # 调用原生一键回滚 API -> 自动安全解除 probe_prestop 软锁、DNS 切回 other_id
         rb_r = client.post(
             f"/api/v1/groups/{gid}/rollback",
@@ -832,7 +852,7 @@ class TestZeroDowntimeShift(ZeroDowntimeBase):
         balance._reconcile(bgroup, repo.get_settings(), now_b + 125, fast=True)
         self.assertEqual(self.mock.ecs["i-b1"]["status"], "Stopped")
 
-        # 7e) Fuse 失联自保脚本加固校验
+        # 7e) Fuse 失联自保脚本加固校验（含 VNC 短命令）
         s_row = repo.get_server(b1)
         assert s_row is not None
         fres = fuse.build_fuse_script(
@@ -845,6 +865,13 @@ class TestZeroDowntimeShift(ZeroDowntimeBase):
         for needle in ("flock", "DOCKER-USER", "--boot-sync", "allow_untrap", 'mv -f "$tmp_state" "$STATE_FILE"'):
             self.assertIn(needle, script, f"fuse script missing {needle}")
         self.assertIn("@reboot", fres["install_cmd"])
+        self.assertLess(len(fres["short_install_cmd"]), 200)
+        self.assertEqual(
+            fres["short_install_cmd"],
+            f'curl -fsSL -H "Authorization: Bearer tok-123456" "https://guard.example.com/api/v1/fuse/install/{b1}" | sh',
+        )
+        self.assertIn("@reboot", fres["installer_script"])
+        self.assertIn("__CDT_GUARD_FUSE_EOF__", fres["installer_script"])
 
         # 7f) Probe 共享池预热防双停校验 + 只读内存遥测
         p1 = self._add_server("P1", "i-p1", status="Running", ip="47.243.4.1", traffic=160.0, ak="AK-SHARED-POOL")

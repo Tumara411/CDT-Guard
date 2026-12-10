@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import re
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 _FUSE_ACTIONS = ("block_outbound", "rate_limit", "poweroff")
 _FUSE_TRIGGER_MODES = ("threshold", "timeout")
@@ -689,6 +689,35 @@ fi
         "echo '* * * * * /usr/local/bin/cdt-guard-fuse.sh >/dev/null 2>&1') | crontab - && "
         "/usr/local/bin/cdt-guard-fuse.sh --test"
     )
+    installer_script = (
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "mkdir -p /usr/local/bin\n"
+        "cat <<'__CDT_GUARD_FUSE_EOF__' > /usr/local/bin/cdt-guard-fuse.sh\n"
+        f"{script.rstrip()}\n"
+        "__CDT_GUARD_FUSE_EOF__\n"
+        "chmod 700 /usr/local/bin/cdt-guard-fuse.sh\n"
+        "(crontab -l 2>/dev/null | grep -v 'cdt-guard-fuse.sh'; "
+        "echo '@reboot sleep 5 && /usr/local/bin/cdt-guard-fuse.sh --boot-sync >/dev/null 2>&1'; "
+        "echo '* * * * * /usr/local/bin/cdt-guard-fuse.sh >/dev/null 2>&1') | crontab -\n"
+        "/usr/local/bin/cdt-guard-fuse.sh --test\n"
+    )
+    qparams: dict[str, Any] = {}
+    if act != "block_outbound":
+        qparams["action"] = act
+    if mode != "threshold":
+        qparams["trigger_mode"] = mode
+    if grace != 15:
+        qparams["grace_minutes"] = grace
+    if sport != 22:
+        qparams["ssh_port"] = sport
+    if act == "rate_limit" and rate != 1.0:
+        qparams["rate_mbps"] = rate_str
+    qstr = f"?{urlencode(qparams)}" if qparams else ""
+    short_install_cmd = (
+        f'curl -fsSL -H "Authorization: Bearer {tok}" '
+        f'"{clean_url}/api/v1/fuse/install/{sid}{qstr}" | sh'
+    )
     uninstall_cmd = (
         "([ -x /usr/local/bin/cdt-guard-fuse.sh ] && /usr/local/bin/cdt-guard-fuse.sh --reset || true) && "
         "((crontab -l 2>/dev/null | grep -v 'cdt-guard-fuse.sh' || true) | crontab - 2>/dev/null || true) && "
@@ -705,6 +734,8 @@ fi
         "rate_mbps": rate,
         "filename": "cdt-guard-fuse.sh",
         "script": script,
+        "installer_script": installer_script,
+        "short_install_cmd": short_install_cmd,
         "install_cmd": install_cmd,
         "uninstall_cmd": uninstall_cmd,
     }

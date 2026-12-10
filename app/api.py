@@ -14,7 +14,7 @@ import time
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from . import aliyun, balance, billing, ddns, dns, fuse, guard, keepalive, messages, notify, owners, probe, readiness, repo, security, settings
 from .keepalive import keepalive_window
@@ -1995,6 +1995,46 @@ def register(app: FastAPI) -> None:
             grace_minutes=int(payload.get("grace_minutes") or 15),
             ssh_port=int(payload.get("ssh_port") or 22),
             rate_mbps=float(payload.get("rate_mbps") or 1.0),
+        )
+
+    @app.get("/api/v1/fuse/install/{server_id}")
+    def fuse_install_script(
+        request: Request,
+        server_id: int,
+        action: str = "block_outbound",
+        trigger_mode: str = "threshold",
+        grace_minutes: int = 15,
+        ssh_port: int = 22,
+        rate_mbps: float = 1.0,
+        guard_url: str = "",
+        user: str = Depends(require_admin),  # noqa: ANN202, ARG001
+    ):
+        """输出可直接 `curl ... | sh` 执行的失联自保安装脚本（支持只读 Bearer Token，适配 VNC 短命令粘贴）。"""
+        srv = repo.get_server(int(server_id))
+        if srv is None:
+            raise HTTPException(status_code=404, detail="实例不存在")
+        resolved_url = str(guard_url or "").strip()
+        if not resolved_url:
+            proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+            if proto not in ("http", "https"):
+                proto = request.url.scheme or "http"
+            host = request.headers.get("x-forwarded-host", "").split(",")[0].strip() or request.headers.get("host", "").strip()
+            resolved_url = f"{proto}://{host}" if host else str(request.base_url).rstrip("/")
+        raw_tok = _bearer_token(request) or repo.ensure_fuse_token()
+        built = fuse.build_fuse_script(
+            srv,
+            guard_url=resolved_url,
+            api_token=raw_tok,
+            action=action,
+            trigger_mode=trigger_mode,
+            grace_minutes=grace_minutes,
+            ssh_port=ssh_port,
+            rate_mbps=rate_mbps,
+        )
+        return PlainTextResponse(
+            built["installer_script"],
+            media_type="text/x-shellscript; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
         )
 
     # -- 事件 -----------------------------------------------------------
