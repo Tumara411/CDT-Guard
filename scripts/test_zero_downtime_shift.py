@@ -862,8 +862,9 @@ class TestZeroDowntimeShift(ZeroDowntimeBase):
             action="block_outbound",
         )
         script = fres["script"]
-        for needle in ("flock", "DOCKER-USER", "--boot-sync", "allow_untrap", 'mv -f "$tmp_state" "$STATE_FILE"'):
+        for needle in ("flock -n", "flock -x", "DOCKER-USER", "--boot-sync", "allow_untrap", 'mv -f "$tmp_state" "$STATE_FILE"'):
             self.assertIn(needle, script, f"fuse script missing {needle}")
+        self.assertNotIn("flock -w", script)
         self.assertIn("@reboot", fres["install_cmd"])
         self.assertLess(len(fres["short_install_cmd"]), 200)
         self.assertEqual(

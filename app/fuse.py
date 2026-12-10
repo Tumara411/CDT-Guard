@@ -126,10 +126,14 @@ LOG_FILE='/var/log/cdt-guard-fuse.log'
 mkdir -p "$STATE_DIR"
 chmod 700 "$STATE_DIR" 2>/dev/null || true
 
-# 进程互斥锁：避免 cron、--boot-sync 与人工 --reset 并发写坏 state.env
+# 进程互斥锁：兼容 Alpine BusyBox 与 Debian/Ubuntu util-linux（均支持 -n / -x，不用 -w）
 if [ -z "${{CDT_FUSE_LOCKED:-}}" ] && command -v flock >/dev/null 2>&1; then
   CDT_FUSE_LOCKED=1 export CDT_FUSE_LOCKED
-  exec flock -w 5 "$LOCK_FILE" "$0" "$@"
+  if [ $# -eq 0 ]; then
+    exec flock -n "$LOCK_FILE" "$0" || exit 0
+  else
+    exec flock -x "$LOCK_FILE" "$0" "$@"
+  fi
 fi
 
 log_msg() {{
