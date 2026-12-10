@@ -576,16 +576,39 @@ class TestZeroDowntimeShift(ZeroDowntimeBase):
             cutover_at=t_switch,
             drain_until=t_switch + 90,
         )
+        # 再造一条已作废的历史旧槽位 draining + running 事件，验证启动自愈自动清理它而保留当前槽位
+        stale_eid = repo.add_event(
+            "manual",
+            "手动换班进行中",
+            "旧机排空剩余 19s",
+            group_id=gid,
+            status="running",
+        )
+        repo.upsert_run(
+            gid,
+            str(anchor - 7200),
+            phase=shift.PHASE_DRAINING,
+            stage="draining_old",
+            event_id=stale_eid,
+            duty_server_id=s1,
+            draining_server_id=s2,
+            drain_until=t_switch - 3500,
+        )
         # 模拟进程刚重启（内存清空）
         with shift.engine._await_guard:
             shift.engine._awaiting.clear()
             shift.engine._next_poll_at.clear()
 
-        recovered = shift.engine.recover_inflight_runs()
-        self.assertGreaterEqual(recovered, 1)
+        recovered = shift.engine.recover_inflight_runs(now_ts=t_switch + 5)
+        self.assertEqual(recovered, 1)
         self.assertIn(gid, shift.engine.awaiting_groups())
         wait_s = shift.engine.next_shift_wakeup_seconds()
         self.assertLessEqual(wait_s, 2.5)
+        stale_ev = repo.get_event(stale_eid) or {}
+        self.assertEqual(stale_ev.get("status"), "done")
+        stale_run = repo.get_run(gid, str(anchor - 7200)) or {}
+        self.assertEqual(stale_run.get("phase"), shift.PHASE_SETTLED)
+        self.assertEqual(int(stale_run.get("draining_server_id") or 0), 0)
 
         # 未接探针（telemetry_provider=None）下计时到期平滑完成
         shift.engine.register_telemetry_provider(None)
@@ -1002,6 +1025,80 @@ class TestZeroDowntimeShift(ZeroDowntimeBase):
         shift.engine.tick_shift_alarms(now_ts=time.time())
         self.assertEqual(self.mock.ecs["i-hk-2"]["status"], "Running")
         self.assertTrue(any(a == ("start", "i-hk-2") for a in self.mock.actions))
+
+    def test_9_superseded_manual_drain_event_closed_on_slot_change(self) -> None:
+        """v1.1.4 回归：手动换班排空中编辑修改对齐时刻切入新槽位，旧 running 事件与旧槽位立即收尾不转圈。"""
+        repo.set_settings(
+            {
+                "initialized": "1",
+                "admin_username": "admin",
+                "admin_password": security.hash_password("SuperSecret123!"),
+            }
+        )
+        s1 = self._add_server("HK-1", "i-hk-1", status="Running", ip="47.243.1.1", traffic=10.0)
+        s2 = self._add_server("HK-2", "i-hk-2", status="Running", ip="47.243.2.2", traffic=15.0)
+        now_i = int(time.time())
+        gid = self._add_zdt_group(
+            s1, s2, anchor_at=now_i - 3600, hours_each=24.0, prewarm_sec=180, drain_sec=120
+        )
+        picked = owners.duty_at(repo.get_group(gid), now_i)  # type: ignore[arg-type]
+        assert picked is not None
+        old_slot = str(picked[1])
+        old_eid = repo.add_event(
+            "manual",
+            "手动换班进行中",
+            "旧机排空剩余 19s",
+            group_id=gid,
+            status="running",
+        )
+        repo.upsert_run(
+            gid,
+            old_slot,
+            phase=shift.PHASE_DRAINING,
+            stage="draining_old",
+            manual=1,
+            event_id=old_eid,
+            duty_server_id=s1,
+            prev_duty_id=s2,
+            draining_server_id=s2,
+            cutover_at=now_i - 101,
+            drain_until=now_i + 19,
+        )
+
+        # 编辑保存换班组并修改对齐时刻 -> 产生新槽位并清掉旧槽位与 running 事件
+        client = TestClient(app_main.app)
+        login_r = client.post("/api/v1/auth/login", json={"username": "admin", "password": "SuperSecret123!"})
+        self.assertEqual(login_r.status_code, 200)
+        headers = {"X-CDT-CSRF": client.cookies.get(settings.CSRF_COOKIE, "")}
+        tz = owners._timezone("Asia/Shanghai")
+        new_hhmm = dt.datetime.fromtimestamp(now_i - 600, tz).strftime("%H:%M")
+        save_r = client.post(
+            "/api/v1/groups",
+            headers=headers,
+            json={
+                "id": gid,
+                "name": "香港代理双机",
+                "enabled": True,
+                "failover_enabled": True,
+                "cycle": "day",
+                "anchor_time": new_hhmm,
+                "pipeline_mode": "zero_downtime",
+                "prewarm_sec": 180,
+                "drain_sec": 120,
+                "health_check": {"type": "none"},
+                "members": [
+                    {"server_id": s1, "hours": 24, "enabled": True},
+                    {"server_id": s2, "hours": 24, "enabled": True},
+                ],
+            },
+        )
+        self.assertEqual(save_r.status_code, 200, save_r.text)
+        ev = repo.get_event(old_eid) or {}
+        self.assertEqual(ev.get("status"), "done")
+        self.assertIn("已取消", str(ev.get("title") or ""))
+        old_run = repo.get_run(gid, old_slot) or {}
+        self.assertEqual(old_run.get("phase"), shift.PHASE_SETTLED)
+        self.assertEqual(int(old_run.get("draining_server_id") or 0), 0)
 
 
 if __name__ == "__main__":

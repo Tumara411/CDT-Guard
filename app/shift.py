@@ -519,15 +519,133 @@ class Engine:
                 )
         return rep, dns.is_success(rep.status), rolled_back
 
-    def recover_inflight_runs(self) -> int:
-        """容器启动时扫库恢复在途的预热 / 切换 / 排空班次，保证重启不丢状态、不重复切。"""
+    def _close_superseded_group_state(
+        self,
+        group_id: int,
+        keep_slots: set[str],
+        *,
+        reason: str,
+        group_name: str = "",
+    ) -> int:
+        """收尾被新班次或配置变更取代的旧槽位（draining/switching/prewarming）及孤儿 running 事件。"""
+        gid = int(group_id)
+        name = group_name or str((repo.get_group(gid) or {}).get("name") or f"#{gid}")
+        rows = dbmod.query(
+            "SELECT slot, phase, event_id FROM shift_runs "
+            "WHERE group_id=? AND phase IN (?,?,?)",
+            (gid, PHASE_PREWARMING, PHASE_SWITCHING, PHASE_DRAINING),
+        )
+        keep_event_ids: set[int] = set()
+        for ks in keep_slots:
+            if not ks:
+                continue
+            r = repo.get_run(gid, ks) or {}
+            eid = int(r.get("event_id") or 0)
+            if eid:
+                keep_event_ids.add(eid)
+
+        closed_runs = 0
+        for row in rows:
+            sl = str(row["slot"])
+            if sl in keep_slots:
+                continue
+            repo.upsert_run(
+                gid,
+                sl,
+                phase=PHASE_SETTLED,
+                stage="",
+                draining_server_id=0,
+                drain_until=0,
+                prewarm_server_id=0,
+            )
+            closed_runs += 1
+
+        for stale in repo.running_events(gid, _GROUP_EVENT_KINDS):
+            stale_id = int(stale["id"])
+            if stale_id in keep_event_ids:
+                continue
+            repo.add_event_progress(stale_id, reason, once=True)
+            kind = str(stale.get("kind") or "")
+            if kind in ("manual", "shift_done"):
+                cancel_title = "手动换班已取消" if kind == "manual" else "换班已取消"
+                repo.update_event(
+                    stale_id,
+                    title=messages.ev(cancel_title, messages.obj_group(name)),
+                    detail=f"已取消 / {reason}",
+                )
+            repo.finish_event(stale_id, "done")
+            closed_runs += 1
+        return closed_runs
+
+    def cleanup_superseded_group(self, group_id: int, *, reason: str, now_ts: float | None = None) -> int:
+        """编辑换班组后清理已被新时间槽取代的旧在途槽位与运行中事件。"""
+        gid = int(group_id)
+        group = repo.get_group(gid)
+        if group is None:
+            return 0
+        config = repo.get_settings()
+        tz_name = config.get("timezone") or "Asia/Shanghai"
+        group["_timezone"] = tz_name
+        ts = float(now_ts if now_ts is not None else time.time())
+        keep: set[str] = set()
+        picked = actual_duty(group, ts)
+        if picked is not None:
+            keep.add(str(picked[1]))
+        lead = int(group.get("prewarm_sec") or 0)
+        if lead > 0:
+            up = upcoming_shift(group, ts, lead + 60)
+            if up is not None:
+                keep.add(str(up[1]))
+        return self._close_superseded_group_state(
+            gid, keep, reason=reason, group_name=str(group.get("name") or "")
+        )
+
+    def recover_inflight_runs(self, now_ts: float | None = None) -> int:
+        """容器启动时扫库恢复在途的预热 / 切换 / 排空班次；已作废的历史旧槽位自动收尾自愈。"""
+        ts = float(now_ts if now_ts is not None else time.time())
+        config = repo.get_settings()
+        tz_name = config.get("timezone") or "Asia/Shanghai"
+        groups_cache: dict[int, dict[str, Any] | None] = {}
+        keep_by_group: dict[int, set[str]] = {}
         recovered = 0
+        cleaned = 0
+
         for run in repo.list_inflight_runs():
             gid = int(run["group_id"])
             slot = str(run["slot"])
+            if gid not in groups_cache:
+                g = repo.get_group(gid)
+                if g is not None:
+                    g["_timezone"] = tz_name
+                groups_cache[gid] = g
+                keep: set[str] = set()
+                if g and g.get("enabled"):
+                    picked = actual_duty(g, ts)
+                    if picked is not None:
+                        keep.add(str(picked[1]))
+                    lead = int(g.get("prewarm_sec") or 0)
+                    if lead > 0:
+                        up = upcoming_shift(g, ts, lead + 60)
+                        if up is not None:
+                            keep.add(str(up[1]))
+                keep_by_group[gid] = keep
+
+            g = groups_cache[gid]
+            if not g or not g.get("enabled") or slot not in keep_by_group[gid]:
+                self._close_superseded_group_state(
+                    gid,
+                    keep_by_group.get(gid, set()),
+                    reason="旧班次或历史流程已过期，启动自愈收尾",
+                    group_name=str((g or {}).get("name") or ""),
+                )
+                cleaned += 1
+                continue
+
             self._mark_awaiting(gid, slot)
             self._schedule_next_poll(gid, 1.0, reset_step=True)
             recovered += 1
+        if cleaned:
+            log.info("启动自愈：已清理 %d 条已作废的历史换班/事件状态", cleaned)
         if recovered:
             log.info("已恢复 %d 个在途换班组的状态推进", recovered)
         return recovered
@@ -3339,6 +3457,12 @@ class Engine:
             current = repo.get_event(event_id)
             if current and str(current.get("status") or "") == "running":
                 return event_id
+        self._close_superseded_group_state(
+            group_id,
+            {slot_key},
+            reason=f"已被新班次取代（当班 {duty_label}）",
+            group_name=str(name),
+        )
         event_id = repo.add_event(
             "shift_done",
             messages.ev("换班进行中", messages.obj_group(str(name))),

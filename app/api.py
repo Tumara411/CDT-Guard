@@ -1255,6 +1255,8 @@ def register(app: FastAPI) -> None:
         is_new = not group_id
         group_id = repo.upsert_group(payload)
         _bind_ddns(dns.TARGET_GROUP, group_id, payload.get("ddns_record"))
+        if not is_new:
+            engine.cleanup_superseded_group(group_id, reason="换班配置已更新，旧流程中止")
         engine._wake_shift()
         if not is_new:
             return {"id": group_id}
