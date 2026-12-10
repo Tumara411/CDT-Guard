@@ -29,10 +29,9 @@ EVENT_POLL_INTERVAL = 5
 # 事件被标成「超时未确认」而实例其实正常起来了，看着像失败。
 EVENT_CONFIRM_TIMEOUT = 600
 
-# 换班加速：下发开机/停机指令后，对「这一组」单独加密读状态，读到预期状态
-# 就立刻推进下一步。与日常巡检完全并行 —— 日常巡检严格按 reconcile_interval
-# 跑，一秒不改；这条线程只查「有指令在飞」的那几组，而且只读状态、不查流量。
+# 换班加速：事件 + 精准闹钟驱动（支持 Pre-Warm 提前预热、切流、排空、退避采样）
 _shift_thread: threading.Thread | None = None
+_shift_wake = threading.Event()
 
 # 流量均衡加速：同一套思路，只推进「开机 / 切换进行中」的组。均衡没有班次表，
 # 整段切换都在等「接替那台什么时候 Running」，所以这条通道就是它的到位判定。
@@ -52,6 +51,11 @@ def trigger_now() -> None:
     _wake.set()
 
 
+def trigger_shift() -> None:
+    """毫秒级唤醒换班闹钟线程（如手动换班、紧急回滚、探针预停机或修改排班表）。"""
+    _shift_wake.set()
+
+
 def wake_probe() -> None:
     """探针配置更新后立刻唤醒轮询线程拉取最新快照。"""
     _wake_probe.set()
@@ -62,6 +66,16 @@ def start() -> None:
     if _thread is not None and _thread.is_alive():
         return
     _stop.clear()
+    _shift_wake.clear()
+    # 零循环依赖注入：顶层 scheduler 将探针只读遥测与落盘回调注入 Layer 2 编排器
+    engine.register_telemetry_provider(probe.server_telemetry)
+    engine.register_calibration_flusher(probe.flush_server_calibration)
+    engine.register_wake_callback(trigger_shift)
+    balance.register_telemetry_provider(probe.server_telemetry)
+    try:
+        engine.recover_inflight_runs()
+    except Exception:  # noqa: BLE001
+        log.exception("恢复在途换班状态失败")
     _thread = threading.Thread(target=_loop, name="cdt-scheduler", daemon=True)
     _thread.start()
     if _confirm_thread is None or not _confirm_thread.is_alive():
@@ -98,6 +112,7 @@ def start() -> None:
 def stop() -> None:
     _stop.set()
     _wake.set()
+    _shift_wake.set()
     _wake_probe.set()
 
 
@@ -208,20 +223,24 @@ def _interval() -> int:
 # --------------------------------------------------------------------------
 
 def _shift_loop() -> None:
-    """每 10 秒问一次：有没有「指令刚下发、还在等状态」的组。
+    """事件 + 精准闹钟驱动的换班编排线程。
 
-    有就只跑那几组 —— 读到预期状态后立刻下发下一步（开当班 → 停待机 → 结算）。
-    没有就什么都不做，开销只是读一个内存字典。
-
-    这条线程和日常巡检是并行的：日常巡检的间隔只来自用户设置，不受这里影响；
-    两者遇到同一组时按组互斥，谁先拿到谁跑，另一个跳过这一组。
+    - 无损换班组：精准对齐 T - prewarm_sec 预热闹钟、T 整点切流闹钟、2s 探活/Canary 观察与 5s 排空巡检，
+      彻底消除 60s / 300s 巡航等待盲区；
+    - 传统换班组：沿用 SHIFT_AWAIT_INTERVAL（默认 10s）加速推进在途指令；
+    - 全程与日常主巡检并行、按组互斥，不增加常规 CDT 账单接口调用。
     """
     while not _stop.is_set():
-        _stop.wait(settings.SHIFT_AWAIT_INTERVAL)
+        try:
+            wait_sec = engine.next_shift_wakeup_seconds()
+        except Exception:  # noqa: BLE001
+            wait_sec = float(settings.SHIFT_AWAIT_INTERVAL)
+        _shift_wake.wait(timeout=max(0.3, wait_sec))
+        _shift_wake.clear()
         if _stop.is_set():
             break
         try:
-            engine.reconcile_awaiting()
+            engine.tick_shift_alarms()
         except Exception:  # noqa: BLE001
             log.exception("换班加速对账异常")
 
@@ -619,6 +638,10 @@ def run_probe_guard_tick(config: dict[str, str] | None = None, *, poll: bool = T
     # 2) 探针辅助预停机：单向递交底座 guard.request_prestop 拿锁复核、写 hold_until 并裁决故障转移或强停
     stops = 0
     managed = owners.managed_map()
+    def _wake_all() -> None:
+        trigger_now()
+        trigger_shift()
+
     for srv, ov in probe.evaluate_assist_stop(servers, cfg):
         res = guard.request_prestop(
             int(srv["id"]),
@@ -629,7 +652,7 @@ def run_probe_guard_tick(config: dict[str, str] | None = None, *, poll: bool = T
             hold_sec=probe.PROBE_HOLD_SEC,
             config=cfg,
             managed=managed,
-            wake_reconcile=trigger_now,
+            wake_reconcile=_wake_all,
         )
         if res.get("stopped"):
             stops += 1

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ArrowRight, Clock3, Globe2, LoaderCircle, Pencil, Plus, Repeat, Trash2, Zap } from 'lucide-react'
+import { ArrowRight, Clock3, Globe2, LoaderCircle, Pencil, Plus, Repeat, RotateCcw, Trash2, Zap } from 'lucide-react'
 import type { ShiftGroup } from '../types'
 import { currentTs } from '../time'
 import { Badge, Empty, Meter, groupStatePulse, groupStateTone, statusLabel, statusTone } from './ui'
@@ -14,6 +14,7 @@ type Props = {
   onEdit: (group: ShiftGroup) => void
   onDelete: (group: ShiftGroup) => void
   onSwitch: (group: ShiftGroup) => void
+  onRollback?: (group: ShiftGroup) => void
 }
 
 function countdown(target: number, now: number): string {
@@ -54,6 +55,7 @@ export default function ShiftView({
   onEdit,
   onDelete,
   onSwitch,
+  onRollback,
 }: Props) {
   // 秒级倒计时只需要在这一页重渲染。挂在 App 上会让整棵树每秒重置一次，
   // 弹窗里的 <select>、输入框都会被反复打断。
@@ -117,16 +119,31 @@ export default function ShiftView({
                   <Badge tone={groupStateTone(group.state)} pulse={groupStatePulse(group.state)}>
                     {group.state_label}
                   </Badge>
-                  {/* 倒计时跟在状态胶囊后面：它和「正常排班中」是同一件事的两面，
-                      放在下面那行元信息末尾离得太远，扫一眼看不到还剩多久。
-                      手机上标题行塞不下（组名会被挤没），同一个组件在元信息行再放一份，
-                      由 CSS 二选一显示 */}
+                  {group.pipeline_mode === 'zero_downtime' && (
+                    <Badge tone="green">无损</Badge>
+                  )}
+                  {group.state === 'draining' && (group.drain_until ?? 0) > nowTs && (
+                    <span className="group-countdown in-head" title="旧机正在优雅排空连接，期间可秒级热回滚">
+                      排空剩余 <b>{Math.max(0, (group.drain_until ?? 0) - nowTs)}s</b>
+                    </span>
+                  )}
                   {countdownOf('head')}
                   {!group.failover_enabled && <Badge tone="gray">故障转移关闭</Badge>}
                   <div className="group-actions">
+                    {group.can_rollback && onRollback && (
+                      <button
+                        className="btn sm"
+                        title="秒级回滚到上一台当班机并隔离当前实例"
+                        disabled={busyId === group.id}
+                        onClick={() => onRollback(group)}
+                      >
+                        <RotateCcw size={13} />
+                        一键回滚
+                      </button>
+                    )}
                     <button
                       className="btn sm switch-btn"
-                      title="立即换到下一台：拉起下一台、停掉当前当班、同步 DDNS"
+                      title="立即换到下一台：拉起下一台、切流、排空并停掉当前当班"
                       disabled={busyId === group.id}
                       onClick={() => onSwitch(group)}
                     >

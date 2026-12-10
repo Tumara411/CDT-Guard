@@ -13,10 +13,11 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 import json
 import logging
 import time
-from dataclasses import dataclass, field
 from typing import Any
 
 from . import ddns, messages, owners, repo
@@ -65,6 +66,8 @@ class DDNSReport:
     brief: str
     status: str
     results: list[ddns.DDNSResult] = field(default_factory=list)
+    effective_ttl: int = 60
+    ttl_clamped: bool = False
 
 
 def normalize(name: str | None) -> str:
@@ -392,6 +395,20 @@ def combine_status(statuses: list[str]) -> str:
     return " / ".join(unique)
 
 
+def needs_ipv6(kind: str, target_id: int, extra_server_id: int = 0) -> bool:
+    """判断该目标（及可选当班实例）绑定的 DNS 记录里是否包含 AAAA（IPv6）。"""
+    names = list(repo.dns_records_of(kind, int(target_id or 0)))
+    if extra_server_id:
+        for name in repo.dns_records_of(TARGET_SERVER, int(extra_server_id)):
+            if name not in names:
+                names.append(name)
+    for name in names:
+        row = repo.get_dns_record(name) or {}
+        if ddns.normalize_record_type(row.get("record_type")) == "AAAA":
+            return True
+    return False
+
+
 def sync_target_full(
     kind: str,
     target_id: int,
@@ -402,12 +419,77 @@ def sync_target_full(
 ) -> tuple[list[str], list[ddns.DDNSResult]]:
     """同 sync_target，但把每条记录的完整结果带回来（详情要写前后 IP）。"""
     names = repo.dns_records_of(kind, int(target_id or 0))
-    if not names:
-        return [], []
     results = [
         sync_record(name, config, ip=ip, force=force, verify=verify) for name in names
     ]
     return names, results
+
+
+def sync_records_atomic(
+    names: list[str],
+    config: dict[str, str],
+    *,
+    ip_v4: str = "",
+    ip_v6: str = "",
+    force: bool = False,
+    verify: bool = False,
+    rollback_on_partial: bool = True,
+) -> tuple[list[str], list[ddns.DDNSResult], bool]:
+    """并发同步多条指定记录；若部分成功部分失败（裂脑），自动将已改动记录回滚至旧值。
+
+    返回 `(names, results, rolled_back)`。
+    """
+    if not names:
+        return [], [], False
+
+    before_map: dict[str, str] = {}
+    type_map: dict[str, str] = {}
+    for name in names:
+        row = repo.get_dns_record(name) or {}
+        before_map[name] = str(row.get("last_ip") or "")
+        type_map[name] = ddns.normalize_record_type(row.get("record_type"))
+
+    def _one(name: str) -> ddns.DDNSResult:
+        rtype = type_map[name]
+        desired = ip_v6 if rtype == "AAAA" else ip_v4
+        return sync_record(name, config, ip=desired, force=force, verify=verify)
+
+    if len(names) == 1:
+        results = [_one(names[0])]
+    else:
+        res_map: dict[int, ddns.DDNSResult] = {}
+        with ThreadPoolExecutor(max_workers=min(6, len(names))) as pool:
+            futs = {pool.submit(_one, name): idx for idx, name in enumerate(names)}
+            for fut, idx in futs.items():
+                res_map[idx] = fut.result()
+        results = [res_map[i] for i in range(len(names))]
+
+    ok_flags = [r.status in (ddns.STATUS_SYNCED, ddns.STATUS_UNCHANGED) for r in results]
+    rolled_back = False
+    if rollback_on_partial and any(ok_flags) and not all(ok_flags):
+        # 防止多域名/双栈部分切走造成裂脑：把本次已改过的记录回写到切前旧 IP
+        for name, res, ok in zip(names, results, ok_flags):
+            prev_ip = res.previous or before_map.get(name, "")
+            if ok and res.changed and prev_ip:
+                try:
+                    sync_record(name, config, ip=prev_ip, force=True, verify=True)
+                    rolled_back = True
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("裂脑回滚记录 %s -> %s 失败：%s", name, prev_ip, exc)
+    return names, results, rolled_back
+
+
+def rollback_records(
+    snapshot: dict[str, str], config: dict[str, str]
+) -> list[tuple[str, ddns.DDNSResult]]:
+    """根据 dns_before 快照强制将记录回写至旧 IP（用于异常切流秒级回滚）。"""
+    out: list[tuple[str, ddns.DDNSResult]] = []
+    for name, old_ip in snapshot.items():
+        if not name or not old_ip:
+            continue
+        res = sync_record(name, config, ip=old_ip, force=True, verify=True)
+        out.append((name, res))
+    return out
 
 
 def sync_target(
@@ -439,10 +521,13 @@ def report(names: list[str], results: list[ddns.DDNSResult]) -> DDNSReport:
     if not results:
         return DDNSReport(STATUS_UNBOUND, STATUS_UNBOUND_BRIEF, STATUS_UNBOUND, [])
 
+    eff_ttl = max((int(getattr(r, "effective_ttl", 60) or 60) for r in results), default=60)
+    clamped = any(bool(getattr(r, "ttl_clamped", False)) for r in results)
+
     status = combine_status([result.status for result in results])
     # 有失败就照旧把原因摆出来，不包装成「已同步（…）」
     if not is_success(status):
-        return DDNSReport(status, status, status, results)
+        return DDNSReport(status, status, status, results, effective_ttl=eff_ttl, ttl_clamped=clamped)
 
     changed = [result for result in results if result.changed]
     if len(changed) == len(results):
@@ -471,7 +556,9 @@ def report(names: list[str], results: list[ddns.DDNSResult]) -> DDNSReport:
             parts.append(f"{prefix}{result.ip}（IP 未变化）")
 
     detail = f"{ddns.STATUS_SYNCED} " + "、".join(parts)
-    return DDNSReport(detail, brief, status, results)
+    if clamped:
+        detail += "（TTL 已降级为 600s）"
+    return DDNSReport(detail, brief, status, results, effective_ttl=eff_ttl, ttl_clamped=clamped)
 
 
 def no_sync_report(config: dict[str, str]) -> DDNSReport:
@@ -532,19 +619,32 @@ def _shift_busy(kind: str, target_id: int) -> bool:
 
 
 def _shift_hold(kind: str, target_id: int, now_ts: float | None = None) -> bool:
-    """换班还在进行、且没有卡死：这一刻巡检**不要动解析**。
+    """换班还在进行（含预热 / 切流 / 排空）、且没有卡死：这一刻巡检**不要动解析**。
 
     只压事件是不够的。巡检抢在结算前把记录改动，结算那一轮去 Cloudflare 一看
-    「已经对了」，事件里只能写「IP 未变化」—— 域名明明刚跟着机器换过，用户看到
-    的却像没动（1.3.8 把这句话加进概览之后，一眼就能看出不对劲）。
-    所以换班期间解析一律留给结算去改：它按 Cloudflare 的真实值决定改不改，并把
-    「旧 IP → 新 IP」写进详情。超过 _SHIFT_DNS_HOLD 视为换班卡死，巡检接手。
+    「已经对了」，事件里只能写「IP 未变化」；在无损换班的预热期或排空期抢写，
+    还会提前切向未就绪新机或反写覆盖热回滚结果。超过 _SHIFT_DNS_HOLD 视为卡死，巡检接手。
     """
-    events = _shift_events(kind, target_id)
-    if not events:
-        return False
     now = time.time() if now_ts is None else now_ts
-    return any(now - float(event.get("ts") or 0) < _SHIFT_DNS_HOLD for event in events)
+    events = _shift_events(kind, target_id)
+    if events and any(now - float(event.get("ts") or 0) < _SHIFT_DNS_HOLD for event in events):
+        return True
+
+    # 额外检查 shift_runs 活跃阶段（预热 / 切换 / 排空），防事件尚未创建或排空期间被巡检抢写
+    group_ids: list[int] = []
+    if kind == TARGET_GROUP and target_id:
+        group_ids = [int(target_id)]
+    elif kind == TARGET_SERVER and target_id:
+        group_ids = owners.shift_groups_of_server(int(target_id))
+    for gid in group_ids:
+        latest = repo.latest_group_run(gid)
+        if not latest:
+            continue
+        phase = str(latest.get("phase") or "")
+        updated = float(latest.get("updated_at") or 0)
+        if phase in ("prewarming", "switching", "draining") and (now - updated) < _SHIFT_DNS_HOLD:
+            return True
+    return False
 
 
 def reconcile(config: dict[str, str], force: bool = False) -> list[dict[str, Any]]:

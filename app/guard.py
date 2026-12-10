@@ -61,15 +61,41 @@ def set_hold(
     server_id: int,
     *,
     seconds: int = HOLD_DEFAULT_SEC,
+    reason: str = "probe_prestop",
     now_ts: float | None = None,
 ) -> int:
-    """挂上实例防误拉起临时锁（持久化至 servers.hold_until）。返回解锁时间戳。"""
+    """挂上实例防误拉起临时锁（持久化至 servers.hold_until + hold_reason）。返回解锁时间戳。"""
     ts = float(now_ts if now_ts is not None else time.time())
     expire_at = int(ts + max(60, int(seconds)))
-    repo.set_server_hold(int(server_id), expire_at)
+    repo.set_server_hold(int(server_id), expire_at, reason=reason)
     # 清理任何历史 flags 旧键，避免双写分叉
     repo.clear_flag(_legacy_hold_key(server_id))
     return expire_at
+
+
+def clear_soft_hold_if_safe(server: dict[str, Any], *, now_ts: float | None = None) -> bool:
+    """在人工切换 / 紧急回滚前安全解除探针预停机软锁（官方 CDT 未超阈值才允许解）。"""
+    sid = int(server.get("id") or 0)
+    if sid <= 0:
+        return False
+    expire_at, reason = repo.get_server_hold_info(sid)
+    if expire_at <= 0:
+        return False
+    if reason and reason not in ("probe_prestop",):
+        return False
+    if _over_threshold(server):
+        return False
+    clear_hold(sid)
+    return True
+
+
+def is_near_hard_limit(server: dict[str, Any], ratio: float = 0.98) -> bool:
+    """判断实例官方 CDT 用量是否逼近停机阈值硬红线（默认 >= 98% 阈值，用于成本熔断覆写）。"""
+    used = server.get("traffic_used")
+    if used is None:
+        return False
+    threshold = float(server.get("threshold_gb") or 0)
+    return threshold > 0 and float(used) >= threshold * ratio
 
 
 def clear_hold(server_id: int) -> None:
@@ -204,11 +230,23 @@ def stop_mode_of(server: dict[str, Any]) -> str:
     return repo.normalize_stop_mode(server.get("stop_mode"))
 
 
-def stop_server_by_pref(server: dict[str, Any], *, urgent: bool = False) -> str:
-    """全项目统一停机执行器：按实例停机模式执行，urgent=True 时自动附带 ForceStop=True。"""
-    force = bool(server.get("force_stop")) or (
-        urgent and repo.get_setting("force_stop_on_limit", "1") == "1"
-    )
+def stop_server_by_pref(
+    server: dict[str, Any], *, urgent: bool = False, soft_graceful: bool = False
+) -> str:
+    """全项目统一停机执行器：按实例停机模式执行。
+
+    - urgent=True：超限/熔断强停，按设置附带 ForceStop=True；
+    - soft_graceful=True（且 urgent=False）：无损换班排空结束后的常规优雅软停，强制 ForceStop=False，
+      避免硬断电制造 TCP/UDP 静默黑洞。
+    """
+    if urgent:
+        force = bool(server.get("force_stop")) or (
+            repo.get_setting("force_stop_on_limit", "1") == "1"
+        )
+    elif soft_graceful:
+        force = False
+    else:
+        force = bool(server.get("force_stop"))
     if stop_mode_of(server) == "Stop":
         return aliyun.call_stop_instance(server, "Stop", fallback=False, force=force)
     return aliyun.call_stop_instance(server, "StopCharging", fallback=True, force=force)

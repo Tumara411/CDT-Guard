@@ -341,6 +341,17 @@ export type ShiftMember = {
   server: Server | null
 }
 
+export type HealthCheckConfig = {
+  type: 'none' | 'tcp' | 'tls' | 'http' | 'https'
+  port: number
+  path?: string
+  sni?: string
+  expect_status?: number
+  timeout?: number
+  consecutive?: number
+  insecure?: boolean
+}
+
 export type ShiftGroup = {
   id: number
   name: string
@@ -348,6 +359,12 @@ export type ShiftGroup = {
   failover_enabled: boolean
   /** 排班周期：day = 一天一轮（按小时 / 固定时刻），month = 一月一轮（按天） */
   cycle: 'day' | 'month'
+  /** 换班流水线：legacy 传统 / zero_downtime 无损（预热 + 探活 + 延迟停旧机） */
+  pipeline_mode?: 'legacy' | 'zero_downtime'
+  prewarm_sec?: number
+  drain_sec?: number
+  health_check?: HealthCheckConfig
+  canary_domain?: string
   ddns_record: string
   anchor_at: number
   cycle_hours: number
@@ -356,10 +373,15 @@ export type ShiftGroup = {
   shift_started_at: number
   next_switch_at: number
   phase: string
+  stage?: string
   phase_label: string
   /** 实时状态：按「实际状态 vs 排班表」判出来的，界面徽章用它而不是 phase */
   state: string
   state_label: string
+  draining_server_id?: number
+  drain_until?: number
+  prev_duty_id?: number
+  can_rollback?: boolean
   note: string
   updated_at: number
   current_index: number

@@ -63,7 +63,9 @@ CREATE TABLE IF NOT EXISTS servers (
     -- 绑定的 Monitor 探针节点 ID（0=自动匹配，-1=显式不绑定，>0=指定节点 ID）
     monitor_node_id     INTEGER NOT NULL DEFAULT 0,
     -- 通用预停机临时锁到期时间戳（0=未锁定；由底座 app/guard.py 统一裁决，插件只写到期时间）
-    hold_until          INTEGER NOT NULL DEFAULT 0
+    hold_until          INTEGER NOT NULL DEFAULT 0,
+    -- 临时锁来源：probe_prestop（探针软锁，人工回滚复核安全后可解）/ manual / ''
+    hold_reason         TEXT    NOT NULL DEFAULT ''
 );
 
 -- 单机保活：负责「停了就拉起来」，可限定运行时段与日期
@@ -92,7 +94,17 @@ CREATE TABLE IF NOT EXISTS shift_groups (
     anchor_at         INTEGER NOT NULL DEFAULT 0,
     created_at        INTEGER NOT NULL DEFAULT 0,
     -- 排班周期：day = 一天一轮（按小时 / 固定时刻表），month = 一月一轮（按天）
-    cycle             TEXT    NOT NULL DEFAULT 'day'
+    cycle             TEXT    NOT NULL DEFAULT 'day',
+    -- 切换流水线模式：legacy（兼容旧版）/ zero_downtime（提前预热 + 端口探活 + 先切流后延迟排空）
+    pipeline_mode     TEXT    NOT NULL DEFAULT 'legacy',
+    -- 计划换班前提前预热秒数（0=关闭，默认 180 秒）
+    prewarm_sec       INTEGER NOT NULL DEFAULT 180,
+    -- 切流后旧机延迟排空秒数（0=立即停机，默认 120 秒）
+    drain_sec         INTEGER NOT NULL DEFAULT 120,
+    -- 主动就绪探活配置 JSON（如 {"type":"tcp","port":443,"consecutive":3}）
+    health_check_json TEXT    NOT NULL DEFAULT '',
+    -- 灰度验证影子域名（非空时仅切该域名、不动生产主域名，用于安全灰度）
+    canary_domain     TEXT    NOT NULL DEFAULT ''
 );
 
 -- 组成员：按 position 顺序轮换。老字段 hours 仍保留（兼容老组），
@@ -150,6 +162,16 @@ CREATE TABLE IF NOT EXISTS shift_runs (
     started_at          INTEGER NOT NULL DEFAULT 0,
     updated_at          INTEGER NOT NULL DEFAULT 0,
     note                TEXT    NOT NULL DEFAULT '',
+    -- 无损换班扩展状态：单调代际号、预热机/排空旧机豁免 ID、时间戳与回滚锚点
+    epoch               INTEGER NOT NULL DEFAULT 0,
+    prewarm_server_id   INTEGER NOT NULL DEFAULT 0,
+    prewarm_started_at  INTEGER NOT NULL DEFAULT 0,
+    readiness_ok_at     INTEGER NOT NULL DEFAULT 0,
+    cutover_at          INTEGER NOT NULL DEFAULT 0,
+    draining_server_id  INTEGER NOT NULL DEFAULT 0,
+    drain_until         INTEGER NOT NULL DEFAULT 0,
+    prev_duty_id        INTEGER NOT NULL DEFAULT 0,
+    rollback_count      INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (group_id, slot)
 );
 
@@ -189,6 +211,10 @@ CREATE TABLE IF NOT EXISTS balance_groups (
     diff_gb           REAL    NOT NULL DEFAULT 10,
     -- 最短当班（分钟）：刚切过去不许马上再切走
     min_duty_minutes  INTEGER NOT NULL DEFAULT 30,
+    -- 切流后旧机延迟排空秒数（0=立即停机，>0=延迟优雅排空）
+    drain_sec         INTEGER NOT NULL DEFAULT 0,
+    -- 主动就绪探活配置 JSON
+    health_check_json TEXT    NOT NULL DEFAULT '',
     created_at        INTEGER NOT NULL DEFAULT 0
 );
 
@@ -228,6 +254,8 @@ CREATE TABLE IF NOT EXISTS balance_state (
     -- 已结算但成员状态还没到位：JSON，记在等哪几台、事件 id、截止时间。
     -- 空串表示没有在等 —— 收尾（结束事件 + 发报告）在这一步之后才做。
     settle         TEXT    NOT NULL DEFAULT '',
+    draining_server_id INTEGER NOT NULL DEFAULT 0,
+    drain_until    INTEGER NOT NULL DEFAULT 0,
     updated_at     INTEGER NOT NULL DEFAULT 0
 );
 
@@ -449,6 +477,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
             "public_ipv6": "TEXT NOT NULL DEFAULT ''",
             "monitor_node_id": "INTEGER NOT NULL DEFAULT 0",
             "hold_until": "INTEGER NOT NULL DEFAULT 0",
+            "hold_reason": "TEXT NOT NULL DEFAULT ''",
         },
         "shift_members": {
             "slot_name": "TEXT NOT NULL DEFAULT ''",
@@ -456,11 +485,22 @@ def _migrate(conn: sqlite3.Connection) -> None:
             "end_time": "TEXT NOT NULL DEFAULT ''",
             "days": "INTEGER NOT NULL DEFAULT 0",
         },
+        "balance_groups": {
+            "drain_sec": "INTEGER NOT NULL DEFAULT 0",
+            "health_check_json": "TEXT NOT NULL DEFAULT ''",
+        },
         "balance_state": {
             "settle": "TEXT NOT NULL DEFAULT ''",
+            "draining_server_id": "INTEGER NOT NULL DEFAULT 0",
+            "drain_until": "INTEGER NOT NULL DEFAULT 0",
         },
         "shift_groups": {
             "cycle": "TEXT NOT NULL DEFAULT 'day'",
+            "pipeline_mode": "TEXT NOT NULL DEFAULT 'legacy'",
+            "prewarm_sec": "INTEGER NOT NULL DEFAULT 180",
+            "drain_sec": "INTEGER NOT NULL DEFAULT 120",
+            "health_check_json": "TEXT NOT NULL DEFAULT ''",
+            "canary_domain": "TEXT NOT NULL DEFAULT ''",
         },
         "events": {
             "status": "TEXT NOT NULL DEFAULT 'done'",
@@ -485,6 +525,15 @@ def _migrate(conn: sqlite3.Connection) -> None:
             "failover_reason": "TEXT NOT NULL DEFAULT ''",
             "failover_from": "INTEGER NOT NULL DEFAULT 0",
             "duty_day": "TEXT NOT NULL DEFAULT ''",
+            "epoch": "INTEGER NOT NULL DEFAULT 0",
+            "prewarm_server_id": "INTEGER NOT NULL DEFAULT 0",
+            "prewarm_started_at": "INTEGER NOT NULL DEFAULT 0",
+            "readiness_ok_at": "INTEGER NOT NULL DEFAULT 0",
+            "cutover_at": "INTEGER NOT NULL DEFAULT 0",
+            "draining_server_id": "INTEGER NOT NULL DEFAULT 0",
+            "drain_until": "INTEGER NOT NULL DEFAULT 0",
+            "prev_duty_id": "INTEGER NOT NULL DEFAULT 0",
+            "rollback_count": "INTEGER NOT NULL DEFAULT 0",
         },
         "dns_records": {
             "sort_order": "INTEGER NOT NULL DEFAULT 0",
@@ -572,3 +621,27 @@ def execute(sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
 def insert(sql: str, params: Iterable[Any] = ()) -> int:
     cur = connect().execute(sql, tuple(params))
     return int(cur.lastrowid or 0)
+
+
+class _Transaction:
+    """单连接原子事务上下文（BEGIN IMMEDIATE），确保多表/多列状态跃迁不留半截状态。"""
+
+    def __enter__(self) -> sqlite3.Connection:
+        conn = connect()
+        self._nested = conn.in_transaction
+        if not self._nested:
+            conn.execute("BEGIN IMMEDIATE")
+        return conn
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        conn = connect()
+        if self._nested:
+            return
+        if exc_type is not None:
+            conn.execute("ROLLBACK")
+        else:
+            conn.execute("COMMIT")
+
+
+def transaction() -> _Transaction:
+    return _Transaction()

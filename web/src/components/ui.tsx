@@ -69,13 +69,16 @@ export function statusLabel(status: string, mode?: string | null) {
   return detail ? `${base} · ${detail}` : base
 }
 
-/** 换班组徽章配色：正常绿、故障转移黄、手动换班 / 换班中蓝、熔断与异常红、其余灰 */
+/** 换班组徽章配色：正常绿、故障转移/回滚黄、预热/排空/换班中蓝、熔断与异常红、其余灰 */
 export function groupStateTone(state: string): Tone {
   if (state === 'scheduled') return 'green'
   if (state === 'failover') return 'amber'
+  if (state === 'rolled_back') return 'amber'
   if (state === 'recovering') return 'amber'
   if (state === 'manual') return 'blue'
   if (state === 'switching') return 'blue'
+  if (state === 'prewarming') return 'blue'
+  if (state === 'draining') return 'blue'
   if (state === 'breaker') return 'red'
   // 超限停机比熔断轻一档：只停了当班，不是整组都没法接
   if (state === 'limit_stop') return 'amber'
@@ -85,7 +88,12 @@ export function groupStateTone(state: string): Tone {
 
 /** 只在「正在动」的状态上闪，静态状态闪起来像在报警 */
 export function groupStatePulse(state: string): boolean {
-  return state === 'switching' || state === 'recovering'
+  return (
+    state === 'switching' ||
+    state === 'prewarming' ||
+    state === 'draining' ||
+    state === 'recovering'
+  )
 }
 
 /* -------------------------------------------------------------- 归属图标 */

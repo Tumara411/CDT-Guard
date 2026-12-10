@@ -91,13 +91,22 @@ class GroupState(unittest.TestCase):
         # 非当班状态没读到也不许报「正常排班中」：不知道它停没停
         self.assertEqual(self._state(other_status=""), "unknown")
 
+    def test_zero_downtime_states(self):
+        self.assertEqual(self._state(run={"phase": "prewarming"}), "prewarming")
+        self.assertEqual(self._state(run={"prewarm_server_id": 2}, other_status="Running"), "prewarming")
+        self.assertEqual(self._state(run={"phase": "draining"}), "draining")
+        self.assertEqual(self._state(run={"phase": "rolled_back"}), "rolled_back")
+
     def test_labels_cover_every_state(self):
         """每个状态都得有中文文案，界面不能漏出英文 key。"""
         states = {
             "scheduled",
+            "prewarming",
             "switching",
+            "draining",
             "failover",
             "manual",
+            "rolled_back",
             "recovering",
             "breaker",
             "limit_stop",

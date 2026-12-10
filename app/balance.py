@@ -19,11 +19,21 @@ import json
 import logging
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
-from . import aliyun, dns, guard, messages, notify, owners, repo, settings
+from . import aliyun, dns, guard, messages, notify, owners, readiness, repo, settings
 
 log = logging.getLogger(__name__)
+
+_TELEMETRY_PROVIDER: Callable[[int], dict[str, Any] | None] | None = None
+
+
+def register_telemetry_provider(
+    fn: Callable[[int], dict[str, Any] | None] | None,
+) -> None:
+    """由顶层 scheduler 注入探针只读内存遥测（零反向 import probe），用于排空提前收口。"""
+    global _TELEMETRY_PROVIDER
+    _TELEMETRY_PROVIDER = fn
 
 # 接替的那台起不来，最多试这么多次就换人（与换班一致）
 START_TRIES = 3
@@ -667,6 +677,48 @@ def _advance(
         return _begin(group, fresh, rows, config, now, pick, "traffic", verify=not fast)
 
     if _is_running(target):
+        # 1) DDNS 启用且绑定 AAAA 时，确认公网 IPv4（及 IPv6）已分配后再切流
+        if config.get("ddns_enabled") == "1":
+            has_ip = bool(str(target.get("public_ip") or "").strip())
+            need_v6 = dns.needs_ipv6(dns.TARGET_BALANCE, group_id, target_id)
+            has_v6 = bool(str(target.get("public_ipv6") or "").strip())
+            if not has_ip or (need_v6 and not has_v6 and (now - float(state.get("last_switch_at") or now)) < 60):
+                return {"group": group_id, "state": "starting"}
+
+        # 2) 可选主动就绪探活门禁（health_check_json），未通过绝不切 DNS、绝不停旧机
+        hc_raw = str(group.get("health_check_json") or "").strip()
+        if readiness.is_probe_enabled(hc_raw):
+            hc_cfg = readiness.parse_config(hc_raw)
+            names = repo.dns_records_of(dns.TARGET_BALANCE, group_id)
+            res = readiness.probe_once(
+                str(target.get("public_ip") or ""),
+                hc_cfg,
+                default_host=names[0] if names else "",
+            )
+            ok_key = f"bal_ready_ok:{group_id}:{target_id}"
+            if res.ok:
+                streak = repo.bump_flag(ok_key)
+                need_k = 1 if str(state.get("note") or "") in ("traffic", "stall") else int(hc_cfg.get("consecutive") or 3)
+                if streak < need_k:
+                    return {"group": group_id, "state": "starting"}
+                repo.clear_flag(ok_key)
+                repo.add_event_progress(
+                    int(state.get("event_id") or 0),
+                    f"就绪门禁通过：{target.get('label')}（{res.detail}）",
+                    once=True,
+                )
+            else:
+                repo.clear_flag(ok_key)
+                if (now - float(state.get("last_switch_at") or now)) < 90:
+                    return {"group": group_id, "state": "starting"}
+                # 探活超时：进入正常失败切换/中止流程
+                repo.add_event_progress(
+                    int(state.get("event_id") or 0),
+                    f"{target.get('label')} 就绪探活超时（{res.detail}），中止向其切流",
+                    once=True,
+                )
+                return _give_up_switch(group_id, state, f"接替成员探活未通过：{res.detail}")
+
         # 起来了：把「掉线多久 / 试了几次」清掉，下次它再掉线从头算
         _clear_wait(group_id, target_id)
         return _settle(group, state, rows, config, now, str(state.get("note") or ""))
@@ -762,6 +814,10 @@ def _settle(
     # 只有已经停稳的才算落位；设了保持运行的不拉（只停不拉），它停在哪儿就是哪儿。
     items: list[dict[str, Any]] = list(pending or [])
     handled = {int(item.get("id") or 0) for item in items}
+    cfg_drain = max(0, int(group.get("drain_sec") or 0))
+    eff_ttl = max(10, int(getattr(report, "effective_ttl", 60) or 60))
+    draining_id = 0
+    drain_until_ts = 0
     if reason != "restart":
         for row in rows:
             row_id = int(row["id"])
@@ -771,13 +827,10 @@ def _settle(
                 continue
             label = row.get("label") or f"#{row_id}"
             if not _is_running(row):
-                # Stopping / Pending：已经在停的路上，别再下发第二次，
-                # 但必须等它落地 —— 事件不能在这一刻就写「已停机」。
                 repo.add_event_progress(
                     event_id,
                     f"{label}：{row.get('instance_status') or '未知'}，等待停机到位",
                 )
-                # 给了重试额度：万一它其实在开机（Starting），起来之后要按设置停掉
                 items.append(
                     {
                         "id": row_id,
@@ -787,15 +840,41 @@ def _settle(
                     }
                 )
                 continue
+
+            # 若配置了优雅排空（drain_sec > 0）且旧机未撞流量硬红线，延迟排空后再软停旧机
+            old_urgent = reason == "traffic" and (
+                over_limit(row) or guard.is_near_hard_limit(row, 0.98)
+            )
+            eff_drain = 0 if (reason in ("new", "stall") or old_urgent) else cfg_drain
+            if eff_drain > 0:
+                until = int(now + eff_drain)
+                min_drain = min(25, eff_drain) if eff_ttl <= 15 else max(min(30, eff_drain), min(eff_ttl, eff_drain))
+                draining_id = draining_id or row_id
+                drain_until_ts = max(drain_until_ts, until)
+                repo.add_event_progress(
+                    event_id,
+                    f"{label} 进入优雅排空（{eff_drain}s，保留连接平滑迁移后再软停机）",
+                )
+                items.append(
+                    {
+                        "id": row_id,
+                        "label": label,
+                        "target": "Stopped",
+                        "retry": SETTLE_RETRY_MAX,
+                        "drain_started": int(now),
+                        "drain_until": until,
+                        "min_drain": min_drain,
+                        "stopped_sent": False,
+                    }
+                )
+                continue
+
             try:
-                mode = guard.stop_server_by_pref(dict(row))
+                mode = guard.stop_server_by_pref(dict(row), urgent=old_urgent)
             except Exception as exc:  # noqa: BLE001 - 停不掉不影响域名已经切走
                 log.warning(
                     "流量均衡停机失败 group=%s server=%s: %s", group_id, row.get("id"), exc
                 )
-                # 指令失败也要继续等：下一轮重试，超时才认「未确认到位」。
-                # 以前这里只写一行失败就 continue，事件当场收尾，报告里那台
-                # 还是 Running —— 用户看到的「停机失败」后面没有下文。
                 repo.add_event_progress(
                     event_id,
                     f"{label} 停机指令下发失败（{guard._brief_exc(exc)}），继续等待到位",
@@ -809,8 +888,6 @@ def _settle(
                     }
                 )
                 continue
-            # 待机成员的状态只在评估点读，这里留个标志让下一轮补读，
-            # 别让卡片挂着「运行中」等到下一个整点（最长 24 小时）
             repo.set_flag(f"balance_stop:{group_id}:{row_id}")
             repo.add_event_progress(
                 event_id,
@@ -820,7 +897,6 @@ def _settle(
 
     interval = max(60, int(group.get("interval_minutes") or 60)) * 60
     tz = guard._timezone(config.get("timezone") or "Asia/Shanghai")
-    # 结算完这一轮等待就结束了：把「掉线多久 / 试了几次」清掉，别带到下一轮
     _clear_wait(group_id, int(target["id"]))
     if prev is not None:
         _clear_wait(group_id, int(prev["id"]))
@@ -834,14 +910,12 @@ def _settle(
         "dns_brief": report.brief,
         "dns_status": report.status,
         "items": items,
-        "deadline": int(now) + SETTLE_TIMEOUT,
+        "deadline": int(max(now, drain_until_ts) + SETTLE_TIMEOUT),
     }
     repo.upsert_balance_state(
         group_id,
-        # 还有成员没到位就停在 settling：加速通道只认 AWAITING_PHASES，
-        # 这里写回 idle 的话，事件就只能等下一轮日常巡检（默认 60 秒）才推进。
         phase="settling" if items else "idle",
-        stage="",
+        stage="draining_old" if draining_id else "",
         attempts=0,
         prev_duty_id=0,
         event_id=0,
@@ -850,6 +924,8 @@ def _settle(
         next_eval_at=_next_slot(now, interval, tz),
         note="",
         settle=_dump_settle(wait) if items else "",
+        draining_server_id=draining_id,
+        drain_until=drain_until_ts,
     )
     if items:
         # 指令发出去了，状态还没到：事件继续转，概览如实写「在等谁」。
@@ -979,7 +1055,7 @@ def _finish_switch(
     repo.finish_event(event_id, "error" if timeout else "done", detail)
     # 收尾了才回到空闲：settling 期间这条组还挂在加速通道上，每 10 秒读一次
     # 待到位的那几台；不收干净的话，加速通道会一直把它捞出来空转。
-    repo.upsert_balance_state(group_id, phase="idle", settle="")
+    repo.upsert_balance_state(group_id, phase="idle", stage="", settle="", draining_server_id=0, drain_until=0)
 
     # 故障转移沿用换班的开关口径（notify_on_failover），正常轮换用流量均衡自己的开关。
     # 两条都默认开，用户关掉某一个时语义清楚：关「流量均衡完成」不该把故障转移也静音。
@@ -1073,6 +1149,56 @@ def _advance_settle(
             continue
         status = str(row.get("instance_status") or "")
         want = str(item.get("target") or "")
+        # 延迟排空中的旧机：未到期且未撞流量红线且未空闲早退前，不发停机指令
+        if item.get("stopped_sent") is False and want == "Stopped" and _is_running(row):
+            drain_until = int(item.get("drain_until") or 0)
+            drain_started = int(item.get("drain_started") or 0)
+            min_drain = int(item.get("min_drain") or 30)
+            hit_limit = over_limit(row) or guard.is_near_hard_limit(row, 0.98)
+            early_exit = False
+            if not hit_limit and drain_until > now and (now - drain_started) >= min_drain and _TELEMETRY_PROVIDER:
+                try:
+                    tel = _TELEMETRY_PROVIDER(int(row["id"]))
+                except Exception:  # noqa: BLE001
+                    tel = None
+                idle_key = f"bal_drain_idle:{group_id}:{int(row['id'])}"
+                if (
+                    tel
+                    and tel.get("online")
+                    and int(tel.get("tcp") or 0) <= 2
+                    and (float(tel.get("net_rx_bps") or 0.0) + float(tel.get("net_tx_bps") or 0.0)) <= 10_240.0
+                ):
+                    if repo.bump_flag(idle_key) >= 3:
+                        early_exit = True
+                        repo.clear_flag(idle_key)
+                        repo.add_event_progress(event_id, f"探针确认 {label} 已空闲，提前结束排空", once=True)
+                else:
+                    repo.clear_flag(idle_key)
+
+            if not hit_limit and not early_exit and now < drain_until:
+                remaining.append(item)
+                continue
+
+            # 排空到期 / 早退 / 撞线：立刻下发停机
+            repo.clear_flag(f"bal_drain_idle:{group_id}:{int(row['id'])}")
+            try:
+                mode = guard.stop_server_by_pref(
+                    dict(row), urgent=hit_limit, soft_graceful=not hit_limit
+                )
+                repo.set_flag(f"balance_stop:{group_id}:{int(row['id'])}")
+                repo.add_event_progress(
+                    event_id,
+                    f"排空结束，已下发停机指令（{label}，{messages.mode_label(mode) or '停机'}）",
+                )
+                item = {**item, "stopped_sent": True}
+            except Exception as exc:  # noqa: BLE001
+                repo.add_event_progress(
+                    event_id, f"{label} 排空后停机失败（{guard._brief_exc(exc)}），继续等待重试"
+                )
+                item = {**item, "stopped_sent": True}
+            remaining.append(item)
+            continue
+
         ok = _is_running(row) if want == "Running" else _is_stopped(row)
         if not ok:
             # 上一轮指令下发失败（或压根没发出去）的，这里补一次：

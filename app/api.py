@@ -16,15 +16,18 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from . import aliyun, balance, billing, ddns, dns, fuse, guard, keepalive, messages, notify, owners, probe, repo, security, settings
+from . import aliyun, balance, billing, ddns, dns, fuse, guard, keepalive, messages, notify, owners, probe, readiness, repo, security, settings
 from .keepalive import keepalive_window
 from .owners import _hhmm_to_minutes, _timezone, active_members, actual_duty
 from .shift import (
     PHASE_BREAKER,
+    PHASE_DRAINING,
     PHASE_ERROR,
     PHASE_FAILOVER,
     PHASE_LIMIT_STOP,
     PHASE_MANUAL,
+    PHASE_PREWARMING,
+    PHASE_ROLLED_BACK,
     PHASE_SETTLED,
     PHASE_SWITCHING,
     TRANSIENT_STATUS,
@@ -36,11 +39,18 @@ from .shift import (
 
 log = logging.getLogger("cdt-guard.api")
 
+# 心跳接口 5 秒探针叠加缓存，避免双机/多机心跳并发反复全量重算 overview_snapshot
+_FUSE_OV_CACHE_LOCK = threading.Lock()
+_FUSE_OV_CACHE: dict[str, Any] = {"ts": 0.0, "overlays": {}}
+
 PHASE_LABELS = {
+    PHASE_PREWARMING: "预热中",
     PHASE_SWITCHING: "换班中",
+    PHASE_DRAINING: "排空中",
     PHASE_SETTLED: "已就绪",
     PHASE_FAILOVER: "故障转移",
     PHASE_MANUAL: "手动换班",
+    PHASE_ROLLED_BACK: "已回滚",
     PHASE_BREAKER: "熔断停机",
     PHASE_LIMIT_STOP: "流量超限停机",
     PHASE_ERROR: "异常",
@@ -51,9 +61,12 @@ PHASE_LABELS = {
 # 手动把当班关掉、换班还没落地、被抢占正在拉起，界面上都要如实显示。
 GROUP_STATES = {
     "scheduled": "正常排班中",
+    "prewarming": "预热中",
     "switching": "换班中",
+    "draining": "排空中",
     "failover": "故障转移中",
     "manual": "手动换班中",
+    "rolled_back": "已回滚",
     "recovering": "恢复中",
     "breaker": "已熔断停机",
     "limit_stop": "已超限停机",
@@ -91,6 +104,10 @@ def group_state(
     # 分开报，否则界面说「已熔断」、事件说「当班流量超限停机」，两个结论打架。
     if phase == PHASE_LIMIT_STOP:
         return "limit_stop"
+    if phase == PHASE_DRAINING:
+        return "draining"
+    if phase == PHASE_PREWARMING:
+        return "prewarming"
 
     duty_id = int(picked[0]["server_id"])
     duty = servers.get(duty_id) or {}
@@ -98,14 +115,19 @@ def group_state(
     if not duty_status:
         return "unknown"
 
-    # 覆盖来源：故障转移 / 手动换班会在整段班次里换掉当班，颜色据此走
-    override = "failover" if run.get("failover") else "manual" if run.get("manual") else ""
+    # 覆盖来源：故障转移 / 手动换班 / 回滚会在整段班次里换掉当班，颜色据此走
+    override = (
+        "failover"
+        if run.get("failover")
+        else ("rolled_back" if phase == PHASE_ROLLED_BACK else ("manual" if run.get("manual") else ""))
+    )
 
     if duty_status in TRANSIENT_STATUS:
         return override or "switching"
     if duty_status != "Running":
         # 该跑却没跑：被抢占或被手动关机，引擎正拉起
         return "recovering"
+    prewarm_id = int(run.get("prewarm_server_id") or 0)
     unknown_member = False
     for member in members:
         other_id = int(member["server_id"])
@@ -113,6 +135,8 @@ def group_state(
             continue
         other = servers.get(other_id) or {}
         other_status = str(other.get("instance_status") or "")
+        if other_id == prewarm_id and (other_status == "Running" or other_status in TRANSIENT_STATUS):
+            return "prewarming"
         if other_status == "Running" or other_status in TRANSIENT_STATUS:
             # 非当班还有在跑或正在停：换班还没到位
             return override or "switching"
@@ -732,12 +756,20 @@ def _group_payload(
 
     state = group_state(group, run, picked, members, servers)
 
+    draining_id = int(run.get("draining_server_id") or 0)
+    drain_until = int(run.get("drain_until") or 0)
+    prev_duty_id = int(run.get("prev_duty_id") or 0)
     return {
         "id": group["id"],
         "name": group.get("name") or "",
         "enabled": bool(group.get("enabled")),
         "failover_enabled": bool(group.get("failover_enabled")),
         "cycle": str(group.get("cycle") or "day"),
+        "pipeline_mode": str(group.get("pipeline_mode") or "legacy"),
+        "prewarm_sec": int(group.get("prewarm_sec") if group.get("prewarm_sec") is not None else 180),
+        "drain_sec": int(group.get("drain_sec") if group.get("drain_sec") is not None else 120),
+        "health_check": readiness.parse_config(group.get("health_check_json")),
+        "canary_domain": str(group.get("canary_domain") or ""),
         # 绑定关系在 DNS 页维护，这里只是读出来显示（可能有多条，顿号连接）
         "ddns_record": "、".join((books or {}).get("groups", {}).get(int(group["id"]), [])),
         "anchor_at": group.get("anchor_at") or 0,
@@ -747,9 +779,20 @@ def _group_payload(
         "shift_started_at": shift_start,
         "next_switch_at": int(nxt) if nxt else 0,
         "phase": run.get("phase") or "pending",
+        "stage": run.get("stage") or "",
         "phase_label": PHASE_LABELS.get(run.get("phase") or "pending", "待执行"),
         "state": state,
         "state_label": GROUP_STATES.get(state, "状态未知"),
+        "draining_server_id": draining_id,
+        "drain_until": drain_until,
+        "prev_duty_id": prev_duty_id,
+        "can_rollback": bool(
+            len(members) >= 2
+            and (
+                (draining_id > 0 and draining_id != duty_id)
+                or (prev_duty_id > 0 and prev_duty_id != duty_id)
+            )
+        ),
         "note": run.get("note") or "",
         "updated_at": run.get("updated_at") or 0,
         "current_index": current_member_index(group, now_ts),
@@ -1202,6 +1245,7 @@ def register(app: FastAPI) -> None:
         is_new = not group_id
         group_id = repo.upsert_group(payload)
         _bind_ddns(dns.TARGET_GROUP, group_id, payload.get("ddns_record"))
+        engine._wake_shift()
         if not is_new:
             return {"id": group_id}
         # 新建后立刻按排班表对一次组员状态：该当班的开机、该休班的节省停机，
@@ -1222,9 +1266,38 @@ def register(app: FastAPI) -> None:
         return engine.dissolve_group(group_id)
 
     @app.post("/api/v1/groups/{group_id}/switch")
-    def switch_group(request: Request, group_id: int, user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
+    def switch_group(
+        request: Request,
+        group_id: int,
+        payload: dict[str, Any] | None = None,
+        user: str = Depends(require_admin),  # noqa: ANN001, ARG001
+    ):  # noqa: ANN202
         require_csrf(request)
-        return {"result": engine.manual_switch(group_id)}
+        target_id = int((payload or {}).get("target_server_id") or 0) or None
+        return {"result": engine.manual_switch(group_id, target_server_id=target_id)}
+
+    @app.post("/api/v1/groups/{group_id}/rollback")
+    def rollback_group(
+        request: Request,
+        group_id: int,
+        payload: dict[str, Any] | None = None,
+        user: str = Depends(require_admin),  # noqa: ANN001, ARG001
+    ):  # noqa: ANN202
+        require_csrf(request)
+        body = payload or {}
+        target_id = int(body.get("target_server_id") or 0) or None
+        q_mins = int(body.get("quarantine_minutes") if body.get("quarantine_minutes") is not None else 120)
+        keep_failed = bool(body.get("keep_failed_running", False))
+        reason = str(body.get("reason") or "manual_rollback").strip()[:120]
+        return {
+            "result": engine.rollback_group(
+                group_id,
+                target_server_id=target_id,
+                quarantine_minutes=q_mins,
+                keep_failed_running=keep_failed,
+                reason=reason,
+            )
+        }
 
     # -- 流量均衡组 -----------------------------------------------------
     @app.get("/api/v1/balances")
@@ -1855,18 +1928,37 @@ def register(app: FastAPI) -> None:
         except Exception:  # noqa: BLE001
             pass
 
-        # 2) 若 Monitor 探针在线且已匹配，进一步叠加实时在途估算（含同流量池合并）
+        # 2) 若 Monitor 探针在线且已匹配，进一步叠加实时在途估算（5s 内存快照缓存，避免并发心跳重算风暴）
         config = repo.get_settings()
         if config.get("probe_enabled") == "1" and (config.get("probe_url") or "").strip():
             try:
-                _, overlays = probe.overview_snapshot(repo.list_servers(), config)
+                now_f = time.time()
+                overlays: dict[int, dict[str, Any]]
+                with _FUSE_OV_CACHE_LOCK:
+                    if now_f - float(_FUSE_OV_CACHE.get("ts") or 0.0) < 5.0:
+                        overlays = dict(_FUSE_OV_CACHE.get("overlays") or {})
+                    else:
+                        _, overlays = probe.overview_snapshot(repo.list_servers(), config)
+                        _FUSE_OV_CACHE["ts"] = now_f
+                        _FUSE_OV_CACHE["overlays"] = overlays
                 ov = overlays.get(sid)
                 if ov and float(ov.get("estimated_total_gb") or 0.0) > 0:
                     est = max(est, float(ov.get("estimated_total_gb") or 0.0))
             except Exception:  # noqa: BLE001
                 pass
 
+        # 3) 附带当前换班角色、代际号与安全解封标志，消除开机 1 分钟内旧班次残留自锁
+        role_info = owners.active_shift_role(sid, now_ts=float(snap["server_time"]))
+        thr_val = float(snap.get("threshold_gb") or 0.0)
+        allow_untrap = bool(
+            (thr_val <= 0 or official < thr_val)
+            and int(snap.get("hold_remaining") or 0) == 0
+            and role_info.get("role") in ("duty", "prewarm")
+        )
         snap["estimated_total_gb"] = round(est, 3)
+        snap["shift_role"] = role_info.get("role", "idle")
+        snap["shift_epoch"] = int(role_info.get("epoch") or 0)
+        snap["allow_untrap"] = allow_untrap
         return snap
 
     @app.post("/api/v1/fuse/script")

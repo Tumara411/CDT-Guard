@@ -1130,14 +1130,17 @@ def compute_unbilled_delta(
                 anchor["calibrated_at"] = int(ts)
                 anchor["calibration_kind"] = "official_catchup"
                 force_save = True
-            # 3) 规则 2 · 停机 / 静默落定自动归零：停机或低速静默满 8h 且官方 2h 无变动，彻底抹平漂移
+            # 3) 规则 2 · 停机 / 静默落定自动归零：停机或低速静默满 8h 且官方 2h 无变动，彻底抹平漂移。
+            #    若属于同账号共享 CDT 池（另一台成员仍在运行持续推高账号 cdt_gb），
+            #    本机已物理停机满 8h 时直接落定归零，避免被同池活跃机器拖死到满 24h。
             idle_sec = ts - float(anchor.get("last_tx_active_ts") or ts)
             cdt_quiet_sec = ts - float(anchor.get("last_cdt_change_ts") or ts)
+            stopped_pool_settled = bool(inst_status == "Stopped" and idle_sec >= SETTLE_IDLE_SEC and _is_pool_shared_server(server))
             if (
                 watermark > cdt_gb + 0.005
                 and (inst_status == "Stopped" or idle_sec >= SETTLE_IDLE_SEC)
                 and idle_sec >= SETTLE_IDLE_SEC
-                and cdt_quiet_sec >= SETTLE_CDT_QUIET_SEC
+                and (cdt_quiet_sec >= SETTLE_CDT_QUIET_SEC or stopped_pool_settled)
             ):
                 watermark = cdt_gb
                 bias_gb = cur_tx_gb - cdt_gb
@@ -2155,6 +2158,58 @@ def evaluate_bursts(
     return triggered
 
 
+def _is_pool_shared_server(server: dict[str, Any]) -> bool:
+    """判断该实例所在阿里云账号+CDT 共享池下是否存在 >= 2 台实例。"""
+    try:
+        key = _server_pool_key(server)
+        same = sum(1 for s in repo.list_servers() if _server_pool_key(s) == key)
+        return same >= 2
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def server_telemetry(server_id: int) -> dict[str, Any] | None:
+    """只读内存探针快照（0 磁盘 IO、0 网络请求），供换班/均衡引擎排空早退与就绪交叉校验。"""
+    cfg = repo.get_settings()
+    if cfg.get("probe_enabled") != "1" or not (cfg.get("probe_url") or "").strip():
+        return None
+    srv = repo.get_server(int(server_id))
+    if srv is None:
+        return None
+    with _lock:
+        nodes = list(_state["nodes"])
+    if not nodes:
+        return None
+    auto_match = cfg.get("probe_auto_match", "1") == "1"
+    node, _ = match_server_node(srv, nodes, auto_match=auto_match)
+    if node is None:
+        return None
+    m = node.get("metrics") or {}
+    now = time.time()
+    last_seen = _safe_int(node.get("last_seen"), 0)
+    return {
+        "node_id": int(node["id"]),
+        "online": bool(node.get("online")),
+        "last_seen_ago": max(0, int(now - last_seen)) if last_seen > 0 else 9999,
+        "uptime": _safe_int(m.get("uptime"), 0),
+        "tcp": _safe_int(m.get("tcp"), 0),
+        "udp": _safe_int(m.get("udp"), 0),
+        "net_rx_bps": _safe_float(m.get("net_rx"), 0.0),
+        "net_tx_bps": _safe_float(m.get("net_tx"), 0.0),
+    }
+
+
+def flush_server_calibration(server_id: int) -> None:
+    """换班停机/回滚边界强制落盘探针校准状态，消除 5 分钟节流窗口导致的重启漂移。"""
+    sid = int(server_id)
+    now = time.time()
+    with _lock:
+        anchor = _anchors.get(sid)
+        track = _tx_tracks.get(sid)
+        if anchor is not None and track is not None:
+            _persist_calibration(sid, anchor, track, now, force=True)
+
+
 def evaluate_assist_stop(
     servers: list[dict[str, Any]],
     config: dict[str, str],
@@ -2167,6 +2222,8 @@ def evaluate_assist_stop(
       - 默认关闭（probe_assist_stop != '1' 时永远返回空）；
       - 仅对 Running 且官方 CDT 尚未超限（避免与官方主循环重复）的实例生效；
       - 必须通过 compute_unbilled_delta 的物理合理性校验（est_plausible=True）且 delta >= 0.05 GB；
+      - 同账号共享池双活重叠期（预热 / 排空）：若池内有多台同时运行，仅拦截自身确实在跑量的实例，
+        避免一台刚预热起机、自身增量几乎为 0 的接班机被旧机池流量连坐锁死；
       - 同一实例 15 分钟冷却，避免重复发停机指令。
     """
     if config.get("probe_enabled") != "1" or config.get("probe_assist_stop") != "1":
@@ -2184,6 +2241,19 @@ def evaluate_assist_stop(
         if ov is not None:
             overlays[int(srv["id"])] = ov
     _apply_pool_aggregation(servers, overlays)
+
+    # 统计每个同账号共享池里正在运行且有自身流量的实例，防预热新机被连坐双停
+    running_by_pool: dict[tuple[str, str], list[tuple[int, float]]] = {}
+    for srv in servers:
+        if str(srv.get("instance_status") or "") != "Running":
+            continue
+        sid = int(srv["id"])
+        ov = overlays.get(sid)
+        if ov is None:
+            continue
+        running_by_pool.setdefault(_server_pool_key(srv), []).append(
+            (sid, float(ov.get("self_unbilled_tx_gb") or 0.0))
+        )
 
     candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for srv in servers:
@@ -2204,6 +2274,12 @@ def evaluate_assist_stop(
             continue
         if ov["estimated_total_gb"] < thr:
             continue
+        # 共享池双活重叠期保护：若本机几乎未跑量（<0.05GB）且同池另有活跃跑量成员，跳过本机防双停
+        if ov.get("pool_shared"):
+            peers = running_by_pool.get(_server_pool_key(srv), [])
+            self_gb = float(ov.get("self_unbilled_tx_gb") or 0.0)
+            if len(peers) >= 2 and self_gb < 0.05 and any(p_gb >= 0.05 for p_id, p_gb in peers if p_id != sid):
+                continue
         with _lock:
             last_stop = float(_assist_stopped_at.get(sid, 0.0))
             if (ts - last_stop) < ASSIST_STOP_COOLDOWN_SEC:

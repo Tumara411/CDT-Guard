@@ -534,6 +534,37 @@ export default function App() {
     }
   }
 
+  function rollbackGroup(group: ShiftGroup) {
+    setConfirmBox({
+      title: '一键回滚换班组',
+      message: `确定立即将「${group.name}」回滚至上一台当班机？`,
+      hint:
+        group.state === 'draining'
+          ? '旧机仍在热运行排空中，回滚将在 1–3 秒内直接切回 DNS，无需冷启动，并临时隔离当前异常机 2 小时防震荡。'
+          : '将立即拉起上一台当班机并把域名切回，同时隔离当前实例 2 小时防止反复切换。',
+      confirmText: '立即回滚',
+      failText: '回滚失败',
+      run: async () => {
+        setBusyGroup(group.id)
+        try {
+          const res = await post<{ result?: { hot_rollback?: boolean; restored_label?: string } }>(
+            `/api/v1/groups/${group.id}/rollback`,
+            { reason: 'manual_ui_rollback' },
+            SLOW_TIMEOUT_MS,
+          )
+          await loadAll()
+          const lbl = res?.result?.restored_label || '上一台当班'
+          toast(
+            res?.result?.hot_rollback ? `已秒级热回滚至 ${lbl}` : `正在回滚至 ${lbl}`,
+            'success',
+          )
+        } finally {
+          setBusyGroup(null)
+        }
+      },
+    })
+  }
+
   function deleteGroup(group: ShiftGroup) {
     setConfirmBox({
       title: '解散换班组',
@@ -1055,6 +1086,7 @@ export default function App() {
             onEdit={(group) => setGroupDialog({ open: true, group })}
             onDelete={deleteGroup}
             onSwitch={switchGroup}
+            onRollback={rollbackGroup}
           />
         )}
 

@@ -208,13 +208,18 @@ def duty_at(group: dict[str, Any], now_ts: float) -> tuple[dict[str, Any], int] 
 
 
 def actual_duty(group: dict[str, Any], now_ts: float) -> tuple[dict[str, Any], int] | None:
-    """此刻真正当班的是谁：返回 (当班成员, 该班次开始时间戳)，覆盖故障转移与手动换班。"""
+    """此刻真正当班的是谁：返回 (当班成员, 该班次开始时间戳)，覆盖故障转移、手动换班与回滚。"""
     picked = duty_at(group, now_ts)
     if picked is None:
         return None
     member, shift_start = picked
     run = repo.get_run(int(group["id"]), str(shift_start)) or {}
-    if not (run.get("failover") or run.get("manual")):
+    if not (
+        run.get("failover")
+        or run.get("manual")
+        or str(run.get("phase") or "") == "rolled_back"
+        or int(run.get("rollback_count") or 0) > 0
+    ):
         return member, shift_start
     override = int(run.get("duty_server_id") or 0)
     if not override:
@@ -223,6 +228,137 @@ def actual_duty(group: dict[str, Any], now_ts: float) -> tuple[dict[str, Any], i
         if int(candidate["server_id"]) == override:
             return candidate, shift_start
     return member, shift_start
+
+
+def _next_switch_month(group: dict[str, Any], now_ts: float) -> float:
+    """一月一轮：下一班开始 = 当前这段的最后一天结束（次日 0 点）。"""
+    tz_name = _group_timezone(group)
+    now = dt.datetime.fromtimestamp(now_ts, _timezone(tz_name))
+    layout = _month_layout(group, now.year, now.month)
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    for _member, start_day, end_day in layout:
+        if start_day <= now.day <= end_day:
+            return int((month_start + dt.timedelta(days=end_day)).timestamp())
+    return int(
+        (month_start + dt.timedelta(days=calendar.monthrange(now.year, now.month)[1])).timestamp()
+    )
+
+
+def _next_switch_timetable(group: dict[str, Any], now_ts: float) -> float:
+    """固定时刻表模式：下一班开始时刻 = 当前班次的结束时刻。"""
+    members = active_members(group)
+    tz_name = _group_timezone(group)
+    now = dt.datetime.fromtimestamp(now_ts, _timezone(tz_name))
+    minute_of_day = now.hour * 60 + now.minute
+
+    for member in members:
+        start = _hhmm_to_minutes(member.get("start_time"))
+        end = _hhmm_to_minutes(member.get("end_time"))
+        if start < 0 or end < 0:
+            continue
+        if end > start:
+            if start <= minute_of_day < end:
+                today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+                return int((today_start + dt.timedelta(minutes=end)).timestamp())
+        else:
+            if minute_of_day >= start or minute_of_day < end:
+                today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+                candidate = today_start + dt.timedelta(minutes=end)
+                if candidate <= now:
+                    candidate += dt.timedelta(days=1)
+                return int(candidate.timestamp())
+    return now_ts + 3600
+
+
+def next_switch_at(group: dict[str, Any], now_ts: float) -> float | None:
+    """下一次计划换班的时间戳（Layer 0 只读原语，供 Pre-Warm 闹钟与前端倒计时共用）。"""
+    members = active_members(group)
+    if len(members) < 2:
+        return None
+    if is_month_cycle(group):
+        return _next_switch_month(group, now_ts)
+    if _is_timetable_group(group):
+        return _next_switch_timetable(group, now_ts)
+
+    total = sum(float(m["hours"]) for m in members) * 3600
+    anchor = float(group.get("anchor_at") or group.get("created_at") or now_ts)
+    elapsed = max(0.0, now_ts - anchor)
+    cycle_index = int(elapsed // total)
+    offset = elapsed - cycle_index * total
+    accumulated = 0.0
+    for member in members:
+        accumulated += float(member["hours"]) * 3600
+        if offset < accumulated:
+            return anchor + cycle_index * total + accumulated
+    return anchor + (cycle_index + 1) * total
+
+
+def upcoming_shift(
+    group: dict[str, Any], now_ts: float, lead_sec: int
+) -> tuple[dict[str, Any], int, int] | None:
+    """判断当前是否已进入换班组 Pre-Warm 提前预热窗口。
+
+    返回 `(next_member, next_slot_ts, seconds_until_switch)`；未到预热窗或下一班是同一台则返回 None。
+    """
+    if lead_sec <= 0 or not group.get("enabled"):
+        return None
+    nxt = next_switch_at(group, now_ts)
+    if nxt is None:
+        return None
+    remaining = nxt - now_ts
+    if not (0.0 < remaining <= float(lead_sec)):
+        return None
+    cur = actual_duty(group, now_ts)
+    upcoming = duty_at(group, nxt + 1.0)
+    if upcoming is None:
+        return None
+    next_member, next_slot_start = upcoming
+    if cur is not None and int(cur[0]["server_id"]) == int(next_member["server_id"]):
+        return None
+    # slot_ts 以 next_slot_start 为准，保证与到点后 duty_at(group, now_ts) 算出的 slot_key 完全一致
+    return next_member, int(next_slot_start), int(max(1, round(remaining)))
+
+
+def active_shift_role(server_id: int, now_ts: float | None = None) -> dict[str, Any]:
+    """查询实例在换班组中的实时角色与代际号（供失联自保心跳防误锁使用）。"""
+    sid = int(server_id)
+    ts = float(now_ts if now_ts is not None else time.time())
+    for group in repo.list_groups():
+        if not group.get("enabled"):
+            continue
+        member_ids = {int(m["server_id"]) for m in active_members(group)}
+        if sid not in member_ids:
+            continue
+        gid = int(group["id"])
+        picked = actual_duty(group, ts)
+        if picked is None:
+            continue
+        duty_id = int(picked[0]["server_id"])
+        run = repo.get_run(gid, str(picked[1])) or {}
+        epoch = int(run.get("epoch") or 0)
+        if sid == duty_id:
+            return {"role": "duty", "epoch": epoch, "group_id": gid}
+        if int(run.get("draining_server_id") or 0) == sid and int(run.get("drain_until") or 0) > ts:
+            return {"role": "draining", "epoch": epoch, "group_id": gid}
+        if int(run.get("prewarm_server_id") or 0) == sid:
+            return {"role": "prewarm", "epoch": epoch, "group_id": gid}
+        # 下一班的预热 run 可能已单独建行
+        lead = int(group.get("prewarm_sec") or 0)
+        if str(group.get("pipeline_mode") or "legacy") == "zero_downtime" and lead > 0:
+            up = upcoming_shift(group, ts, lead + 60)
+            if up is not None:
+                next_run = repo.get_run(gid, str(up[1])) or {}
+                if (
+                    str(next_run.get("phase") or "") == "prewarming"
+                    and int(next_run.get("prewarm_server_id") or next_run.get("duty_server_id") or 0) == sid
+                ):
+                    return {
+                        "role": "prewarm",
+                        "epoch": int(next_run.get("epoch") or epoch),
+                        "group_id": gid,
+                    }
+        return {"role": "standby", "epoch": epoch, "group_id": gid}
+    return {"role": "idle", "epoch": 0, "group_id": 0}
 
 
 def shift_groups_of_server(server_id: int) -> list[int]:

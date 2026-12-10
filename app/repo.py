@@ -9,7 +9,7 @@ import threading
 import time
 from typing import Any
 
-from . import aliyun, db, security
+from . import aliyun, db, readiness, security
 
 # 事件进度是「读-改-写」三段：对账线程与事件确认线程会同时追加同一条事件的进度，
 # 无锁会丢更新。这把锁只保护进程内这两条后台线程的互斥（架构是单进程多线程）。
@@ -293,7 +293,7 @@ SERVER_COLUMNS = (
     "quota_gb, threshold_gb, remark, traffic_used, instance_status, stop_mode, force_stop, stopped_mode, "
     "public_ip, public_ipv6, traffic_checked_at, status_checked_at, monthly_cost, balance_amount, "
     "billing_currency, billing_cycle, billing_updated_at, billing_error, created_at, sort_order, "
-    "monitor_node_id, hold_until"
+    "monitor_node_id, hold_until, hold_reason"
 )
 
 # 站点取值只有两个；其余一律归一到中国站，避免脏数据流到 endpoint 解析里
@@ -323,6 +323,7 @@ def _server_row(row: Any, decrypt_secret: bool = False) -> dict[str, Any]:
     item["public_ipv6"] = str(item.get("public_ipv6") or "")
     item["monitor_node_id"] = int(item.get("monitor_node_id") or 0)
     item["hold_until"] = int(item.get("hold_until") or 0)
+    item["hold_reason"] = str(item.get("hold_reason") or "")
     secret = item.pop("access_key_secret", "") or ""
     item["secret_configured"] = bool(secret)
     if decrypt_secret:
@@ -362,14 +363,17 @@ def get_server(server_id: int, decrypt_secret: bool = False) -> dict[str, Any] |
     return _server_row(row, decrypt_secret) if row else None
 
 
-def set_server_hold(server_id: int, expire_at: int) -> None:
-    """持久化实例的预停机临时锁到期时间戳（供 app/guard.py 统一维护）。"""
-    db.execute("UPDATE servers SET hold_until=? WHERE id=?", (max(0, int(expire_at)), int(server_id)))
+def set_server_hold(server_id: int, expire_at: int, *, reason: str = "") -> None:
+    """持久化实例的预停机临时锁到期时间戳与来源（供 app/guard.py 统一维护）。"""
+    db.execute(
+        "UPDATE servers SET hold_until=?, hold_reason=? WHERE id=?",
+        (max(0, int(expire_at)), str(reason or ""), int(server_id)),
+    )
 
 
 def clear_server_hold(server_id: int) -> None:
     """解除实例的预停机临时锁。"""
-    db.execute("UPDATE servers SET hold_until=0 WHERE id=?", (int(server_id),))
+    db.execute("UPDATE servers SET hold_until=0, hold_reason='' WHERE id=?", (int(server_id),))
 
 
 def get_server_hold_until(server_id: int) -> int:
@@ -381,6 +385,19 @@ def get_server_hold_until(server_id: int) -> int:
         return int(row["hold_until"] or 0)
     except (TypeError, ValueError, KeyError):
         return 0
+
+
+def get_server_hold_info(server_id: int) -> tuple[int, str]:
+    """读取实例的临时锁到期时间戳与来源原因。"""
+    row = db.query_one(
+        "SELECT hold_until, hold_reason FROM servers WHERE id=?", (int(server_id),)
+    )
+    if not row:
+        return 0, ""
+    try:
+        return int(row["hold_until"] or 0), str(row["hold_reason"] or "")
+    except (TypeError, ValueError, KeyError):
+        return 0, ""
 
 
 def _default_threshold(quota: float) -> float:
@@ -1677,7 +1694,7 @@ def list_members(group_id: int) -> list[dict[str, Any]]:
         "SELECT m.id, m.group_id, m.server_id, m.position, m.hours, m.enabled, "
         "m.slot_name, m.start_time, m.end_time, m.days, "
         "s.label, s.instance_id, s.region_id, s.site, s.instance_status, s.stop_mode, s.stopped_mode, "
-        "s.public_ip, s.traffic_used, s.quota_gb, s.threshold_gb, s.status_checked_at "
+        "s.public_ip, s.public_ipv6, s.traffic_used, s.quota_gb, s.threshold_gb, s.status_checked_at "
         "FROM shift_members m LEFT JOIN servers s ON s.id=m.server_id "
         "WHERE m.group_id=? ORDER BY m.position",
         (group_id,),
@@ -1727,11 +1744,57 @@ def upsert_group(payload: dict[str, Any]) -> int:
         cycle = str((row["cycle"] if row else "") or "day")
     month_cycle = cycle == "month"
     # 域名绑定已经挪到 DNS 页，这里只管老字段：没传就保持原值，别被整表提交清空
+    existing_group = (
+        db.query_one(
+            "SELECT ddns_record, pipeline_mode, prewarm_sec, drain_sec, health_check_json, canary_domain "
+            "FROM shift_groups WHERE id=?",
+            (group_id,),
+        )
+        if group_id
+        else None
+    )
     if "ddns_record" in payload:
         ddns_record = str(payload.get("ddns_record") or "").strip()
     else:
-        row = db.query_one("SELECT ddns_record FROM shift_groups WHERE id=?", (group_id,))
-        ddns_record = str(row["ddns_record"] or "") if row else ""
+        ddns_record = str(existing_group["ddns_record"] or "") if existing_group else ""
+
+    if "pipeline_mode" in payload:
+        raw_mode = str(payload.get("pipeline_mode") or "legacy").strip().lower()
+        pipeline_mode = "zero_downtime" if raw_mode == "zero_downtime" else "legacy"
+    else:
+        pipeline_mode = (
+            str(existing_group["pipeline_mode"] or "legacy") if existing_group else "legacy"
+        )
+
+    if "prewarm_sec" in payload and payload.get("prewarm_sec") is not None:
+        try:
+            prewarm_sec = max(0, min(600, int(payload.get("prewarm_sec"))))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("提前预热秒数必须是 0–600 的整数") from exc
+    else:
+        prewarm_sec = int(existing_group["prewarm_sec"]) if existing_group else 180
+
+    if "drain_sec" in payload and payload.get("drain_sec") is not None:
+        try:
+            drain_sec = max(0, min(600, int(payload.get("drain_sec"))))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("旧机排空秒数必须是 0–600 的整数") from exc
+    else:
+        drain_sec = int(existing_group["drain_sec"]) if existing_group else 120
+
+    if "health_check" in payload:
+        health_check_json = readiness.validate_config(payload.get("health_check"))
+    elif "health_check_json" in payload:
+        health_check_json = readiness.validate_config(payload.get("health_check_json"))
+    else:
+        health_check_json = (
+            str(existing_group["health_check_json"] or "") if existing_group else ""
+        )
+
+    if "canary_domain" in payload:
+        canary_domain = str(payload.get("canary_domain") or "").strip()
+    else:
+        canary_domain = str(existing_group["canary_domain"] or "") if existing_group else ""
 
     raw_members = payload.get("members") or []
     members: list[dict[str, Any]] = []
@@ -1853,9 +1916,22 @@ def upsert_group(payload: dict[str, Any]) -> int:
                 for m in members
             ]
             conn.execute(
-                "UPDATE shift_groups SET name=?, enabled=?, failover_enabled=?, ddns_record=?, cycle=? "
+                "UPDATE shift_groups SET name=?, enabled=?, failover_enabled=?, ddns_record=?, cycle=?, "
+                "pipeline_mode=?, prewarm_sec=?, drain_sec=?, health_check_json=?, canary_domain=? "
                 "WHERE id=?",
-                (name, enabled, failover, ddns_record, cycle, group_id),
+                (
+                    name,
+                    enabled,
+                    failover,
+                    ddns_record,
+                    cycle,
+                    pipeline_mode,
+                    prewarm_sec,
+                    drain_sec,
+                    health_check_json,
+                    canary_domain,
+                    group_id,
+                ),
             )
             if custom_anchor > 0:
                 conn.execute(
@@ -1870,8 +1946,22 @@ def upsert_group(payload: dict[str, Any]) -> int:
             initial_anchor = custom_anchor if custom_anchor > 0 else now_ts
             cur = conn.execute(
                 "INSERT INTO shift_groups(name, enabled, failover_enabled, ddns_record, cycle, "
-                "anchor_at, created_at) VALUES(?,?,?,?,?,?,?)",
-                (name, enabled, failover, ddns_record, cycle, initial_anchor, now_ts),
+                "pipeline_mode, prewarm_sec, drain_sec, health_check_json, canary_domain, "
+                "anchor_at, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    name,
+                    enabled,
+                    failover,
+                    ddns_record,
+                    cycle,
+                    pipeline_mode,
+                    prewarm_sec,
+                    drain_sec,
+                    health_check_json,
+                    canary_domain,
+                    initial_anchor,
+                    now_ts,
+                ),
             )
             group_id = int(cur.lastrowid or 0)
 
@@ -1949,7 +2039,7 @@ def list_balance_members(group_id: int) -> list[dict[str, Any]]:
     rows = db.query(
         "SELECT m.id, m.group_id, m.server_id, m.position, m.off_action, m.enabled, "
         "s.label, s.instance_id, s.region_id, s.site, s.instance_status, s.stop_mode, "
-        "s.stopped_mode, s.public_ip, s.traffic_used, s.quota_gb, s.threshold_gb, "
+        "s.stopped_mode, s.public_ip, s.public_ipv6, s.traffic_used, s.quota_gb, s.threshold_gb, "
         "s.status_checked_at, s.traffic_checked_at "
         "FROM balance_members m LEFT JOIN servers s ON s.id=m.server_id "
         "WHERE m.group_id=? ORDER BY m.position",
@@ -1982,6 +2072,28 @@ def upsert_balance_group(payload: dict[str, Any]) -> int:
     if min_duty < 5 or min_duty > 1440:
         raise ValueError("最短当班应在 5–1440 分钟之间")
 
+    existing_bal = (
+        db.query_one(
+            "SELECT drain_sec, health_check_json FROM balance_groups WHERE id=?", (group_id,)
+        )
+        if group_id
+        else None
+    )
+    if "drain_sec" in payload and payload.get("drain_sec") is not None:
+        try:
+            bal_drain_sec = max(0, min(600, int(payload.get("drain_sec"))))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("旧机排空秒数必须是 0–600 的整数") from exc
+    else:
+        bal_drain_sec = int(existing_bal["drain_sec"]) if existing_bal else 0
+
+    if "health_check" in payload:
+        bal_hc_json = readiness.validate_config(payload.get("health_check"))
+    elif "health_check_json" in payload:
+        bal_hc_json = readiness.validate_config(payload.get("health_check_json"))
+    else:
+        bal_hc_json = str(existing_bal["health_check_json"] or "") if existing_bal else ""
+
     raw_members = payload.get("members") or []
     members: list[dict[str, Any]] = []
     seen: set[int] = set()
@@ -2012,14 +2124,36 @@ def upsert_balance_group(payload: dict[str, Any]) -> int:
         if group_id:
             conn.execute(
                 "UPDATE balance_groups SET name=?, enabled=?, failover_enabled=?, "
-                "interval_minutes=?, diff_gb=?, min_duty_minutes=? WHERE id=?",
-                (name, enabled, failover, interval, diff_gb, min_duty, group_id),
+                "interval_minutes=?, diff_gb=?, min_duty_minutes=?, drain_sec=?, health_check_json=? "
+                "WHERE id=?",
+                (
+                    name,
+                    enabled,
+                    failover,
+                    interval,
+                    diff_gb,
+                    min_duty,
+                    bal_drain_sec,
+                    bal_hc_json,
+                    group_id,
+                ),
             )
         else:
             cur = conn.execute(
                 "INSERT INTO balance_groups(name, enabled, failover_enabled, interval_minutes, "
-                "diff_gb, min_duty_minutes, created_at) VALUES(?,?,?,?,?,?,?)",
-                (name, enabled, failover, interval, diff_gb, min_duty, int(time.time())),
+                "diff_gb, min_duty_minutes, drain_sec, health_check_json, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    name,
+                    enabled,
+                    failover,
+                    interval,
+                    diff_gb,
+                    min_duty,
+                    bal_drain_sec,
+                    bal_hc_json,
+                    int(time.time()),
+                ),
             )
             group_id = int(cur.lastrowid)
         conn.execute("DELETE FROM balance_members WHERE group_id=?", (group_id,))
@@ -2093,6 +2227,8 @@ def upsert_balance_state(group_id: int, **fields: Any) -> dict[str, Any]:
         "attempts": 0,
         "note": "",
         "settle": "",
+        "draining_server_id": 0,
+        "drain_until": 0,
         "updated_at": 0,
     }
     current.update({key: value for key, value in fields.items() if value is not None})
@@ -2100,13 +2236,14 @@ def upsert_balance_state(group_id: int, **fields: Any) -> dict[str, Any]:
     db.execute(
         "INSERT INTO balance_state(group_id, duty_server_id, prev_duty_id, phase, stage, "
         "slot_base_gb, cycle_key, event_id, last_switch_at, next_eval_at, attempts, note, "
-        "settle, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+        "settle, draining_server_id, drain_until, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(group_id) DO UPDATE SET duty_server_id=excluded.duty_server_id, "
         "prev_duty_id=excluded.prev_duty_id, phase=excluded.phase, stage=excluded.stage, "
         "slot_base_gb=excluded.slot_base_gb, cycle_key=excluded.cycle_key, "
         "event_id=excluded.event_id, last_switch_at=excluded.last_switch_at, "
         "next_eval_at=excluded.next_eval_at, attempts=excluded.attempts, "
-        "note=excluded.note, settle=excluded.settle, updated_at=excluded.updated_at",
+        "note=excluded.note, settle=excluded.settle, draining_server_id=excluded.draining_server_id, "
+        "drain_until=excluded.drain_until, updated_at=excluded.updated_at",
         (
             group_id,
             int(current.get("duty_server_id") or 0),
@@ -2121,6 +2258,8 @@ def upsert_balance_state(group_id: int, **fields: Any) -> dict[str, Any]:
             int(current.get("attempts") or 0),
             str(current.get("note") or ""),
             str(current.get("settle") or ""),
+            int(current.get("draining_server_id") or 0),
+            int(current.get("drain_until") or 0),
             int(current.get("updated_at") or 0),
         ),
     )
@@ -2138,7 +2277,36 @@ def get_run(group_id: int, slot: str) -> dict[str, Any] | None:
 
 # 换班「正常」阶段：note 是异常原因（熔断 / 超限停机），回到这些阶段就该清掉，
 # 否则界面上会一直挂着「全部成员流量超限」，而同一张卡片写着「已就绪、当班运行中」。
-_HEALTHY_PHASES = ("pending", "switching", "settled", "failover", "manual")
+_HEALTHY_PHASES = (
+    "pending",
+    "prewarming",
+    "switching",
+    "draining",
+    "settled",
+    "failover",
+    "manual",
+    "rolled_back",
+)
+
+
+def list_inflight_runs() -> list[dict[str, Any]]:
+    """查询容器重启后仍处于在途阶段（预热 / 切换 / 排空）的换班记录。"""
+    rows = db.query(
+        "SELECT r.* FROM shift_runs r "
+        "JOIN shift_groups g ON g.id=r.group_id "
+        "WHERE g.enabled=1 AND r.phase IN ('prewarming','switching','draining') "
+        "ORDER BY r.updated_at DESC"
+    )
+    return [dict(row) for row in rows]
+
+
+def latest_group_run(group_id: int) -> dict[str, Any] | None:
+    """获取某换班组最近更新的一条 shift_runs 记录。"""
+    row = db.query_one(
+        "SELECT * FROM shift_runs WHERE group_id=? ORDER BY updated_at DESC LIMIT 1",
+        (int(group_id),),
+    )
+    return dict(row) if row else None
 
 
 def upsert_run(group_id: int, slot: str, **fields: Any) -> dict[str, Any]:

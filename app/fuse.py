@@ -116,6 +116,7 @@ STEP_MINUTES='1'
 
 STATE_DIR='/var/lib/cdt-guard-fuse'
 STATE_FILE="$STATE_DIR/state.env"
+LOCK_FILE="$STATE_DIR/fuse.lock"
 GUARD_IP_FILE="$STATE_DIR/guard.ips"
 GUARD_IP6_FILE="$STATE_DIR/guard.ips6"
 TRIP_FILE="$STATE_DIR/tripped"
@@ -124,6 +125,12 @@ LOG_FILE='/var/log/cdt-guard-fuse.log'
 
 mkdir -p "$STATE_DIR"
 chmod 700 "$STATE_DIR" 2>/dev/null || true
+
+# 进程互斥锁：避免 cron、--boot-sync 与人工 --reset 并发写坏 state.env
+if [ -z "${{CDT_FUSE_LOCKED:-}}" ] && command -v flock >/dev/null 2>&1; then
+  CDT_FUSE_LOCKED=1 export CDT_FUSE_LOCKED
+  exec flock -w 5 "$LOCK_FILE" "$0" "$@"
+fi
 
 log_msg() {{
   ts=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo 'now')
@@ -265,6 +272,11 @@ clear_fuse() {{
     while iptables -C OUTPUT -o "$iface" -j CDT_GUARD_FUSE 2>/dev/null; do
       iptables -D OUTPUT -o "$iface" -j CDT_GUARD_FUSE 2>/dev/null || break
     done
+    if iptables -L DOCKER-USER >/dev/null 2>&1; then
+      while iptables -C DOCKER-USER -o "$iface" -j CDT_GUARD_FUSE 2>/dev/null; do
+        iptables -D DOCKER-USER -o "$iface" -j CDT_GUARD_FUSE 2>/dev/null || break
+      done
+    fi
     iptables -F CDT_GUARD_FUSE 2>/dev/null || true
     iptables -X CDT_GUARD_FUSE 2>/dev/null || true
   fi
@@ -312,6 +324,10 @@ apply_block_outbound() {{
     done
     iptables -A CDT_GUARD_FUSE -j REJECT --reject-with icmp-admin-prohibited 2>/dev/null || iptables -A CDT_GUARD_FUSE -j DROP
     iptables -I OUTPUT 1 -o "$iface" -j CDT_GUARD_FUSE
+    # Docker 容器代理出向走 FORWARD/DOCKER-USER，同步挂载防容器绕过宿主机限流/熔断
+    if iptables -L DOCKER-USER >/dev/null 2>&1; then
+      iptables -I DOCKER-USER 1 -o "$iface" -j CDT_GUARD_FUSE 2>/dev/null || true
+    fi
     if command -v ip6tables >/dev/null 2>&1; then
       ip6tables -N CDT_GUARD_FUSE 2>/dev/null || true
       ip6tables -F CDT_GUARD_FUSE
@@ -412,7 +428,8 @@ load_state() {{
 }}
 
 save_state() {{
-  cat > "$STATE_FILE" <<EOF_ST
+  tmp_state="$STATE_FILE.tmp.$$"
+  cat > "$tmp_state" <<EOF_ST
 HAS_ANCHOR=$HAS_ANCHOR
 ANCHOR_CDT_GB=$ANCHOR_CDT_GB
 PEAK_EST_GB=$PEAK_EST_GB
@@ -424,11 +441,44 @@ OFFLINE_ADDED_BYTES=$OFFLINE_ADDED_BYTES
 MISSES=$MISSES
 TRIP_REASON='$TRIP_REASON'
 EOF_ST
+  mv -f "$tmp_state" "$STATE_FILE"
 }}
 
 IFACE=$(detect_iface)
 
 case "${{1:-}}" in
+  --boot-sync)
+    # 开机即刻对齐锚点（消除 0–59s cron 盲窗与旧班次残留自锁）
+    load_state
+    CUR_TX=$(read_tx_bytes "$IFACE")
+    body=$(http_get "$GUARD_URL/api/v1/fuse/heartbeat/$SERVER_ID" || true)
+    if printf '%s' "$body" | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
+      cdt=$(json_num "$body" 'estimated_total_gb')
+      [ -z "$cdt" ] && cdt=$(json_num "$body" 'official_cdt_gb')
+      thr=$(json_num "$body" 'threshold_gb')
+      bmon=$(json_str "$body" 'billing_month')
+      cdt=${{cdt:-0}}
+      thr=${{thr:-0}}
+      resolve_guard_ips >/dev/null 2>&1 || true
+      resolve_guard_ips6 >/dev/null 2>&1 || true
+      if printf '%s' "$body" | grep -q '"allow_untrap"[[:space:]]*:[[:space:]]*true'; then
+        clear_fuse "$IFACE"
+        TRIP_REASON=''
+        PEAK_EST_GB="$cdt"
+      fi
+      HAS_ANCHOR=1
+      ANCHOR_CDT_GB="$cdt"
+      LAST_SERVER_CDT_GB="$cdt"
+      [ -n "$bmon" ] && LAST_MONTH="$bmon"
+      THRESHOLD_GB="$thr"
+      LAST_TX_BYTES="$CUR_TX"
+      OFFLINE_ADDED_BYTES=0
+      MISSES=0
+      save_state
+      log_msg "BOOT_SYNC iface=$IFACE cdt=$cdt thr=$thr"
+    fi
+    exit 0
+    ;;
   --reset)
     clear_fuse "$IFACE"
     load_state
@@ -541,7 +591,11 @@ if printf '%s' "$body" | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
   MERGED_GB=$(awk -v a="$cdt" -v b="$LOCAL_NOW_GB" 'BEGIN{{printf "%.3f", (a > b ? a : b)}}')
 
   # 3) 防恢复误解封：若是本地达线触发的熔断，且合并峰值仍 >= 阈值或云端正处于临时锁期，绝不提前放行！
-  if [ "$TRIP_REASON" = "threshold" ]; then
+  #    例外：当控制端心跳明确下发 allow_untrap=true（如新班次上线/人工回滚且官方 CDT 安全），
+  #    允许主动解除旧班次残留自锁，避免新机或回滚机开机 1 分钟内反杀业务出向流量。
+  ALLOW_UNTRAP=0
+  printf '%s' "$body" | grep -q '"allow_untrap"[[:space:]]*:[[:space:]]*true' && ALLOW_UNTRAP=1
+  if [ "$TRIP_REASON" = "threshold" ] && [ "$ALLOW_UNTRAP" != "1" ]; then
     STILL_OVER=$(awk -v m="$MERGED_GB" -v t="$thr" -v h="$hold" 'BEGIN{{print ((t > 0 && m >= t) || h > 0) ? 1 : 0}}')
     if [ "$STILL_OVER" = "1" ]; then
       if ! is_fuse_active "$IFACE"; then
@@ -631,6 +685,7 @@ fi
         f"mkdir -p /usr/local/bin && printf '%s' '{b64}' | base64 -d > /usr/local/bin/cdt-guard-fuse.sh && "
         "chmod 700 /usr/local/bin/cdt-guard-fuse.sh && "
         "(crontab -l 2>/dev/null | grep -v 'cdt-guard-fuse.sh'; "
+        "echo '@reboot sleep 5 && /usr/local/bin/cdt-guard-fuse.sh --boot-sync >/dev/null 2>&1'; "
         "echo '* * * * * /usr/local/bin/cdt-guard-fuse.sh >/dev/null 2>&1') | crontab - && "
         "/usr/local/bin/cdt-guard-fuse.sh --test"
     )

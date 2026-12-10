@@ -11,19 +11,22 @@ import json
 import logging
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
-from . import aliyun, db as dbmod, ddns, dns, guard, keepalive, messages, notify, owners, repo, settings
+from . import aliyun, db as dbmod, ddns, dns, guard, keepalive, messages, notify, owners, readiness, repo, settings
 
 log = logging.getLogger("cdt-guard.engine")
 
 PHASE_PENDING = "pending"
+PHASE_PREWARMING = "prewarming"
 PHASE_SWITCHING = "switching"
+PHASE_DRAINING = "draining"
 PHASE_SETTLED = "settled"
 PHASE_FAILOVER = "failover"
 # 人工点了「立即换班」并已就绪：内部当班是 run.duty_server_id 覆盖出来的，
 # 和流量超限的 failover 共用一个覆盖字段，但对外必须说「手动换班」。
 PHASE_MANUAL = "manual"
+PHASE_ROLLED_BACK = "rolled_back"
 PHASE_BREAKER = "breaker"
 # 单机（流量超限）停机：没有熔断全组，只是当班自己停了。
 # 以前借用 PHASE_BREAKER，界面就显示成「已熔断停机」，和事件里
@@ -32,12 +35,13 @@ PHASE_LIMIT_STOP = "limit_stop"
 PHASE_ERROR = "error"
 
 # 这些阶段的班次「这一班已经处理过」：当班被重新拉起时是恢复，不是一次新换班。
-# breaker / limit_stop 也在内 —— 熔断或超限停机后流量回落，重新拉起当班属于恢复，
+# breaker / limit_stop / rolled_back 也在内 —— 熔断或超限停机后流量回落，重新拉起当班属于恢复，
 # 不该记成一次新换班，更不该拿建行时那个可能已过去几小时的 started_at 去误报「换班超时」。
 _SETTLED_LIKE_PHASES = (
     PHASE_SETTLED,
     PHASE_FAILOVER,
     PHASE_MANUAL,
+    PHASE_ROLLED_BACK,
     PHASE_BREAKER,
     PHASE_LIMIT_STOP,
 )
@@ -45,7 +49,20 @@ _SETTLED_LIKE_PHASES = (
 # 结算那一条事件的 kind。班次被打回 switching 又重新就绪时，靠它判断
 # 「这一班其实早就结算过」，避免再开一条「换班进行中 → 换班完成」。
 # recovery 不在内：那条是当班掉线后被拉起，本身不是换班结论。
-_SETTLE_EVENT_KINDS = ("shift_done", "manual", "shift_failover", "group_new")
+_SETTLE_EVENT_KINDS = ("shift_done", "manual", "shift_failover", "group_new", "rollback")
+
+# 无损换班核心常数（计划车道 vs 紧急故障转移车道）
+CANARY_WINDOW_SEC = 60
+CANARY_FAIL_THRESHOLD = 3
+READINESS_TIMEOUT_PLANNED = 90
+READINESS_TIMEOUT_URGENT = 30
+QUARANTINE_DEFAULT_MINUTES = 120
+IPV6_WAIT_TIMEOUT_SEC = 60
+DRAIN_IDLE_TCP_MAX = 2
+DRAIN_IDLE_BPS_MAX = 10_240.0
+DRAIN_IDLE_TICKS_REQUIRED = 3
+_START_BACKOFF_SEQ = (12.0, 3.0, 3.0, 5.0, 5.0, 8.0, 10.0)
+_STOP_BACKOFF_SEQ = (10.0, 15.0, 15.0)
 
 # shift_runs.origin：本班次是怎么来的。
 # 新建换班组后的第一次对齐单独标出来 —— 那次事件要一直叫「组名：新建换班组」，
@@ -117,6 +134,10 @@ _duty_at_month = owners._duty_at_month
 duty_at = owners.duty_at
 actual_duty = owners.actual_duty
 groups_of_server = owners.shift_groups_of_server
+next_switch_at = owners.next_switch_at
+_next_switch_month = owners._next_switch_month
+_next_switch_timetable = owners._next_switch_timetable
+upcoming_shift = owners.upcoming_shift
 
 
 def dns_snapshot(group_id: int, duty_id: int) -> str:
@@ -237,74 +258,6 @@ def _reset_month_day_failover(
     )
 
 
-def next_switch_at(group: dict[str, Any], now_ts: float) -> float | None:
-    members = active_members(group)
-    if len(members) < 2:
-        return None
-
-    if is_month_cycle(group):
-        return _next_switch_month(group, now_ts)
-
-    if _is_timetable_group(group):
-        return _next_switch_timetable(group, now_ts)
-
-    total = sum(float(m["hours"]) for m in members) * 3600
-    anchor = float(group.get("anchor_at") or group.get("created_at") or now_ts)
-    elapsed = max(0.0, now_ts - anchor)
-    cycle_index = int(elapsed // total)
-    offset = elapsed - cycle_index * total
-    accumulated = 0.0
-    for member in members:
-        accumulated += float(member["hours"]) * 3600
-        if offset < accumulated:
-            return anchor + cycle_index * total + accumulated
-    return anchor + (cycle_index + 1) * total
-
-
-def _next_switch_month(group: dict[str, Any], now_ts: float) -> float:
-    """一月一轮：下一班开始 = 当前这段的最后一天结束（次日 0 点）。"""
-    tz_name = _group_timezone(group)
-    now = dt.datetime.fromtimestamp(now_ts, _timezone(tz_name))
-    layout = _month_layout(group, now.year, now.month)
-    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    for _member, start_day, end_day in layout:
-        if start_day <= now.day <= end_day:
-            # end_day 是月末时，加一天正好落到下月 1 号 0 点
-            return int((month_start + dt.timedelta(days=end_day)).timestamp())
-    # 兜底：下个月 1 号 0 点
-    return int(
-        (month_start + dt.timedelta(days=calendar.monthrange(now.year, now.month)[1])).timestamp()
-    )
-
-
-def _next_switch_timetable(group: dict[str, Any], now_ts: float) -> float:
-    """固定时刻表模式：下一班开始时刻 = 当前班次的结束时刻。"""
-    members = active_members(group)
-    tz_name = _group_timezone(group)
-    now = dt.datetime.fromtimestamp(now_ts, _timezone(tz_name))
-    minute_of_day = now.hour * 60 + now.minute
-
-    for member in members:
-        start = _hhmm_to_minutes(member.get("start_time"))
-        end = _hhmm_to_minutes(member.get("end_time"))
-        if start < 0 or end < 0:
-            continue
-        if end > start:
-            if start <= minute_of_day < end:
-                today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-                return int((today_start + dt.timedelta(minutes=end)).timestamp())
-        else:
-            if minute_of_day >= start or minute_of_day < end:
-                today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-                candidate = today_start + dt.timedelta(minutes=end)
-                # 跨天班次结束在今天（比如现在 20:00 属于 18:00–06:00，结束在明天 06:00）
-                if candidate <= now:
-                    candidate += dt.timedelta(days=1)
-                return int(candidate.timestamp())
-    # 兜底
-    return now_ts + 3600
-
-
 def current_member_index(group: dict[str, Any], now_ts: float) -> int:
     members = active_members(group)
     picked = actual_duty(group, now_ts)
@@ -359,6 +312,572 @@ class Engine:
         # 上次真正读过流量的时刻：加速轮不查流量，靠它判断要不要补读一次，
         # 免得日常巡检被跳过的那几轮让超限判断一直用旧读数。
         self._traffic_checked: dict[int, float] = {}
+        # 零循环依赖的 Layer 3 回调注入（由 scheduler.start() 注册，不反向 import probe）
+        self._telemetry_provider: Callable[[int], dict[str, Any] | None] | None = None
+        self._calibration_flusher: Callable[[int], None] | None = None
+        self._wake_shift_cb: Callable[[], None] | None = None
+        # 按组记录下一次阶梯退避采样时刻与当前步进，用于事件+闹钟驱动调度
+        self._next_poll_at: dict[int, float] = {}
+        self._poll_step: dict[int, int] = {}
+
+    def register_telemetry_provider(
+        self, fn: Callable[[int], dict[str, Any] | None] | None
+    ) -> None:
+        self._telemetry_provider = fn
+
+    def register_calibration_flusher(self, fn: Callable[[int], None] | None) -> None:
+        self._calibration_flusher = fn
+
+    def register_wake_callback(self, fn: Callable[[], None] | None) -> None:
+        self._wake_shift_cb = fn
+
+    def _wake_shift(self) -> None:
+        cb = self._wake_shift_cb
+        if cb is not None:
+            try:
+                cb()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _get_telemetry(self, server_id: int) -> dict[str, Any] | None:
+        fn = self._telemetry_provider
+        if fn is None:
+            return None
+        try:
+            return fn(int(server_id))
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _flush_calibration(self, server_id: int) -> None:
+        fn = self._calibration_flusher
+        if fn is None:
+            return
+        try:
+            fn(int(server_id))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _schedule_next_poll(
+        self, group_id: int, delay_sec: float, *, reset_step: bool = False
+    ) -> None:
+        gid = int(group_id)
+        with self._await_guard:
+            self._next_poll_at[gid] = time.time() + max(0.5, float(delay_sec))
+            if reset_step:
+                self._poll_step[gid] = 0
+        self._wake_shift()
+
+    def _schedule_backoff(self, group_id: int, seq: tuple[float, ...]) -> float:
+        gid = int(group_id)
+        with self._await_guard:
+            step = int(self._poll_step.get(gid, 0))
+            delay = seq[min(step, len(seq) - 1)]
+            self._poll_step[gid] = step + 1
+            self._next_poll_at[gid] = time.time() + delay
+        self._wake_shift()
+        return delay
+
+    @staticmethod
+    def _is_zero_downtime(group: dict[str, Any]) -> bool:
+        return str(group.get("pipeline_mode") or "legacy").strip().lower() == "zero_downtime"
+
+    @staticmethod
+    def _is_quarantined(server_id: int, now_ts: float) -> bool:
+        key = f"server_quarantine:{int(server_id)}"
+        expire = repo.flag_value(key)
+        if expire <= 0:
+            return False
+        if now_ts >= float(expire):
+            repo.clear_flag(key)
+            return False
+        return True
+
+    @staticmethod
+    def _quarantine_server(server_id: int, minutes: int, now_ts: float) -> None:
+        key = f"server_quarantine:{int(server_id)}"
+        repo.clear_flag(key)
+        if minutes <= 0:
+            return
+        expire = int(now_ts + minutes * 60)
+        dbmod.execute(
+            "INSERT INTO flags(key, created_at, value) VALUES(?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET created_at=excluded.created_at, value=excluded.value",
+            (key, int(now_ts), expire),
+        )
+
+    @staticmethod
+    def _clear_quarantine(server_id: int) -> None:
+        repo.clear_flag(f"server_quarantine:{int(server_id)}")
+
+    @staticmethod
+    def _next_epoch(group_id: int) -> int:
+        return repo.bump_flag(f"shift_epoch:{int(group_id)}")
+
+    @staticmethod
+    def _group_cutover_records(group: dict[str, Any], duty_id: int) -> list[str]:
+        """无损切流目标记录集：若配了灰度影子域名且已登记，则仅切影子域名，零影响生产主域名。"""
+        canary = str(group.get("canary_domain") or "").strip()
+        if canary and repo.get_dns_record(canary) is not None:
+            return [canary]
+        names = list(repo.dns_records_of(dns.TARGET_GROUP, int(group["id"])))
+        for name in repo.dns_records_of(dns.TARGET_SERVER, int(duty_id)):
+            if name not in names:
+                names.append(name)
+        return names
+
+    def _clear_readiness_flags(self, group_id: int, slot_key: str, stage_tag: str = "") -> None:
+        if stage_tag:
+            repo.clear_flag(f"ready_ok:{group_id}:{slot_key}:{stage_tag}")
+            repo.clear_flag(f"ready_since:{group_id}:{slot_key}:{stage_tag}")
+        else:
+            repo.clear_flags_like(f"ready_ok:{group_id}:{slot_key}:")
+            repo.clear_flags_like(f"ready_since:{group_id}:{slot_key}:")
+
+    def _check_readiness(
+        self,
+        group: dict[str, Any],
+        server: dict[str, Any],
+        *,
+        group_id: int,
+        slot_key: str,
+        now_ts: float,
+        urgent: bool = False,
+        stage_tag: str = "cutover",
+    ) -> tuple[bool, bool, str]:
+        """执行主动业务就绪门禁检查。返回 `(passed, timed_out, detail)`。"""
+        hc_cfg = readiness.parse_config(group.get("health_check_json"))
+        if not readiness.is_probe_enabled(hc_cfg):
+            return True, False, "未配置端口探活，已放行"
+
+        ok_key = f"ready_ok:{group_id}:{slot_key}:{stage_tag}"
+        since_key = f"ready_since:{group_id}:{slot_key}:{stage_tag}"
+        if repo.flag_age(since_key) < 0:
+            dbmod.execute(
+                "INSERT INTO flags(key, created_at, value) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO NOTHING",
+                (since_key, int(now_ts), int(now_ts)),
+            )
+        since_val = repo.flag_value(since_key) or int(now_ts)
+        elapsed = max(0.0, now_ts - float(since_val))
+        timeout_sec = READINESS_TIMEOUT_URGENT if urgent else READINESS_TIMEOUT_PLANNED
+        required = 1 if urgent else int(hc_cfg.get("consecutive") or 3)
+
+        records = self._group_cutover_records(group, int(server["id"]))
+        default_host = records[0] if records else ""
+        res = readiness.probe_once(
+            str(server.get("public_ip") or ""), hc_cfg, default_host=default_host
+        )
+        if res.ok:
+            streak = repo.bump_flag(ok_key)
+            if streak >= required:
+                return True, False, f"{res.detail}（连续 {streak}/{required} 次通过）"
+            return False, False, f"{res.detail}（已通过 {streak}/{required} 次）"
+
+        repo.clear_flag(ok_key)
+        if elapsed >= timeout_sec:
+            return False, True, f"探活超时（{int(elapsed)}s）：{res.detail}"
+        return False, False, res.detail
+
+    def _cutover_dns_zero_downtime(
+        self,
+        group: dict[str, Any],
+        duty: dict[str, Any],
+        config: dict[str, str],
+        *,
+        slot_key: str,
+        verify: bool = True,
+    ) -> tuple[dns.DDNSReport, bool, bool]:
+        """无损原子切流：并发更新目标 A/AAAA 记录；部分失败自动回滚防裂脑，检测 Alidns 600s 降级。"""
+        if config.get("ddns_enabled") != "1":
+            return dns.no_sync_report(config), True, False
+        group_id = int(group["id"])
+        names = self._group_cutover_records(group, int(duty["id"]))
+        if not names:
+            return dns.no_sync_report(config), True, False
+
+        ip_v4 = str(duty.get("public_ip") or "")
+        ip_v6 = str(duty.get("public_ipv6") or "")
+        names, results, rolled_back = dns.sync_records_atomic(
+            names,
+            config,
+            ip_v4=ip_v4,
+            ip_v6=ip_v6,
+            verify=verify,
+            rollback_on_partial=True,
+        )
+        rep = dns.report(names, results)
+        if rep.ttl_clamped:
+            clamp_flag = f"ttl_clamped:{group_id}:{slot_key}"
+            if not repo.get_flag(clamp_flag):
+                repo.set_flag(clamp_flag)
+                repo.add_event(
+                    "warning",
+                    messages.ev("DNS TTL 被解析商降级为 600s", messages.obj_group(str(group.get("name") or ""))),
+                    "阿里云 DNS 免费版强制最小 TTL=600s，建议换班域名托管至 Cloudflare（免费支持 60s）以缩短排空窗",
+                    level="warning",
+                    group_id=group_id,
+                )
+        return rep, dns.is_success(rep.status), rolled_back
+
+    def recover_inflight_runs(self) -> int:
+        """容器启动时扫库恢复在途的预热 / 切换 / 排空班次，保证重启不丢状态、不重复切。"""
+        recovered = 0
+        for run in repo.list_inflight_runs():
+            gid = int(run["group_id"])
+            slot = str(run["slot"])
+            self._mark_awaiting(gid, slot)
+            self._schedule_next_poll(gid, 1.0, reset_step=True)
+            recovered += 1
+        if recovered:
+            log.info("已恢复 %d 个在途换班组的状态推进", recovered)
+        return recovered
+
+    def next_shift_wakeup_seconds(self, now_ts: float | None = None) -> float:
+        """计算 _shift_loop 下一次精准唤醒秒数（融合退避采样 + Pre-Warm 闹钟 + 整点切流闹钟）。"""
+        now = float(now_ts if now_ts is not None else time.time())
+        groups = [g for g in repo.list_groups() if g.get("enabled")]
+        has_zd = any(self._is_zero_downtime(g) for g in groups)
+        default_wait = 30.0 if has_zd else float(settings.SHIFT_AWAIT_INTERVAL)
+        earliest = now + default_wait
+
+        with self._await_guard:
+            for gid, win in list(self._awaiting.items()):
+                if win[2] <= now:
+                    continue
+                poll_at = self._next_poll_at.get(gid)
+                if poll_at is not None:
+                    earliest = min(earliest, poll_at)
+                else:
+                    earliest = min(earliest, now + float(settings.SHIFT_AWAIT_INTERVAL))
+
+        tz_name = owners.timezone_name()
+        for group in groups:
+            if not self._is_zero_downtime(group):
+                continue
+            group["_timezone"] = tz_name
+            nxt = next_switch_at(group, now)
+            if nxt is None:
+                continue
+            lead = max(0, int(group.get("prewarm_sec") or 0))
+            if lead > 0:
+                prewarm_at = nxt - lead
+                if prewarm_at > now:
+                    earliest = min(earliest, prewarm_at)
+                elif nxt - 5.0 > now:
+                    # 若尚未 prewarm_ready 则在 _next_poll_at 里；已 ready 则在 T-5s 终检唤醒
+                    gid = int(group["id"])
+                    if gid not in self._next_poll_at:
+                        earliest = min(earliest, nxt - 5.0)
+            if nxt > now:
+                earliest = min(earliest, nxt + 0.2)
+
+        return max(0.3, min(default_wait, earliest - now))
+
+    def reconcile_prewarm(
+        self,
+        group: dict[str, Any],
+        config: dict[str, str],
+        now: dt.datetime,
+        now_ts: float,
+    ) -> dict[str, Any] | None:
+        """计划换班前 T - prewarm_sec 提前拉起接班机并执行主动就绪门禁（零影响旧机）。"""
+        if not self._is_zero_downtime(group) or not group.get("enabled"):
+            return None
+        lead_sec = int(group.get("prewarm_sec") or 0)
+        if lead_sec <= 0:
+            return None
+
+        group_id = int(group["id"])
+        group["_timezone"] = config.get("timezone") or "Asia/Shanghai"
+        up = upcoming_shift(group, now_ts, lead_sec)
+        if up is None:
+            return None
+
+        next_member, next_slot_ts, secs_left = up
+        next_slot_key = str(next_slot_ts)
+        next_run = repo.get_run(group_id, next_slot_key) or {}
+        next_phase = str(next_run.get("phase") or "")
+        if next_phase in (*_SETTLED_LIKE_PHASES, PHASE_ERROR):
+            return None
+
+        cur_picked = actual_duty(group, now_ts)
+        cur_duty_id = int(cur_picked[0]["server_id"]) if cur_picked else 0
+        cur_slot_key = str(cur_picked[1]) if cur_picked else ""
+
+        # 若排班表上的下一班机已超限或被隔离，提前挑选健康低流量替补
+        target_id = int(next_run.get("prewarm_server_id") or next_member["server_id"])
+        target_srv = repo.get_server(target_id, decrypt_secret=True)
+        if target_srv is None or guard.is_over_limit(target_srv, now_ts=now_ts) or self._is_quarantined(target_id, now_ts):
+            alt_candidates = []
+            for m in active_members(group):
+                mid = int(m["server_id"])
+                if mid in (cur_duty_id, target_id):
+                    continue
+                srv = repo.get_server(mid, decrypt_secret=True)
+                if srv and not guard.is_over_limit(srv, now_ts=now_ts) and not self._is_quarantined(mid, now_ts):
+                    alt_candidates.append(srv)
+            if not alt_candidates:
+                repo.upsert_run(
+                    group_id,
+                    next_slot_key,
+                    phase=PHASE_ERROR,
+                    stage="prewarm_skipped",
+                    note="预热跳过：接班机超限或处于隔离期，原当班保持运行",
+                )
+                return {"group_id": group_id, "prewarm": "skipped"}
+            target_srv = min(alt_candidates, key=lambda s: float(s.get("traffic_used") or 0))
+            target_id = int(target_srv["id"])
+
+        # 把预热机登记到当前班次 run，防止当前班次巡检把它当非当班误停
+        if cur_slot_key:
+            repo.upsert_run(group_id, cur_slot_key, prewarm_server_id=target_id)
+
+        stage = str(next_run.get("stage") or "")
+        # 已就绪待命：距离换班 > 6s 时零云 API 静默等待；T-5s 做一次终检防抢占
+        if next_phase == PHASE_PREWARMING and stage == "prewarm_ready":
+            if secs_left > 6:
+                self._schedule_next_poll(group_id, max(1.0, secs_left - 5.0))
+                return {"group_id": group_id, "prewarm": "ready", "secs_left": secs_left}
+            # T-5s 快速终检：确认未在等待期被抢占且端口仍通
+            try:
+                guard._refresh(target_srv, with_traffic=False)
+            except Exception:  # noqa: BLE001
+                pass
+            if str(target_srv.get("instance_status") or "") == "Running":
+                passed, _, _ = self._check_readiness(
+                    group, target_srv, group_id=group_id, slot_key=next_slot_key,
+                    now_ts=now_ts, urgent=True, stage_tag="prewarm_final",
+                )
+                if passed:
+                    repo.upsert_run(
+                        group_id,
+                        next_slot_key,
+                        readiness_ok_at=int(now_ts),
+                    )
+                    self._schedule_next_poll(group_id, max(0.3, float(secs_left)))
+                    return {"group_id": group_id, "prewarm": "final_ok"}
+            # 终检发现异常，退回预热检查
+            stage = "prewarm_starting"
+
+        # 刷新单台接班机状态（不查 CDT，省配额）
+        try:
+            guard._refresh(target_srv, with_traffic=False)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("预热查态失败 group=%s server=%s: %s", group_id, target_id, exc)
+            self._mark_awaiting(group_id, next_slot_key)
+            self._schedule_backoff(group_id, _START_BACKOFF_SEQ)
+            return {"group_id": group_id, "prewarm": "refresh_error"}
+
+        status = str(target_srv.get("instance_status") or "")
+        if status != "Running":
+            if status not in TRANSIENT_STATUS:
+                start_key = f"prewarm_start:{group_id}:{next_slot_key}"
+                tries_key = f"prewarm_tries:{group_id}:{next_slot_key}"
+                tries = repo.flag_value(tries_key)
+                if tries >= settings.DUTY_START_TRIES:
+                    # 预热多次拉起失败 → 中止预热、隔离新机、绝不动旧机
+                    self._quarantine_server(target_id, QUARANTINE_DEFAULT_MINUTES, now_ts)
+                    if cur_slot_key:
+                        repo.upsert_run(group_id, cur_slot_key, prewarm_server_id=0)
+                    repo.upsert_run(
+                        group_id,
+                        next_slot_key,
+                        phase=PHASE_ERROR,
+                        stage="prewarm_failed",
+                        prewarm_server_id=0,
+                        note=f"预热开机失败（尝试 {tries} 次），原当班保持运行",
+                    )
+                    repo.add_event(
+                        "warning",
+                        messages.ev("预热开机失败，保持原当班", messages.obj_group(str(group.get("name") or ""))),
+                        f"{target_srv.get('label')} 尝试拉起 {tries} 次未就绪，已隔离 {QUARANTINE_DEFAULT_MINUTES} 分钟，当前服务零中断",
+                        level="warning",
+                        group_id=group_id,
+                        server_id=target_id,
+                    )
+                    self._clear_awaiting(group_id)
+                    return {"group_id": group_id, "prewarm": "failed"}
+
+                sent_age = repo.flag_age(start_key)
+                if sent_age < 0 or sent_age >= settings.DUTY_START_RETRY_SECONDS:
+                    repo.clear_flag(start_key)
+                    repo.set_flag(start_key)
+                    try:
+                        aliyun.start_instance(target_srv)
+                        repo.bump_flag(tries_key)
+                        log.info(
+                            "无损换班提前预热：组 %s 拉起接班机 %s（距换班 %ss）",
+                            group_id,
+                            target_srv.get("label"),
+                            secs_left,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        err_kind = getattr(exc, "kind", "") or aliyun.classify_error(exc)
+                        if err_kind not in ("auth", "throttle"):
+                            repo.bump_flag(tries_key)
+                        log.warning("预热开机下发失败 group=%s: %s", group_id, exc)
+            repo.upsert_run(
+                group_id,
+                next_slot_key,
+                phase=PHASE_PREWARMING,
+                stage="prewarm_starting",
+                duty_server_id=target_id,
+                prewarm_server_id=target_id,
+                prev_duty_id=cur_duty_id,
+                prewarm_started_at=int(next_run.get("prewarm_started_at") or now_ts),
+                started_at=int(next_slot_ts),
+            )
+            self._mark_awaiting(group_id, next_slot_key)
+            self._schedule_backoff(group_id, _START_BACKOFF_SEQ)
+            return {"group_id": group_id, "prewarm": "starting"}
+
+        # 已 Running：检查公网 IP（含按需 IPv6）
+        ddns_enabled = config.get("ddns_enabled") == "1"
+        has_ip = bool(str(target_srv.get("public_ip") or "").strip())
+        need_v6 = ddns_enabled and dns.needs_ipv6(dns.TARGET_GROUP, group_id, target_id)
+        has_v6 = bool(str(target_srv.get("public_ipv6") or "").strip())
+        if ddns_enabled and (not has_ip or (need_v6 and not has_v6)):
+            repo.upsert_run(
+                group_id,
+                next_slot_key,
+                phase=PHASE_PREWARMING,
+                stage="prewarm_waiting_ip",
+                duty_server_id=target_id,
+                prewarm_server_id=target_id,
+                prev_duty_id=cur_duty_id,
+                prewarm_started_at=int(next_run.get("prewarm_started_at") or now_ts),
+                started_at=int(next_slot_ts),
+            )
+            self._mark_awaiting(group_id, next_slot_key)
+            self._schedule_next_poll(group_id, 3.0)
+            return {"group_id": group_id, "prewarm": "waiting_ip"}
+
+        # 执行主动就绪门禁（零云 API，2s 间隔连续通过）
+        passed, timed_out, detail = self._check_readiness(
+            group,
+            target_srv,
+            group_id=group_id,
+            slot_key=next_slot_key,
+            now_ts=now_ts,
+            urgent=False,
+            stage_tag="prewarm",
+        )
+        if passed:
+            repo.upsert_run(
+                group_id,
+                next_slot_key,
+                phase=PHASE_PREWARMING,
+                stage="prewarm_ready",
+                duty_server_id=target_id,
+                prewarm_server_id=target_id,
+                prev_duty_id=cur_duty_id,
+                prewarm_started_at=int(next_run.get("prewarm_started_at") or now_ts),
+                readiness_ok_at=int(now_ts),
+                started_at=int(next_slot_ts),
+            )
+            self._schedule_next_poll(group_id, max(1.0, secs_left - 5.0), reset_step=True)
+            log.info("无损换班预热就绪：组 %s 接班机 %s（%s）", group_id, target_srv.get("label"), detail)
+            return {"group_id": group_id, "prewarm": "ready", "detail": detail}
+
+        if timed_out:
+            # 预热就绪门禁超时 → 停异常新机止费 + 隔离 + 保持旧机 0 中断
+            try:
+                stop_server_by_pref(target_srv, urgent=False, soft_graceful=True)
+            except Exception:  # noqa: BLE001
+                pass
+            self._quarantine_server(target_id, QUARANTINE_DEFAULT_MINUTES, now_ts)
+            if cur_slot_key:
+                repo.upsert_run(group_id, cur_slot_key, prewarm_server_id=0)
+            repo.upsert_run(
+                group_id,
+                next_slot_key,
+                phase=PHASE_ERROR,
+                stage="prewarm_readiness_timeout",
+                prewarm_server_id=0,
+                note=f"预热探活超时（{detail}），已停机隔离并保持原当班",
+            )
+            repo.add_event(
+                "warning",
+                messages.ev("预热就绪门禁超时，中止切班", messages.obj_group(str(group.get("name") or ""))),
+                f"{target_srv.get('label')} {detail}；已停机止费并隔离 {QUARANTINE_DEFAULT_MINUTES} 分钟，业务零中断",
+                level="warning",
+                group_id=group_id,
+                server_id=target_id,
+            )
+            self._clear_awaiting(group_id)
+            return {"group_id": group_id, "prewarm": "readiness_timeout"}
+
+        repo.upsert_run(
+            group_id,
+            next_slot_key,
+            phase=PHASE_PREWARMING,
+            stage="prewarm_readiness",
+            duty_server_id=target_id,
+            prewarm_server_id=target_id,
+            prev_duty_id=cur_duty_id,
+            prewarm_started_at=int(next_run.get("prewarm_started_at") or now_ts),
+            started_at=int(next_slot_ts),
+        )
+        self._mark_awaiting(group_id, next_slot_key)
+        self._schedule_next_poll(group_id, 2.0)
+        return {"group_id": group_id, "prewarm": "readiness_checking", "detail": detail}
+
+    def tick_shift_alarms(self, now_ts: float | None = None) -> None:
+        """事件+闹钟驱动的换班推进入口（取代死等 10s 轮询与 60s/300s 巡航盲区）。"""
+        config = repo.get_settings()
+        tz_name = config.get("timezone") or "Asia/Shanghai"
+        ts = float(now_ts if now_ts is not None else time.time())
+        now = dt.datetime.fromtimestamp(ts, _timezone(tz_name))
+
+        # 1) 扫描启用了无损换班的组：到 Pre-Warm 窗即预热，到整点 T 即刻触发切流
+        triggered_gids: set[int] = set()
+        for group in repo.list_groups():
+            if not group.get("enabled") or not self._is_zero_downtime(group):
+                continue
+            gid = int(group["id"])
+            group["_timezone"] = tz_name
+            # 检查是否刚跨入新班次（例如 T 点到达，且预热 run 已就绪或新班未结算）
+            picked = actual_duty(group, ts)
+            need_cutover = False
+            if picked is not None:
+                slot_key = str(picked[1])
+                run = repo.get_run(gid, slot_key) or {}
+                phase = str(run.get("phase") or "")
+                if phase in ("", PHASE_PENDING, PHASE_PREWARMING, PHASE_SWITCHING, PHASE_DRAINING):
+                    need_cutover = True
+            if need_cutover:
+                with self._await_guard:
+                    due_at = self._next_poll_at.get(gid, 0.0)
+                if ts >= due_at:
+                    if self._group_lock(gid):
+                        try:
+                            self.reconcile_group(group, config, now, ts, fast=True)
+                            triggered_gids.add(gid)
+                        except Exception:  # noqa: BLE001
+                            log.exception("无损换班闹钟推进失败 group=%s", gid)
+                        finally:
+                            self._group_unlock(gid)
+                continue
+
+            # 否则检查是否进入下一班的 Pre-Warm 窗口
+            lead = int(group.get("prewarm_sec") or 0)
+            if lead > 0 and upcoming_shift(group, ts, lead) is not None:
+                with self._await_guard:
+                    due_at = self._next_poll_at.get(gid, 0.0)
+                if ts >= due_at:
+                    if self._group_lock(gid):
+                        try:
+                            self.reconcile_prewarm(group, config, now, ts)
+                            triggered_gids.add(gid)
+                        except Exception:  # noqa: BLE001
+                            log.exception("无损换班预热推进失败 group=%s", gid)
+                        finally:
+                            self._group_unlock(gid)
+
+        # 2) 其余正在加速窗口内的传统组（或刚由手动/故障转移登记的组）照常推进
+        awaiting = [gid for gid in self.awaiting_groups() if gid not in triggered_gids]
+        if awaiting:
+            self.reconcile_awaiting(only_ids=awaiting)
 
     # -- 按组互斥 ---------------------------------------------------------
     def _lock_for(self, group_id: int) -> threading.Lock:
@@ -422,6 +941,9 @@ class Engine:
 
     def _clear_awaiting(self, group_id: int) -> None:
         self._close_awaiting(group_id)
+        with self._await_guard:
+            self._next_poll_at.pop(int(group_id), None)
+            self._poll_step.pop(int(group_id), None)
 
     def _mark_awaiting(self, group_id: int, slot: str = "") -> None:
         """刚下发过一次开机/停机指令：接下来这段时间加密读状态。
@@ -460,13 +982,13 @@ class Engine:
                 self._close_awaiting(gid, now)
             return list(self._awaiting)
 
-    def reconcile_awaiting(self) -> None:
+    def reconcile_awaiting(self, only_ids: list[int] | None = None) -> None:
         """加速通道：只跑「有指令在飞」的那几组，只读状态、不查流量。
 
         和日常巡检走同一段 reconcile_group，判断逻辑一行没改 —— 只是把这组的
-        闹钟从「巡检间隔」换成「10 秒」。巡检周期参数完全不受影响。
+        闹钟从「巡检间隔」换成加速节拍。巡检周期参数完全不受影响。
         """
-        group_ids = self.awaiting_groups()
+        group_ids = list(only_ids) if only_ids is not None else self.awaiting_groups()
         if not group_ids:
             return
         config = repo.get_settings()
@@ -770,7 +1292,7 @@ class Engine:
                 tz_name=tz_name,
             )
 
-        # 2) 当班超限（或处于探针 15 分钟临时锁）→ 找一台没超的接班；找不到就停机，绝不让超限的当班继续跑
+        # 2) 当班超限（或处于探针临时锁）→ 找一台没超的接班；找不到就停机，绝不让超限的当班继续跑
         failover = False
         breaker = False
         breaker_reason = ""
@@ -782,6 +1304,11 @@ class Engine:
                 for s in healthy_others
                 if not guard.is_over_limit(s)
             ]
+            # 无损模式下优先避开处于隔离期的异常机（若全员隔离则保底放行避免断服）
+            if self._is_zero_downtime(group) and len(candidates) > 1:
+                non_q = [s for s in candidates if not self._is_quarantined(int(s["id"]), now_ts)]
+                if non_q:
+                    candidates = non_q
             if candidates:
                 replacement = min(candidates, key=lambda s: float(s.get("traffic_used") or 0))
                 # 决策和结果写进同一条事件：这条先以「进行中」建出来，后续启动、
@@ -948,8 +1475,12 @@ class Engine:
                 candidates = [
                     s
                     for s in healthy_others
-                    if int(s["id"]) not in tried and not _over_threshold(s)
+                    if int(s["id"]) not in tried and not guard.is_over_limit(s)
                 ]
+                if self._is_zero_downtime(group) and len(candidates) > 1:
+                    non_q = [s for s in candidates if not self._is_quarantined(int(s["id"]), now_ts)]
+                    if non_q:
+                        candidates = non_q
                 status_text = messages.STATUS_LABELS.get(
                     str(duty.get("instance_status") or ""), str(duty.get("instance_status") or "未知")
                 )
@@ -1197,11 +1728,28 @@ class Engine:
             self._mark_awaiting(group_id, slot_key)
             return {"group_id": group_id, "slot": slot_key, "ready": False, "stage": "starting_duty"}
 
-        # 4) 当班已 Running：先确认公网 IP 就绪（DDNS 启用时）。
-        #    ECS 开机后 EIP 绑定有几秒延迟，IP 没就绪就等下一轮，避免把空 IP 写进解析。
+        # 4) 当班已 Running：先确认公网 IP（及绑定 AAAA 时的公网 IPv6）就绪。
+        #    ECS 开机后 EIP / IPv6 绑定有几秒延迟，IP 没就绪就等下一轮，避免把空 IP 写进解析或双栈撕裂。
         ddns_enabled = config.get("ddns_enabled") == "1"
         has_ip = bool(str(duty.get("public_ip") or "").strip())
-        if ddns_enabled and not has_ip:
+        need_v6 = ddns_enabled and dns.needs_ipv6(dns.TARGET_GROUP, group_id, int(duty["id"]))
+        has_v6 = bool(str(duty.get("public_ipv6") or "").strip())
+        v6_pending = False
+        if need_v6 and not has_v6:
+            v6_key = f"wait_v6:{group_id}:{slot_key}"
+            v6_age = repo.flag_age(v6_key)
+            if v6_age < 0:
+                repo.set_flag(v6_key)
+                v6_pending = True
+            elif v6_age < IPV6_WAIT_TIMEOUT_SEC:
+                v6_pending = True
+            else:
+                # 超过 60s 仍无公网 IPv6，不再无限阻塞 IPv4 切换，放行并在事件里留痕
+                v6_pending = False
+        elif need_v6 and has_v6:
+            repo.clear_flag(f"wait_v6:{group_id}:{slot_key}")
+
+        if ddns_enabled and (not has_ip or v6_pending):
             repo.upsert_run(
                 group_id,
                 slot_key,
@@ -1217,17 +1765,59 @@ class Engine:
             self._maybe_report_timeout(
                 group, config, now_ts, slot_key, shift_start, duty, others, notify_enabled
             )
-            # 等公网 IP 就绪（EIP 绑定有几秒延迟）同样要加速，否则白等一轮巡检
+            # 等公网 IP / IPv6 就绪同样要加速，否则白等一轮巡检
             self._mark_awaiting(group_id, slot_key)
-            return {"group_id": group_id, "slot": slot_key, "ready": False, "stage": "waiting_ip"}
+            if self._is_zero_downtime(group):
+                self._schedule_next_poll(group_id, 3.0)
+            return {
+                "group_id": group_id,
+                "slot": slot_key,
+                "ready": False,
+                "stage": "waiting_ipv6" if (has_ip and v6_pending) else "waiting_ip",
+            }
 
         if not settled_before:
             repo.add_event_progress(event_id, f"当班 {duty.get('label')} 已开机", once=True)
 
-        # 5) 停非当班（此时才停）。物理停机（StopCharging / KeepCharging / Stop /
-        #    Not-applicable）就算停好，不再重发；普通停机照常收费但已到位，无需死循环。
+        # 预热豁免集合：若已进入下一班的 Pre-Warm 窗口，豁免正在预热的下一班机不被 Step 5 误停
+        exempt_ids: set[int] = set()
+        prewarm_sid = int(run.get("prewarm_server_id") or 0)
+        if prewarm_sid and prewarm_sid != int(duty["id"]):
+            lead_sec = int(group.get("prewarm_sec") or 0)
+            if self._is_zero_downtime(group) and lead_sec > 0 and upcoming_shift(group, now_ts, lead_sec + 60) is not None:
+                exempt_ids.add(prewarm_sid)
+
+        # 无损换班流水线（pipeline_mode == "zero_downtime"）：
+        # 先主动探活门禁 → 再原子并发切流 → 保留旧机热排空（前 60s Canary 自动热回滚）→ 优雅软停旧机
+        if self._is_zero_downtime(group) and not settled_before:
+            return self._reconcile_zero_downtime(
+                group=group,
+                config=config,
+                now=now,
+                now_ts=now_ts,
+                slot_key=slot_key,
+                shift_start=shift_start,
+                run=run,
+                duty=duty,
+                others=others,
+                unreadable=unreadable,
+                exempt_ids=exempt_ids,
+                event_id=event_id,
+                failover_flag=failover_flag,
+                failover=failover,
+                failover_from=failover_from,
+                failover_reason=failover_reason,
+                manual_switch=manual_switch,
+                notify_enabled=notify_enabled,
+                fast=fast,
+                restart_clock=restart_clock,
+            )
+
+        # 5) 停非当班（传统模式 / 已结算班次的稳态纠偏）。物理停机就算停好，不再重发。
         all_stopped = True
         for server in others:
+            if int(server["id"]) in exempt_ids:
+                continue
             if int(server["id"]) in unreadable:
                 # 状态读不到的成员：不下发停机（不知道它现在是什么状态，重发也没用），
                 # 但也不能算「已到位」—— 否则这一班会带着一台可能还在跑的机器结算。
@@ -1539,6 +2129,905 @@ class Engine:
             notify.note_notify(event_id, results)
 
         return summary
+
+    # -- 无损换班核心流水线（Readiness -> Cutover -> Canary/Drain -> Soft Stop） --
+    def _reconcile_zero_downtime(
+        self,
+        *,
+        group: dict[str, Any],
+        config: dict[str, str],
+        now: dt.datetime,
+        now_ts: float,
+        slot_key: str,
+        shift_start: int,
+        run: dict[str, Any],
+        duty: dict[str, Any],
+        others: list[dict[str, Any]],
+        unreadable: set[int],
+        exempt_ids: set[int],
+        event_id: int,
+        failover_flag: int,
+        failover: bool,
+        failover_from: int,
+        failover_reason: str,
+        manual_switch: bool,
+        notify_enabled: bool,
+        fast: bool,
+        restart_clock: dict[str, Any],
+    ) -> dict[str, Any]:
+        group_id = int(group["id"])
+        name = str(group.get("name") or f"#{group_id}")
+        duty_id = int(duty["id"])
+        ddns_enabled = config.get("ddns_enabled") == "1"
+        is_urgent = bool(failover_flag and failover_reason in ("traffic", "stall"))
+
+        # 确定原当班（热备/排空目标）：优先 run.prev_duty_id / failover_from，否则取运行中的非豁免旧机
+        prev_duty_id = int(run.get("prev_duty_id") or failover_from or 0)
+        if not prev_duty_id or prev_duty_id == duty_id:
+            running_others = [
+                s
+                for s in others
+                if int(s["id"]) not in exempt_ids
+                and str(s.get("instance_status") or "") == "Running"
+            ]
+            if running_others:
+                prev_duty_id = int(running_others[0]["id"])
+        prev_srv = next((s for s in others if int(s["id"]) == prev_duty_id), None)
+
+        # ---- 阶段 A：主动就绪门禁（Readiness Gate，切流前必须通过） ----
+        readiness_ok_at = int(run.get("readiness_ok_at") or 0)
+        cutover_at = int(run.get("cutover_at") or 0)
+        if not cutover_at:
+            need_probe = not readiness_ok_at or (now_ts - float(readiness_ok_at)) > 20.0
+            if need_probe:
+                passed, timed_out, probe_detail = self._check_readiness(
+                    group,
+                    duty,
+                    group_id=group_id,
+                    slot_key=slot_key,
+                    now_ts=now_ts,
+                    urgent=is_urgent,
+                    stage_tag="cutover",
+                )
+                if not passed:
+                    if timed_out:
+                        # 探活门禁超时：若原当班仍在健康运行，立即中止切流并保持旧机 0 中断！
+                        if (
+                            prev_srv is not None
+                            and str(prev_srv.get("instance_status") or "") == "Running"
+                            and not guard.is_over_limit(prev_srv, now_ts=now_ts)
+                        ):
+                            return self._abort_before_cutover(
+                                group=group,
+                                config=config,
+                                slot_key=slot_key,
+                                now_ts=now_ts,
+                                bad_new=duty,
+                                keep_old=prev_srv,
+                                event_id=event_id,
+                                reason=f"新当班 {duty.get('label')} {probe_detail}",
+                                notify_enabled=notify_enabled,
+                            )
+                        # 无热旧机兜底（例如紧急故障转移）：标异常并允许下一轮重试/切换其他候选
+                        repo.add_event_progress(
+                            event_id, f"新当班 {duty.get('label')} {probe_detail}", once=True
+                        )
+                        repo.upsert_run(
+                            group_id,
+                            slot_key,
+                            phase=PHASE_ERROR,
+                            stage="readiness_timeout",
+                            event_id=event_id,
+                            duty_server_id=duty_id,
+                            standby_server_ids=_encode_ids(others),
+                            failover=failover_flag,
+                            note=probe_detail[:200],
+                        )
+                        self._clear_awaiting(group_id)
+                        return {
+                            "group_id": group_id,
+                            "slot": slot_key,
+                            "ready": False,
+                            "stage": "readiness_timeout",
+                            "error": probe_detail,
+                        }
+                    # 仍在连续探活中：绝不改 DNS、绝不停旧机
+                    repo.upsert_run(
+                        group_id,
+                        slot_key,
+                        phase=PHASE_SWITCHING,
+                        stage="readiness_check",
+                        event_id=event_id,
+                        duty_server_id=duty_id,
+                        standby_server_ids=_encode_ids(others),
+                        prev_duty_id=prev_duty_id,
+                        failover=failover_flag,
+                        attempts=int(run.get("attempts") or 0) + 1,
+                        **restart_clock,
+                    )
+                    self._mark_awaiting(group_id, slot_key)
+                    self._schedule_next_poll(group_id, 2.0)
+                    return {
+                        "group_id": group_id,
+                        "slot": slot_key,
+                        "ready": False,
+                        "stage": "readiness_check",
+                        "detail": probe_detail,
+                    }
+                readiness_ok_at = int(now_ts)
+                repo.add_event_progress(
+                    event_id, f"就绪门禁通过：{duty.get('label')}（{probe_detail}）", once=True
+                )
+
+            # ---- 阶段 B：先原子并发切流（DNS Cutover FIRST，此时旧机保持热运行！） ----
+            if not str(run.get("dns_before") or "").strip():
+                repo.upsert_run(
+                    group_id,
+                    slot_key,
+                    dns_before=dns_snapshot(group_id, duty_id),
+                )
+            ddns_report, ddns_ok, partial_rb = self._cutover_dns_zero_downtime(
+                group, duty, config, slot_key=slot_key, verify=True
+            )
+            if not ddns_ok:
+                wait_key = f"ddns_wait:{group_id}:{slot_key}"
+                waited = repo.flag_age(wait_key)
+                if waited < 0:
+                    repo.set_flag(wait_key)
+                    waited = 0
+                rb_note = "（已自动回滚部分变更防裂脑）" if partial_rb else ""
+                repo.add_event_progress(
+                    event_id, f"切流等待重试：{ddns_report.status}{rb_note}", once=True
+                )
+                if waited < _DDNS_WAIT_SECONDS:
+                    # 切流未成功前绝对不进入排空、绝对不停旧机！
+                    repo.upsert_run(
+                        group_id,
+                        slot_key,
+                        phase=PHASE_SWITCHING,
+                        stage="cutover_dns",
+                        event_id=event_id,
+                        duty_server_id=duty_id,
+                        standby_server_ids=_encode_ids(others),
+                        prev_duty_id=prev_duty_id,
+                        readiness_ok_at=readiness_ok_at,
+                        failover=failover_flag,
+                        attempts=int(run.get("attempts") or 0) + 1,
+                    )
+                    self._mark_awaiting(group_id, slot_key)
+                    self._schedule_backoff(group_id, (2.0, 5.0, 10.0))
+                    return {
+                        "group_id": group_id,
+                        "slot": slot_key,
+                        "ready": False,
+                        "stage": "cutover_dns",
+                        "ddns": ddns_report.status,
+                    }
+                # 超过 _DDNS_WAIT_SECONDS 仍切流失败：若旧机安全在线则中止切班并停掉白起的新机
+                repo.clear_flag(wait_key)
+                if (
+                    not is_urgent
+                    and prev_srv is not None
+                    and str(prev_srv.get("instance_status") or "") == "Running"
+                    and not guard.is_over_limit(prev_srv, now_ts=now_ts)
+                ):
+                    return self._abort_before_cutover(
+                        group=group,
+                        config=config,
+                        slot_key=slot_key,
+                        now_ts=now_ts,
+                        bad_new=duty,
+                        keep_old=prev_srv,
+                        event_id=event_id,
+                        reason=f"DDNS 切流连续失败超时（{ddns_report.status}），已中止切班保持原当班",
+                        notify_enabled=notify_enabled,
+                    )
+            else:
+                repo.clear_flag(f"ddns_wait:{group_id}:{slot_key}")
+
+            repo.add_event_progress(event_id, f"DDNS：{ddns_report.detail}", once=True)
+            epoch = self._next_epoch(group_id)
+            cutover_at = int(now_ts)
+
+            # 持久化切流结果与有效 TTL，供后续排空与结算使用
+            eff_ttl = max(10, int(ddns_report.effective_ttl or 60))
+            dbmod.execute(
+                "INSERT INTO flags(key, created_at, value) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET created_at=excluded.created_at, value=excluded.value",
+                (f"cutover_ttl:{group_id}:{slot_key}", cutover_at, eff_ttl),
+            )
+            # 缓存切流摘要供最终结算报告复用（无需排空完再重打一次 DNS API）
+            repo.set_settings(
+                {
+                    f"_zdt_ddns_brief:{group_id}:{slot_key}": ddns_report.brief,
+                    f"_zdt_ddns_status:{group_id}:{slot_key}": ddns_report.status,
+                }
+            )
+
+            # 计算优雅排空时长（紧急超限压缩，抢占 stall 无需排空，计划换班用配置值）
+            cfg_drain = max(0, int(group.get("drain_sec") if group.get("drain_sec") is not None else 120))
+            if is_urgent and failover_reason == "stall":
+                eff_drain = 0
+            elif is_urgent and failover_reason == "traffic":
+                old_critical = prev_srv is not None and (
+                    guard.is_near_hard_limit(prev_srv, 0.98) or guard._over_threshold(prev_srv)
+                )
+                eff_drain = 0 if old_critical else min(15, cfg_drain)
+            else:
+                eff_drain = cfg_drain
+
+            draining_candidates = [
+                s
+                for s in others
+                if int(s["id"]) not in exempt_ids
+                and str(s.get("instance_status") or "") == "Running"
+            ]
+            if draining_candidates and eff_drain > 0:
+                drain_srv = (
+                    prev_srv
+                    if (prev_srv is not None and str(prev_srv.get("instance_status") or "") == "Running")
+                    else draining_candidates[0]
+                )
+                drain_id = int(drain_srv["id"])
+                drain_until = int(now_ts + eff_drain)
+                with dbmod.transaction():
+                    repo.upsert_run(
+                        group_id,
+                        slot_key,
+                        phase=PHASE_DRAINING,
+                        stage="draining_old",
+                        event_id=event_id,
+                        duty_server_id=duty_id,
+                        standby_server_ids=_encode_ids(others),
+                        prev_duty_id=drain_id,
+                        draining_server_id=drain_id,
+                        drain_until=drain_until,
+                        epoch=epoch,
+                        readiness_ok_at=readiness_ok_at,
+                        cutover_at=cutover_at,
+                        failover=failover_flag,
+                        attempts=int(run.get("attempts") or 0) + 1,
+                    )
+                repo.add_event_progress(
+                    event_id,
+                    f"已切流至 {duty.get('label')}，旧机 {drain_srv.get('label')} 进入优雅排空（{eff_drain}s，保留热备可秒级回滚）",
+                    once=True,
+                )
+                repo.update_event(
+                    event_id,
+                    detail=f"已切流至 {duty.get('label')} / 旧机排空中（{eff_drain}s）",
+                )
+                self._mark_awaiting(group_id, slot_key)
+                self._schedule_next_poll(group_id, 2.0, reset_step=True)
+                return {
+                    "group_id": group_id,
+                    "slot": slot_key,
+                    "duty": duty.get("label"),
+                    "ready": False,
+                    "stage": "draining_old",
+                    "drain_until": drain_until,
+                    "ddns": ddns_report.status,
+                }
+
+            # 无需排空（drain_sec=0 或无运行中旧机）：直接落盘 cutover_at 并进入停旧机阶段
+            repo.upsert_run(
+                group_id,
+                slot_key,
+                phase=PHASE_SWITCHING,
+                stage="stopping_standby",
+                event_id=event_id,
+                duty_server_id=duty_id,
+                standby_server_ids=_encode_ids(others),
+                prev_duty_id=prev_duty_id,
+                draining_server_id=0,
+                drain_until=0,
+                epoch=epoch,
+                readiness_ok_at=readiness_ok_at,
+                cutover_at=cutover_at,
+                failover=failover_flag,
+            )
+            run = repo.get_run(group_id, slot_key) or run
+
+        # ---- 阶段 C：Canary 观察哨兵 + 优雅排空窗（DRAINING_OLD） ----
+        draining_id = int(run.get("draining_server_id") or 0)
+        drain_until = int(run.get("drain_until") or 0)
+        if draining_id and drain_until > 0:
+            drain_srv = next((s for s in others if int(s["id"]) == draining_id), None)
+            if drain_srv is None or _is_stopped_any_mode(drain_srv):
+                # 旧机已不在或已自然停机：直接结束排空
+                repo.upsert_run(group_id, slot_key, draining_server_id=0, drain_until=0)
+            else:
+                # C1) 成本熔断最高优先级：排空期旧机一旦撞线或逼近 98% 红线，立刻打断排空强停止损
+                if guard.is_over_limit(drain_srv, now_ts=now_ts) or guard.is_near_hard_limit(drain_srv, 0.98):
+                    repo.add_event_progress(
+                        event_id,
+                        f"排空期旧机 {drain_srv.get('label')} 触发流量红线，立即打断排空并强停止损",
+                        once=True,
+                    )
+                    self._flush_calibration(draining_id)
+                    try:
+                        mode = stop_server_by_pref(drain_srv, urgent=True)
+                        repo.add_event_progress(
+                            event_id,
+                            f"已下发强制停机指令（{drain_srv.get('label')}，{messages.mode_label(mode)}）",
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("排空强停旧机失败 server=%s: %s", draining_id, exc)
+                    repo.upsert_run(
+                        group_id,
+                        slot_key,
+                        phase=PHASE_SWITCHING,
+                        stage="stopping_standby",
+                        draining_server_id=0,
+                        drain_until=0,
+                    )
+                else:
+                    # C2) Canary 哨兵（切流后前 60s 内持续盯新当班，连续 3 次失活自动秒级热回滚）
+                    elapsed_since_cut = max(0.0, now_ts - float(cutover_at or now_ts))
+                    in_canary = elapsed_since_cut <= CANARY_WINDOW_SEC
+                    if in_canary and int(run.get("rollback_count") or 0) < 1:
+                        canary_ok = str(duty.get("instance_status") or "") == "Running"
+                        canary_detail = ""
+                        if canary_ok and readiness.is_probe_enabled(group.get("health_check_json")):
+                            records = self._group_cutover_records(group, duty_id)
+                            res = readiness.probe_once(
+                                str(duty.get("public_ip") or ""),
+                                group.get("health_check_json"),
+                                default_host=records[0] if records else "",
+                            )
+                            canary_ok = res.ok
+                            canary_detail = res.detail
+                        elif not canary_ok:
+                            canary_detail = f"实例状态异常（{duty.get('instance_status') or '未知'}）"
+
+                        cflag = f"canary_fail:{group_id}:{slot_key}"
+                        if canary_ok:
+                            repo.clear_flag(cflag)
+                        else:
+                            fails = repo.bump_flag(cflag)
+                            if fails >= CANARY_FAIL_THRESHOLD:
+                                repo.clear_flag(cflag)
+                                return self._execute_hot_rollback(
+                                    group=group,
+                                    config=config,
+                                    slot_key=slot_key,
+                                    now_ts=now_ts,
+                                    failed_new=duty,
+                                    restore_old=drain_srv,
+                                    event_id=event_id,
+                                    reason=f"切流后观察期连续 {fails} 次异常（{canary_detail}），自动秒级热回滚",
+                                    quarantine_minutes=QUARANTINE_DEFAULT_MINUTES,
+                                    keep_failed_running=False,
+                                    notify_enabled=notify_enabled,
+                                )
+
+                    # C3) 判断是否到期或满足探针空闲早退条件
+                    total_drain = max(0, drain_until - cutover_at)
+                    eff_ttl = max(10, repo.flag_value(f"cutover_ttl:{group_id}:{slot_key}") or 60)
+                    min_drain = (
+                        min(25, total_drain)
+                        if eff_ttl <= 15
+                        else max(min(30, total_drain), min(eff_ttl, total_drain))
+                    )
+                    early_exit = False
+                    if elapsed_since_cut >= min_drain:
+                        tel = self._get_telemetry(draining_id)
+                        idle_key = f"drain_idle:{group_id}:{slot_key}"
+                        if (
+                            tel
+                            and tel.get("online")
+                            and int(tel.get("tcp") or 0) <= DRAIN_IDLE_TCP_MAX
+                            and (float(tel.get("net_rx_bps") or 0.0) + float(tel.get("net_tx_bps") or 0.0))
+                            <= DRAIN_IDLE_BPS_MAX
+                        ):
+                            idle_hits = repo.bump_flag(idle_key)
+                            if idle_hits >= DRAIN_IDLE_TICKS_REQUIRED:
+                                early_exit = True
+                                repo.clear_flag(idle_key)
+                                repo.add_event_progress(
+                                    event_id,
+                                    f"探针确认旧机 {drain_srv.get('label')} 已空闲（TCP≤{DRAIN_IDLE_TCP_MAX}），提前结束排空",
+                                    once=True,
+                                )
+                        else:
+                            repo.clear_flag(idle_key)
+
+                    if now_ts < drain_until and not early_exit:
+                        remain = max(1, int(drain_until - now_ts))
+                        repo.update_event(
+                            event_id,
+                            detail=f"已切流至 {duty.get('label')} / 旧机排空剩余 {remain}s",
+                        )
+                        self._mark_awaiting(group_id, slot_key)
+                        # Canary 期 2s 一探，之后 5s 查一次探针空闲
+                        self._schedule_next_poll(group_id, 2.0 if in_canary else 5.0)
+                        return {
+                            "group_id": group_id,
+                            "slot": slot_key,
+                            "duty": duty.get("label"),
+                            "ready": False,
+                            "stage": "draining_old",
+                            "drain_remaining": remain,
+                        }
+
+                    # 排空到期/早退：立即落盘旧机探针校准并解除排空锁，进入优雅软停
+                    self._flush_calibration(draining_id)
+                    repo.clear_flag(f"drain_idle:{group_id}:{slot_key}")
+                    repo.clear_flag(f"canary_fail:{group_id}:{slot_key}")
+                    repo.upsert_run(
+                        group_id,
+                        slot_key,
+                        phase=PHASE_SWITCHING,
+                        stage="stopping_standby",
+                        draining_server_id=0,
+                        drain_until=0,
+                    )
+
+        # ---- 阶段 D：优雅软停旧机并低频确认物理 Stopped ----
+        all_stopped = True
+        for server in others:
+            sid = int(server["id"])
+            if sid in exempt_ids:
+                continue
+            if sid in unreadable:
+                all_stopped = False
+                continue
+            if _is_stopped_any_mode(server):
+                continue
+            if server.get("instance_status") in TRANSIENT_STATUS:
+                stalled_out = failover_reason == "stall" and sid == failover_from
+                if not stalled_out:
+                    all_stopped = False
+                    continue
+            stop_sent_key = f"stop_sent:{sid}"
+            if fast:
+                sent_age = repo.flag_age(stop_sent_key)
+                if 0 <= sent_age < settings.SHIFT_STOP_RETRY_SECONDS:
+                    all_stopped = False
+                    continue
+            try:
+                self._flush_calibration(sid)
+                repo.clear_flag(stop_sent_key)
+                repo.set_flag(stop_sent_key)
+                over_now = guard.is_over_limit(server, now_ts=now_ts)
+                # 常规排空停机强制优雅软停（ForceStop=False）；超限旧机仍按 urgent=True 强停
+                stop_mode = stop_server_by_pref(
+                    server, urgent=over_now, soft_graceful=not over_now
+                )
+                repo.clear_flag(f"stop_err:{sid}")
+                repo.add_event_progress(
+                    event_id,
+                    f"已下发停机指令（{server.get('label')}，{messages.mode_label(stop_mode)}）",
+                )
+                self._mark_awaiting(group_id, slot_key)
+                self._schedule_backoff(group_id, _STOP_BACKOFF_SEQ)
+            except Exception as exc:  # noqa: BLE001
+                flag = f"stop_err:{sid}"
+                if not repo.get_flag(flag):
+                    repo.set_flag(flag)
+                    repo.add_event(
+                        "error",
+                        messages.ev("非当班停机失败", messages.obj_member(name, str(server.get("label") or ""))),
+                        aliyun.brief_error(exc),
+                        level="error",
+                        group_id=group_id,
+                        server_id=sid,
+                    )
+            all_stopped = False
+
+        ddns_brief = repo.get_setting(f"_zdt_ddns_brief:{group_id}:{slot_key}", "") or dns.no_sync_report(config).brief
+        ddns_text = repo.get_setting(f"_zdt_ddns_status:{group_id}:{slot_key}", "") or dns.no_sync_report(config).status
+
+        if not all_stopped:
+            repo.upsert_run(
+                group_id,
+                slot_key,
+                phase=PHASE_SWITCHING,
+                stage="stopping_standby",
+                event_id=event_id,
+                duty_server_id=duty_id,
+                standby_server_ids=_encode_ids(others),
+                failover=failover_flag,
+                attempts=int(run.get("attempts") or 0) + 1,
+            )
+            self._mark_awaiting(group_id, slot_key)
+            self._schedule_backoff(group_id, _STOP_BACKOFF_SEQ)
+            return {
+                "group_id": group_id,
+                "slot": slot_key,
+                "duty": duty.get("label"),
+                "ready": False,
+                "stage": "stopping_standby",
+                "ddns": ddns_text,
+            }
+
+        # 全部旧机物理停稳 → 结算收尾
+        self._clear_awaiting(group_id)
+        repo.add_event_progress(event_id, f"非当班{messages.stop_tail(others)}", once=True)
+        phase = PHASE_FAILOVER if failover_flag else PHASE_SETTLED
+        repo.upsert_run(
+            group_id,
+            slot_key,
+            phase=phase,
+            stage="",
+            event_id=event_id,
+            duty_server_id=duty_id,
+            standby_server_ids=_encode_ids(others),
+            draining_server_id=0,
+            drain_until=0,
+            failover=failover_flag,
+            attempts=int(run.get("attempts") or 0) + 1,
+        )
+        if event_id:
+            repo.add_event_progress(event_id, "全部状态确认完毕", once=True)
+            if failover_flag:
+                label = (
+                    "当班未就绪，故障转移"
+                    if failover_reason == "stall"
+                    else ("当班超限，故障转移" if failover_reason == "traffic" else "故障转移")
+                )
+                kind = "shift_failover"
+            elif manual_switch:
+                label, kind = "手动换班完成", "manual"
+            elif str(run.get("origin") or "") == ORIGIN_NEW_GROUP:
+                label, kind = "新建换班组", "group_new"
+            else:
+                label, kind = "换班完成", "shift_done"
+            repo.update_event(
+                event_id,
+                title=messages.ev(label, messages.obj_group(name)),
+                kind=kind,
+            )
+            repo.finish_event(event_id, "done")
+            for prefix in (
+                f"duty_stall:{group_id}:{slot_key}",
+                f"duty_tries:{group_id}:{slot_key}",
+                f"stall_nocand:{group_id}:{slot_key}",
+                f"stall_disabled:{group_id}:{slot_key}",
+                f"failover_tried:{group_id}:{slot_key}:",
+                f"ready_ok:{group_id}:{slot_key}:",
+                f"ready_since:{group_id}:{slot_key}:",
+                f"canary_fail:{group_id}:{slot_key}",
+                f"drain_idle:{group_id}:{slot_key}",
+            ):
+                repo.clear_flags_like(prefix)
+
+        # 清理本班次临时 DDNS 文案缓存
+        dbmod.execute(
+            "DELETE FROM settings WHERE key IN (?,?)",
+            (f"_zdt_ddns_brief:{group_id}:{slot_key}", f"_zdt_ddns_status:{group_id}:{slot_key}"),
+        )
+
+        if not notify_enabled:
+            if event_id:
+                self._record_settled(
+                    group_id,
+                    slot_key,
+                    kind,
+                    name,
+                    duty,
+                    others,
+                    str(ddns_brief),
+                    is_failover=bool(failover_flag),
+                    is_manual=manual_switch,
+                )
+        else:
+            self._notify_settled(
+                group,
+                config,
+                duty,
+                others,
+                ddns_text,
+                failover_flag,
+                slot_key,
+                manual=manual_switch,
+                shift_event_id=event_id,
+                now_ts=now_ts,
+                ddns_brief=ddns_brief,
+            )
+        return {
+            "group_id": group_id,
+            "slot": slot_key,
+            "duty": duty.get("label"),
+            "mode": "manual" if manual_switch else ("failover" if failover_flag else "normal"),
+            "ready": True,
+            "ddns": ddns_text,
+        }
+
+    def _abort_before_cutover(
+        self,
+        *,
+        group: dict[str, Any],
+        config: dict[str, str],
+        slot_key: str,
+        now_ts: float,
+        bad_new: dict[str, Any],
+        keep_old: dict[str, Any],
+        event_id: int,
+        reason: str,
+        notify_enabled: bool,
+    ) -> dict[str, Any]:
+        """切流前门禁失败：绝不改 DNS、保持原旧机运行（0s 中断）、停异常新机并写防震荡锁。"""
+        group_id = int(group["id"])
+        name = str(group.get("name") or f"#{group_id}")
+        bad_id = int(bad_new["id"])
+        old_id = int(keep_old["id"])
+        self._quarantine_server(bad_id, QUARANTINE_DEFAULT_MINUTES, now_ts)
+        repo.set_flag(f"shift_rollback_lock:{group_id}:{slot_key}")
+        try:
+            stop_server_by_pref(bad_new, urgent=False, soft_graceful=True)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("中止切流后停异常新机失败 server=%s: %s", bad_id, exc)
+
+        epoch = self._next_epoch(group_id)
+        with dbmod.transaction():
+            repo.upsert_run(
+                group_id,
+                slot_key,
+                phase=PHASE_ROLLED_BACK,
+                stage="",
+                duty_server_id=old_id,
+                prev_duty_id=bad_id,
+                draining_server_id=0,
+                drain_until=0,
+                prewarm_server_id=0,
+                epoch=epoch,
+                rollback_count=1,
+                note=reason[:200],
+            )
+        if event_id:
+            repo.add_event_progress(event_id, f"{reason}；已中止切流并停掉新机，原当班 {keep_old.get('label')} 零中断继续运行")
+            repo.update_event(
+                event_id,
+                title=messages.ev("切班中止，保持原当班", messages.obj_group(name)),
+                detail=f"当班 {keep_old.get('label')}（0s 中断） / {reason}",
+                level="warning",
+                kind="rollback",
+            )
+            repo.finish_event(event_id, "done")
+        if notify_enabled and config.get("notify_on_error") == "1":
+            notify.send_all(
+                config,
+                notify.Message(
+                    kind="error",
+                    title=f"CDT 换班门禁拦截 · 换班组：{name}",
+                    text=f"{reason}\n原当班 {keep_old.get('label')} 保持运行（0s 中断），异常机 {bad_new.get('label')} 已隔离 {QUARANTINE_DEFAULT_MINUTES} 分钟。",
+                    html=f"<b>CDT 换班门禁拦截</b> · {name}<br>{reason}<br>原当班 <b>{keep_old.get('label')}</b> 保持运行（0s 中断）",
+                ),
+            )
+        self._clear_awaiting(group_id)
+        return {
+            "group_id": group_id,
+            "slot": slot_key,
+            "duty": keep_old.get("label"),
+            "ready": True,
+            "rolled_back": True,
+            "reason": reason,
+        }
+
+    def _execute_hot_rollback(
+        self,
+        *,
+        group: dict[str, Any],
+        config: dict[str, str],
+        slot_key: str,
+        now_ts: float,
+        failed_new: dict[str, Any],
+        restore_old: dict[str, Any],
+        event_id: int,
+        reason: str,
+        quarantine_minutes: int,
+        keep_failed_running: bool,
+        notify_enabled: bool,
+    ) -> dict[str, Any]:
+        """排空期热回滚：1–3s 将 DNS 切回仍在运行的热旧机，隔离异常新机并锁定本班次防震荡。"""
+        group_id = int(group["id"])
+        name = str(group.get("name") or f"#{group_id}")
+        bad_id = int(failed_new["id"])
+        old_id = int(restore_old["id"])
+
+        # 解除旧机可能存在的探针软锁（官方未超限时安全解锁）
+        guard.clear_soft_hold_if_safe(restore_old, now_ts=now_ts)
+
+        # 若旧机尚未在跑（如冷回滚），立刻下发开机
+        old_running = str(restore_old.get("instance_status") or "") == "Running"
+        if not old_running:
+            try:
+                aliyun.start_instance(restore_old)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("回滚拉起旧机失败 server=%s: %s", old_id, exc)
+
+        # 立即强刷 DNS 回旧机（有公网 IP 立刻切回，无需等旧机冷启或停新机）
+        ddns_text = ""
+        if config.get("ddns_enabled") == "1" and str(restore_old.get("public_ip") or "").strip():
+            rep, _, _ = self._cutover_dns_zero_downtime(
+                group, restore_old, config, slot_key=slot_key, verify=True
+            )
+            ddns_text = rep.detail
+
+        self._quarantine_server(bad_id, quarantine_minutes, now_ts)
+        repo.set_flag(f"shift_rollback_lock:{group_id}:{slot_key}")
+        epoch = self._next_epoch(group_id)
+        cur_run = repo.get_run(group_id, slot_key) or {}
+        rb_count = int(cur_run.get("rollback_count") or 0) + 1
+
+        if not keep_failed_running and old_running:
+            try:
+                self._flush_calibration(bad_id)
+                stop_server_by_pref(failed_new, urgent=False, soft_graceful=True)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("回滚后停异常新机失败 server=%s: %s", bad_id, exc)
+
+        extra_rb: dict[str, Any] = (
+            {} if old_running else {"cutover_at": 0, "readiness_ok_at": 0}
+        )
+        with dbmod.transaction():
+            repo.upsert_run(
+                group_id,
+                slot_key,
+                phase=PHASE_ROLLED_BACK if old_running else PHASE_SWITCHING,
+                stage="" if old_running else "starting_duty",
+                duty_server_id=old_id,
+                prev_duty_id=bad_id,
+                draining_server_id=0,
+                drain_until=0,
+                prewarm_server_id=0,
+                epoch=epoch,
+                rollback_count=rb_count,
+                manual=1 if reason.startswith("manual") else int(cur_run.get("manual") or 0),
+                failover=0,
+                note=reason[:200],
+                **extra_rb,
+            )
+
+        summary_line = f"已回滚至 {restore_old.get('label')}（{'热回滚' if old_running else '正在开机恢复'}）"
+        if ddns_text:
+            summary_line += f" / DDNS：{ddns_text}"
+
+        if event_id:
+            repo.add_event_progress(event_id, f"触发回滚：{reason}")
+            repo.add_event_progress(event_id, summary_line)
+            repo.update_event(
+                event_id,
+                title=messages.ev("换班已自动回滚", messages.obj_group(name)),
+                detail=summary_line,
+                level="warning",
+                kind="rollback",
+            )
+            repo.finish_event(event_id, "done")
+        else:
+            event_id = repo.add_event(
+                "rollback",
+                messages.ev("换班已回滚", messages.obj_group(name)),
+                f"{summary_line}（{reason}）",
+                level="warning",
+                group_id=group_id,
+                server_id=old_id,
+                status="done",
+            )
+
+        if notify_enabled and config.get("notify_on_error") == "1":
+            results = notify.send_all(
+                config,
+                notify.Message(
+                    kind="error",
+                    title=f"CDT 换班回滚告警 · 换班组：{name}",
+                    text=f"原因：{reason}\n{summary_line}\n异常实例 {failed_new.get('label')} 已隔离 {quarantine_minutes} 分钟。",
+                    html=f"<b>CDT 换班回滚告警</b> · {name}<br>原因：{reason}<br>{summary_line}",
+                ),
+            )
+            notify.note_notify(event_id, results)
+
+        if old_running:
+            self._clear_awaiting(group_id)
+        else:
+            self._mark_awaiting(group_id, slot_key)
+            self._schedule_next_poll(group_id, 3.0, reset_step=True)
+        return {
+            "ok": True,
+            "group_id": group_id,
+            "slot": slot_key,
+            "restored_server_id": old_id,
+            "restored_label": restore_old.get("label") or "",
+            "failed_server_id": bad_id,
+            "hot_rollback": old_running,
+            "ddns": ddns_text,
+            "event_id": event_id,
+            "reason": reason,
+        }
+
+    def rollback_group(
+        self,
+        group_id: int,
+        *,
+        target_server_id: int | None = None,
+        quarantine_minutes: int = QUARANTINE_DEFAULT_MINUTES,
+        keep_failed_running: bool = False,
+        reason: str = "manual_rollback",
+    ) -> dict[str, Any]:
+        """原生原子一键回滚：在组锁内完成 DNS 回写 + 取消旧机停机/解锁拉起 + 隔离异常新机 + 防震荡锁。"""
+        if not self._lock.acquire(timeout=30):
+            raise ValueError("后台正在同步，请稍后再试")
+        group_locked = False
+        try:
+            group = repo.get_group(group_id)
+            if group is None:
+                raise ValueError("换班组不存在")
+            self._clear_awaiting(group_id)
+            if not self._group_lock(group_id, timeout=_GROUP_LOCK_TIMEOUT):
+                raise ValueError("该换班组正在后台同步，请稍后重试")
+            group_locked = True
+
+            config = repo.get_settings()
+            tz_name = config.get("timezone") or "Asia/Shanghai"
+            now = dt.datetime.now(_timezone(tz_name))
+            now_ts = now.timestamp()
+            group["_timezone"] = tz_name
+
+            members = active_members(group)
+            if len(members) < 2:
+                raise ValueError("组内启用的成员不足两台，无法回滚")
+
+            picked = actual_duty(group, now_ts)
+            if picked is None:
+                raise ValueError("无法确定当前当班成员")
+            current_member, shift_start = picked
+            slot_key = str(shift_start)
+            cur_id = int(current_member["server_id"])
+            run = repo.get_run(group_id, slot_key) or {}
+
+            # 确定回滚目标：显式指定 > draining_server_id > prev_duty_id > 另一位成员
+            want_id = int(target_server_id or 0)
+            if not want_id:
+                for cand in (
+                    int(run.get("draining_server_id") or 0),
+                    int(run.get("prev_duty_id") or 0),
+                    int(run.get("failover_from") or 0),
+                ):
+                    if cand and cand != cur_id:
+                        want_id = cand
+                        break
+            if not want_id:
+                other_m = next((m for m in members if int(m["server_id"]) != cur_id), None)
+                if other_m is not None:
+                    want_id = int(other_m["server_id"])
+            if not want_id or want_id == cur_id:
+                raise ValueError("找不到可回滚的备用成员")
+
+            cur_srv = repo.get_server(cur_id, decrypt_secret=True)
+            tgt_srv = repo.get_server(want_id, decrypt_secret=True)
+            if cur_srv is None or tgt_srv is None:
+                raise ValueError("目标或当前实例不存在")
+
+            # 实时刷新目标与当前状态（不查流量，保证秒级返回）
+            try:
+                guard.parallel_refresh([cur_srv, tgt_srv], with_traffic=False)
+            except Exception:  # noqa: BLE001
+                pass
+
+            # 清理可能残留的旧运行中事件
+            running_eid = int(run.get("event_id") or 0)
+            ev = repo.get_event(running_eid) if running_eid else None
+            use_eid = running_eid if (ev and str(ev.get("status") or "") == "running") else 0
+
+            res = self._execute_hot_rollback(
+                group=group,
+                config=config,
+                slot_key=slot_key,
+                now_ts=now_ts,
+                failed_new=cur_srv,
+                restore_old=tgt_srv,
+                event_id=use_eid,
+                reason=str(reason or "manual_rollback"),
+                quarantine_minutes=max(0, min(1440, int(quarantine_minutes))),
+                keep_failed_running=bool(keep_failed_running),
+                notify_enabled=True,
+            )
+            return res
+        finally:
+            if group_locked:
+                self._group_unlock(group_id)
+            self._lock.release()
 
     # -- 熔断 -------------------------------------------------------------
     def _handle_breaker(
@@ -2285,15 +3774,15 @@ class Engine:
             self._lock.release()
 
     # -- 手动操作 ---------------------------------------------------------
-    def manual_switch(self, group_id: int) -> dict[str, Any]:
-        """立即跳到下一台当班。
+    def manual_switch(
+        self, group_id: int, *, target_server_id: int | None = None
+    ) -> dict[str, Any]:
+        """立即跳到下一台（或指定目标）当班。
 
-        一天一轮的 hours 模式：把轮换起点 anchor_at 平移到下一班的开头。
+        一天一轮的 hours 模式：把轮换起点 anchor_at 平移到目标班次的开头。
         按真实时钟决定当班的模式（固定时刻表、一月一轮）：anchor 不起作用，
         改走 shift_runs 的 manual/duty_server_id 覆盖 —— reconcile_group 会沿用
-        这个手动指定，把下一台拉起来、停掉原当班，走完整流程后发报告。
-
-        两种模式都只开一条「手动换班」事件，后续进度全部追加到这条上。
+        这个手动指定，走完整流程后发报告。
         """
         # 和后台调度抢同一把锁：否则两边会同时给同一批实例下指令
         if not self._lock.acquire(timeout=30):
@@ -2319,28 +3808,44 @@ class Engine:
 
             if is_month_cycle(group) or _is_timetable_group(group):
                 return self._finish_manual(
-                    self._manual_switch_timetable(group, config, now, now_ts)
+                    self._manual_switch_timetable(
+                        group, config, now, now_ts, target_server_id=target_server_id
+                    )
                 )
 
-            # 「当前谁当班」必须走 actual_duty：本班次可能已经故障转移过、
-            # 也被手动切过，那时 run.duty_server_id 才是真相。以前这里按偏移量
-            # 从时钟推当前成员，一旦发生过转移，「下一台」算出来的正是那个已经被
-            # 覆盖上去的当班机 —— 用户点「立即换班」看着按钮转了一圈，机器没变。
             picked_now = actual_duty(group, now_ts)
             current_member = picked_now[0] if picked_now else members[0]
 
             size = len(members)
-            current_index = next(
-                (
-                    index
-                    for index, member in enumerate(members)
-                    if int(member["server_id"]) == int(current_member["server_id"])
-                ),
-                -1,
-            )
-            # current_index = -1（实际当班不在启用成员里：被移出组或已停用）时，
-            # next_index 落回 0，从队首重新开始，不会取到不存在的下一个。
-            next_index = (current_index + 1) % size
+            if target_server_id:
+                next_index = next(
+                    (
+                        idx
+                        for idx, member in enumerate(members)
+                        if int(member["server_id"]) == int(target_server_id)
+                    ),
+                    -1,
+                )
+                if next_index < 0:
+                    raise ValueError("指定的目标实例不在该换班组启用成员中")
+            else:
+                current_index = next(
+                    (
+                        index
+                        for index, member in enumerate(members)
+                        if int(member["server_id"]) == int(current_member["server_id"])
+                    ),
+                    -1,
+                )
+                next_index = (current_index + 1) % size
+
+            # 手动切向目标机时：安全清除探针预停机软锁与隔离锁（若官方 CDT 未超限）
+            tgt_id = int(members[next_index]["server_id"])
+            tgt_srv = repo.get_server(tgt_id)
+            if tgt_srv is not None:
+                guard.clear_soft_hold_if_safe(tgt_srv, now_ts=now_ts)
+            self._clear_quarantine(tgt_id)
+
             # 「下一台」在一个周期里的累计起点；把 anchor 挪到 now - 该起点，
             # 此刻就正好落在下一班的开头。
             cum_before_next = sum(float(m["hours"]) for m in members[:next_index]) * 3600
@@ -2353,19 +3858,17 @@ class Engine:
             picked = duty_at(fresh, now_ts)
             if picked is not None:
                 slot_key = str(picked[1])
-                # manual 与 failover 分开记：手动切的班次不该被当成故障转移。
-                # duty_server_id 必须显式写成目标机：anchor 精确到秒，新 slot 的键
-                # 有可能和旧 slot 同值（同一秒内连点、或 elapsed 正好落在整秒），
-                # 那一行上还留着上一次的当班，而 actual_duty 见到 manual=1 就直接
-                # 采信 duty_server_id —— 于是「点了换班，当班没动」。
                 repo.upsert_run(
                     group_id,
                     slot_key,
                     manual=1,
                     failover=0,
                     duty_server_id=int(picked[0]["server_id"]),
-                    # 这次切换从此刻开始计时：换班超时按它算，起不来超过阈值
-                    # 才会如实报「换班异常」，不会被当成已经等了一整天。
+                    prev_duty_id=int(current_member["server_id"]),
+                    draining_server_id=0,
+                    drain_until=0,
+                    readiness_ok_at=0,
+                    cutover_at=0,
                     started_at=int(now_ts),
                 )
                 self._manual_event(
@@ -2378,12 +3881,8 @@ class Engine:
             self._lock.release()
 
     def _finish_manual(self, result: dict[str, Any]) -> dict[str, Any]:
-        """手动换班还没走完（多在等开机 / 等原当班停稳）时不用额外做什么。
-
-        reconcile_group 已经在「下发开机/停机」那一刻登记了加速窗口，换班加速
-        线程会在 10 秒内接着读状态、推进下一步。这里保持函数是为了不惊动调用点，
-        也留个说明：不要再改成压缩全局对账间隔，那会让巡检参数失效。
-        """
+        """手动换班还没走完（多在等开机 / 等排空 / 等原当班停稳）时立刻唤醒加速线程。"""
+        self._wake_shift()
         return result
 
     def _manual_event(
@@ -2444,42 +3943,52 @@ class Engine:
         config: dict[str, str],
         now: dt.datetime,
         now_ts: float,
+        *,
+        target_server_id: int | None = None,
     ) -> dict[str, Any]:
         """按真实时钟决定当班的模式（固定时刻表 / 一月一轮）下的手动换班：
-        把「下一台」写进本班次 run 的 duty_server_id，
-        借 reconcile_group 的 manual 分支完成切换（开下一台 → 停原当班 → DDNS → 发报告）。"""
+        把目标机写进本班次 run 的 duty_server_id，借 reconcile_group 的 manual 分支完成切换。"""
         group_id = int(group["id"])
         members = active_members(group)
-        # 当前实际当班以运行记录为准（本班次可能已经被手动切过 / 故障转移过）。
-        # 只按时钟推「下一台」会永远算出同一台 —— 用户第二次点按钮时，时钟还是那个
-        # 成员，算出来的「下一台」还是同一台，于是怎么点都换不回来。
         picked = actual_duty(group, now_ts)
         if picked is None:
             raise ValueError("组内启用的成员不足两台")
         current_member, shift_start = picked
         slot_key = str(shift_start)
 
-        # 按 position 顺序取当前当班的下一台（循环到队首）
-        current_index = next(
-            (i for i, m in enumerate(members) if int(m["server_id"]) == int(current_member["server_id"])),
-            -1,
-        )
-        next_member = members[(current_index + 1) % len(members)] if current_index >= 0 else members[0]
+        if target_server_id:
+            next_member = next(
+                (m for m in members if int(m["server_id"]) == int(target_server_id)),
+                None,
+            )
+            if next_member is None:
+                raise ValueError("指定的目标实例不在该换班组启用成员中")
+        else:
+            current_index = next(
+                (i for i, m in enumerate(members) if int(m["server_id"]) == int(current_member["server_id"])),
+                -1,
+            )
+            next_member = members[(current_index + 1) % len(members)] if current_index >= 0 else members[0]
 
-        # 上一轮手动换班还没走完就又点了一次：旧事件不能就这么挂着。
-        # run.event_id 马上会被下面的 _manual_event 覆盖，界面上那条事件就永远
-        # 停在「进行中」转圈，看着像系统卡死。这件事统一在 _manual_event 里处理。
+        tgt_id = int(next_member["server_id"])
+        tgt_srv = repo.get_server(tgt_id)
+        if tgt_srv is not None:
+            guard.clear_soft_hold_if_safe(tgt_srv, now_ts=now_ts)
+        self._clear_quarantine(tgt_id)
 
         repo.upsert_run(
             group_id,
             slot_key,
             phase=PHASE_SWITCHING,
             stage="",
-            duty_server_id=int(next_member["server_id"]),
+            duty_server_id=tgt_id,
+            prev_duty_id=int(current_member["server_id"]),
+            draining_server_id=0,
+            drain_until=0,
+            readiness_ok_at=0,
+            cutover_at=0,
             failover=0,
             manual=1,
-            # 同上：时刻表模式的 slot 起点可能是几小时前，必须从这次手切重新计时，
-            # 否则第一次对账就会被判成「已经等了 5 小时」。
             started_at=int(now_ts),
         )
         # 只开一条事件，后面启动 / 停机 / DDNS / 结算全部追加到它上面

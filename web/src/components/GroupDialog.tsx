@@ -200,6 +200,21 @@ export default function GroupDialog({
   const [enabled, setEnabled] = useState(group?.enabled ?? true)
   const [failover, setFailover] = useState(group?.failover_enabled ?? true)
   const [mode, setMode] = useState<ScheduleMode>(initialMode)
+  // 新建组默认开启无损换班；老组保留原模式（可一键开启灰度体验）
+  const [zeroDowntime, setZeroDowntime] = useState<boolean>(
+    editing ? group?.pipeline_mode === 'zero_downtime' : true,
+  )
+  const [prewarmSec, setPrewarmSec] = useState<number>(group?.prewarm_sec ?? 180)
+  const [drainSec, setDrainSec] = useState<number>(group?.drain_sec ?? 120)
+  const [probeType, setProbeType] = useState<'none' | 'tcp' | 'tls' | 'http' | 'https'>(
+    group?.health_check?.type ?? 'none',
+  )
+  const [probePort, setProbePort] = useState<number>(group?.health_check?.port || 443)
+  const [probePath, setProbePath] = useState<string>(group?.health_check?.path || '/healthz')
+  const [probeInsecure, setProbeInsecure] = useState<boolean>(
+    Boolean(group?.health_check?.insecure),
+  )
+  const [canaryDomain, setCanaryDomain] = useState<string>(group?.canary_domain ?? '')
 
   // 按时长轮换的切班基准：now = 立即从当前时间起算 / align = 对齐每日固定 24h 整点（如 00:00）
   const [anchorMode, setAnchorMode] = useState<'keep' | 'now' | 'align'>(
@@ -513,12 +528,28 @@ export default function GroupDialog({
     }
 
     const cycle = mode === 'month' ? 'month' : 'day'
+    const healthCheck =
+      probeType === 'none'
+        ? { type: 'none', port: 0 }
+        : {
+            type: probeType,
+            port: Math.max(1, Math.min(65535, Math.round(probePort || 443))),
+            path: probePath.trim() || '/',
+            consecutive: 3,
+            timeout: 3,
+            insecure: probeInsecure,
+          }
     const payload: Record<string, unknown> = {
       id: group?.id ?? 0,
       name,
       enabled,
       failover_enabled: failover,
       cycle,
+      pipeline_mode: zeroDowntime ? 'zero_downtime' : 'legacy',
+      prewarm_sec: Math.max(0, Math.min(600, Math.round(prewarmSec || 0))),
+      drain_sec: Math.max(0, Math.min(600, Math.round(drainSec || 0))),
+      health_check: healthCheck,
+      canary_domain: canaryDomain.trim(),
       ddns_record: record,
       members: rows.map((row, index) => ({
         server_id: row.server_id,
@@ -1001,6 +1032,116 @@ export default function GroupDialog({
           checked={failover}
           onChange={setFailover}
         />
+        <Switch
+          label="无损换班（提前预热 + 端口探活 + 延迟停旧机）"
+          hint="先预热新机并通过就绪门禁 → 先切域名解析 → 旧机排空连接（前 60 秒异常自动热回滚）→ 优雅软停旧机。"
+          checked={zeroDowntime}
+          onChange={setZeroDowntime}
+        />
+        {zeroDowntime && (
+          <div
+            style={{
+              marginTop: 10,
+              padding: '12px 14px',
+              borderRadius: 'var(--r-md, 10px)',
+              background: 'var(--surface-2, rgba(127,127,127,0.06))',
+              border: '1px solid var(--line)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div className="field" style={{ margin: 0 }}>
+                <label htmlFor="zdt-prewarm">提前预热（秒）</label>
+                <input
+                  id="zdt-prewarm"
+                  className="input tnum"
+                  type="number"
+                  min={0}
+                  max={600}
+                  value={prewarmSec}
+                  onChange={(e) => setPrewarmSec(Number(e.target.value))}
+                />
+              </div>
+              <div className="field" style={{ margin: 0 }}>
+                <label htmlFor="zdt-drain">旧机排空等待（秒）</label>
+                <input
+                  id="zdt-drain"
+                  className="input tnum"
+                  type="number"
+                  min={0}
+                  max={600}
+                  value={drainSec}
+                  onChange={(e) => setDrainSec(Number(e.target.value))}
+                />
+              </div>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: probeType === 'none' ? '1fr' : '1fr 110px', gap: 10 }}>
+              <div className="field" style={{ margin: 0 }}>
+                <label htmlFor="zdt-probe">业务就绪探活（代理推荐 TCP 端口）</label>
+                <select
+                  id="zdt-probe"
+                  className="select"
+                  value={probeType}
+                  onChange={(e) =>
+                    setProbeType(e.target.value as 'none' | 'tcp' | 'tls' | 'http' | 'https')
+                  }
+                >
+                  <option value="none">不探测端口（仅确认开机与公网 IP）</option>
+                  <option value="tcp">TCP 端口建连（Reality / VLESS / Trojan / sing-box）</option>
+                  <option value="tls">TLS 握手校验（带 SNI）</option>
+                  <option value="https">HTTPS 状态码校验</option>
+                  <option value="http">HTTP 状态码校验</option>
+                </select>
+              </div>
+              {probeType !== 'none' && (
+                <div className="field" style={{ margin: 0 }}>
+                  <label htmlFor="zdt-port">端口</label>
+                  <input
+                    id="zdt-port"
+                    className="input tnum"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={probePort}
+                    onChange={(e) => setProbePort(Number(e.target.value))}
+                  />
+                </div>
+              )}
+            </div>
+            {(probeType === 'http' || probeType === 'https') && (
+              <div className="field" style={{ margin: 0 }}>
+                <label htmlFor="zdt-path">健康检查路径</label>
+                <input
+                  id="zdt-path"
+                  className="input"
+                  value={probePath}
+                  placeholder="/healthz"
+                  onChange={(e) => setProbePath(e.target.value)}
+                />
+              </div>
+            )}
+            {(probeType === 'tls' || probeType === 'https') && (
+              <Switch
+                label="忽略自签名证书校验"
+                checked={probeInsecure}
+                onChange={setProbeInsecure}
+              />
+            )}
+            <details style={{ fontSize: 12, color: 'var(--muted)' }}>
+              <summary style={{ cursor: 'pointer', userSelect: 'none' }}>灰度影子域名（可选）</summary>
+              <div className="field" style={{ marginTop: 8, marginBottom: 0 }}>
+                <input
+                  className="input"
+                  value={canaryDomain}
+                  placeholder="留空切主域名；填写已登记域名可先灰度验证"
+                  onChange={(e) => setCanaryDomain(e.target.value)}
+                />
+              </div>
+            </details>
+          </div>
+        )}
       </div>
 
       {error && (

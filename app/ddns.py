@@ -20,10 +20,39 @@ from dataclasses import dataclass
 from typing import Any
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from . import settings
 
 log = logging.getLogger("cdt-guard.ddns")
+
+# 复用 Cloudflare HTTPS 连接池，消除每次换班冷 TLS 握手耗时；
+# 同时检测单测是否 monkeypatch 了 requests.get/post/put，兼容所有离线单测桩。
+_ORIG_GET = requests.get
+_ORIG_POST = requests.post
+_ORIG_PUT = requests.put
+_CF_SESSION = requests.Session()
+_CF_ADAPTER = HTTPAdapter(pool_connections=8, pool_maxsize=16)
+_CF_SESSION.mount("https://", _CF_ADAPTER)
+_CF_SESSION.mount("http://", _CF_ADAPTER)
+
+
+def _http_get(url: str, **kwargs: Any) -> requests.Response:
+    if requests.get is not _ORIG_GET:
+        return requests.get(url, **kwargs)
+    return _CF_SESSION.get(url, **kwargs)
+
+
+def _http_post(url: str, **kwargs: Any) -> requests.Response:
+    if requests.post is not _ORIG_POST:
+        return requests.post(url, **kwargs)
+    return _CF_SESSION.post(url, **kwargs)
+
+
+def _http_put(url: str, **kwargs: Any) -> requests.Response:
+    if requests.put is not _ORIG_PUT:
+        return requests.put(url, **kwargs)
+    return _CF_SESSION.put(url, **kwargs)
 
 API = "https://api.cloudflare.com/client/v4"
 ALIDNS_DOMAIN = "alidns.aliyuncs.com"
@@ -78,6 +107,10 @@ class DDNSResult:
     # 更新前记录里的值：事件详情要写「旧 → 新」，通知里也能看出改了什么。
     # verify=True 时取自 Cloudflare 的实时内容；其余情况取本地缓存的上次 IP。
     previous: str = ""
+    # 本次实际生效的 TTL 秒数（CF 橙云边缘收敛按 10s 估算；Alidns 免费版强制降级为 600s）
+    effective_ttl: int = 60
+    # True 表示期望 TTL 被解析商强行拉大（如 Alidns 免费版 60s -> 600s）
+    ttl_clamped: bool = False
 
     def __str__(self) -> str:  # 直接塞进通知文案
         return self.status
@@ -279,7 +312,7 @@ def _resolve_zone_id(headers: dict[str, str], config: dict[str, str], record: st
                 return hit[1]
 
     for root in candidates:
-        response = requests.get(
+        response = _http_get(
             f"{API}/zones",
             headers=headers,
             params={"name": root, "status": "active"},
@@ -301,7 +334,7 @@ def _find_record(
 ) -> tuple[str, str] | None:
     """查询记录，返回 (记录 ID, 当前指向的 IP)。"""
     rtype = normalize_record_type(record_type)
-    response = requests.get(
+    response = _http_get(
         f"{API}/zones/{zone_id}/dns_records",
         headers=headers,
         params={"name": record, "type": rtype},
@@ -328,7 +361,7 @@ def _create_cf_record(
 ) -> tuple[bool, str, str]:
     """在 Cloudflare 自动新建缺失的 DNS 记录，返回 (成功, record_id, 错误信息)。"""
     rtype = normalize_record_type(record_type)
-    response = requests.post(
+    response = _http_post(
         f"{API}/zones/{zone_id}/dns_records",
         headers=headers,
         json={
@@ -411,6 +444,8 @@ def _sync_aliyun(
             found = _alidns_find(config, name, rtype)
             if not found:
                 if auto_create:
+                    used_ttl = ttl
+                    ttl_clamped = False
                     try:
                         _alidns_call(
                             config,
@@ -436,10 +471,26 @@ def _sync_aliyun(
                                     "TTL": "600",
                                 },
                             )
+                            used_ttl = 600
+                            ttl_clamped = True
+                            log.warning(
+                                "Alidns 免费版拒绝 TTL=%ss，已强制降级为 600s（%s），换班排空需同步延长",
+                                ttl,
+                                name,
+                            )
                         else:
                             raise
                     log.info("Alidns 自动创建 %s 记录成功 %s -> %s", rtype, name, ip)
-                    return DDNSResult(STATUS_SYNCED, f"{name} → {ip}", changed=True, ip=ip, previous="")
+                    detail = f"{name} → {ip}" + ("（TTL 已降级为 600s）" if ttl_clamped else "")
+                    return DDNSResult(
+                        STATUS_SYNCED,
+                        detail,
+                        changed=True,
+                        ip=ip,
+                        previous="",
+                        effective_ttl=used_ttl,
+                        ttl_clamped=ttl_clamped,
+                    )
                 last_error = "记录不存在或查询失败"
                 if attempt < 3:
                     time.sleep(1)
@@ -448,8 +499,12 @@ def _sync_aliyun(
             record_id, current, _, real_rr = found
             if verify and not force and current == ip:
                 log.info("Alidns 已是最新 %s -> %s，跳过更新", name, ip)
-                return DDNSResult(STATUS_UNCHANGED, "IP 未变化", ip=ip, previous=current)
+                return DDNSResult(
+                    STATUS_UNCHANGED, "IP 未变化", ip=ip, previous=current, effective_ttl=max(ttl, 600)
+                )
 
+            used_ttl = ttl
+            ttl_clamped = False
             try:
                 _alidns_call(
                     config,
@@ -463,7 +518,7 @@ def _sync_aliyun(
                     },
                 )
             except Exception as exc:  # noqa: BLE001
-                # 阿里云免费版 DNS 最小 TTL 通常为 600 秒：自动兜底重试一次
+                # 阿里云免费版 DNS 最小 TTL 通常为 600 秒：自动兜底重试一次并显式标记 ttl_clamped
                 if "ttl" in str(exc).lower() and ttl < 600:
                     _alidns_call(
                         config,
@@ -476,12 +531,30 @@ def _sync_aliyun(
                             "TTL": "600",
                         },
                     )
+                    used_ttl = 600
+                    ttl_clamped = True
+                    log.warning(
+                        "Alidns 免费版拒绝 TTL=%ss，已强制降级为 600s（%s），建议改用 Cloudflare 支持 60s TTL",
+                        ttl,
+                        name,
+                    )
                 elif "DomainRecordDuplicate" in str(exc):
-                    return DDNSResult(STATUS_UNCHANGED, "IP 未变化", ip=ip, previous=current)
+                    return DDNSResult(
+                        STATUS_UNCHANGED, "IP 未变化", ip=ip, previous=current, effective_ttl=max(ttl, 600)
+                    )
                 else:
                     raise
             log.info("Alidns 更新成功 %s (%s) -> %s", name, rtype, ip)
-            return DDNSResult(STATUS_SYNCED, f"{name} → {ip}", changed=True, ip=ip, previous=current)
+            detail = f"{name} → {ip}" + ("（TTL 已降级为 600s）" if ttl_clamped else "")
+            return DDNSResult(
+                STATUS_SYNCED,
+                detail,
+                changed=True,
+                ip=ip,
+                previous=current,
+                effective_ttl=used_ttl,
+                ttl_clamped=ttl_clamped,
+            )
         except ValueError as exc:
             return DDNSResult(STATUS_ERROR, str(exc), ip=ip)
         except Exception as exc:  # noqa: BLE001
@@ -558,6 +631,7 @@ def sync(
     rec_cache_key = (sig, zone_id, rtype, name.lower())
     ttl = int(config.get("ddns_ttl") or 60)
     proxied = config.get("ddns_proxied") == "1"
+    eff_ttl = 10 if proxied else (300 if ttl <= 1 else ttl)
     auto_create = config.get("ddns_auto_create") == "1"
 
     last_error = ""
@@ -592,6 +666,7 @@ def sync(
                                 changed=True,
                                 ip=ip,
                                 previous="",
+                                effective_ttl=eff_ttl,
                             )
                         last_error = err_msg
                         if attempt < attempts:
@@ -608,10 +683,10 @@ def sync(
             if verify and not force and current == ip:
                 log.info("DDNS 已是最新 %s -> %s，跳过更新", name, ip)
                 return DDNSResult(
-                    STATUS_UNCHANGED, "IP 未变化", ip=ip, previous=current
+                    STATUS_UNCHANGED, "IP 未变化", ip=ip, previous=current, effective_ttl=eff_ttl
                 )
 
-            response = requests.put(
+            response = _http_put(
                 f"{API}/zones/{zone_id}/dns_records/{record_id}",
                 headers=headers,
                 json={
@@ -632,6 +707,7 @@ def sync(
                     changed=True,
                     ip=ip,
                     previous=current,
+                    effective_ttl=eff_ttl,
                 )
             if response.status_code == 404 and used_cached_id:
                 # 缓存的 record_id 已失效，立即淘汰并重试
