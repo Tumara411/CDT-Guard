@@ -1225,6 +1225,7 @@ def register(app: FastAPI) -> None:
     @app.post("/api/v1/groups")
     def save_group(request: Request, payload: dict[str, Any], user: str = Depends(require_admin)):  # noqa: ANN202, ARG001
         require_csrf(request)
+        group_id = int(payload.get("id") or 0)
         # 一月一轮按天排，没有小时边界，时刻表校验（盖满一天）不适用
         if str(payload.get("cycle") or "day") != "month":
             _validate_group_timetable(payload)
@@ -1232,8 +1233,17 @@ def register(app: FastAPI) -> None:
             if anchor_time:
                 config = repo.get_settings()
                 tz_name = config.get("timezone") or "Asia/Shanghai"
-                payload = {**payload, "anchor_at": _resolve_anchor_time(anchor_time, tz_name)}
-        group_id = int(payload.get("id") or 0)
+                keep_old = False
+                if group_id > 0:
+                    existing = repo.get_group(group_id)
+                    old_anchor = int((existing or {}).get("anchor_at") or 0)
+                    if old_anchor > 0:
+                        old_hhmm = dt.datetime.fromtimestamp(old_anchor, _timezone(tz_name)).strftime("%H:%M")
+                        if anchor_time == old_hhmm:
+                            payload = {**payload, "anchor_at": old_anchor}
+                            keep_old = True
+                if not keep_old:
+                    payload = {**payload, "anchor_at": _resolve_anchor_time(anchor_time, tz_name)}
         member_ids = [
             int(item.get("server_id") or 0)
             for item in payload.get("members") or []

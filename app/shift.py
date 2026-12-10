@@ -841,9 +841,13 @@ class Engine:
             need_cutover = False
             if picked is not None:
                 slot_key = str(picked[1])
+                want_duty_id = int(picked[0]["server_id"])
                 run = repo.get_run(gid, slot_key) or {}
                 phase = str(run.get("phase") or "")
-                if phase in ("", PHASE_PENDING, PHASE_PREWARMING, PHASE_SWITCHING, PHASE_DRAINING):
+                run_duty_id = int(run.get("duty_server_id") or 0)
+                if phase in ("", PHASE_PENDING, PHASE_PREWARMING, PHASE_SWITCHING, PHASE_DRAINING) or (
+                    run_duty_id > 0 and run_duty_id != want_duty_id
+                ):
                     need_cutover = True
             if need_cutover:
                 with self._await_guard:
@@ -1574,7 +1578,10 @@ class Engine:
         # 3) 保证当班运行 —— 只做「启动当班」，不碰非当班。
         #    整个换班过程（启动当班 → 停非当班 → DDNS）都记在同一条事件里：
         #    以前每一步都单开一条事件，界面上一轮换班会冒出三条互不相干的记录。
-        previously_settled = run.get("phase") in _SETTLED_LIKE_PHASES
+        previously_settled = (
+            run.get("phase") in _SETTLED_LIKE_PHASES
+            and int(run.get("duty_server_id") or 0) in (0, int(duty["id"]))
+        )
         # 已经结算过的班次被打回 switching、又重新就绪时，本班次的换班事件早就
         # 收尾了。此时若按「没结算过」处理，就会新建一条「换班进行中」并在两秒后
         # 改成「换班完成」—— 事件里一条开关机步骤都没有，因为机器本来就都在位。

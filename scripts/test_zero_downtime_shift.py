@@ -902,6 +902,79 @@ class TestZeroDowntimeShift(ZeroDowntimeBase):
             probe._assist_stopped_at.clear()
             probe._state["nodes"] = []
 
+    def test_8_edit_preserves_multiday_anchor_and_alarm_detects_duty_mismatch(self) -> None:
+        """v1.1.1 回归：编辑多天轮班组不重算未改的 anchor_time；同 slot_key 撞车时闹钟立即切流。"""
+        repo.set_settings(
+            {
+                "initialized": "1",
+                "admin_username": "admin",
+                "admin_password": security.hash_password("SuperSecret123!"),
+            }
+        )
+        s1 = self._add_server("HK-1", "i-hk-1", status="Stopped", ip="47.243.1.1", traffic=10.0)
+        s2 = self._add_server("HK-2", "i-hk-2", status="Running", ip="47.243.2.2", traffic=15.0)
+        tz = owners._timezone("Asia/Shanghai")
+        now_dt = dt.datetime.now(tz).replace(second=0, microsecond=0)
+        # 48h 双机轮换（每台 24h），锚点在昨天同一时间 -> 当前理论当班应为第 2 台 HK-2
+        yesterday_anchor = int((now_dt - dt.timedelta(hours=30)).timestamp())
+        anchor_hhmm = dt.datetime.fromtimestamp(yesterday_anchor, tz).strftime("%H:%M")
+        gid = self._add_zdt_group(
+            s1, s2, anchor_at=yesterday_anchor, hours_each=24.0, prewarm_sec=180, drain_sec=60
+        )
+
+        client = TestClient(app_main.app)
+        login_r = client.post("/api/v1/auth/login", json={"username": "admin", "password": "SuperSecret123!"})
+        self.assertEqual(login_r.status_code, 200)
+        headers = {"X-CDT-CSRF": client.cookies.get(settings.CSRF_COOKIE, "")}
+
+        # 编辑保存组（传入未修改的 anchor_time），48h 周期的 anchor_at 绝不能被重算到今天导致翻转当班
+        save_r = client.post(
+            "/api/v1/groups",
+            headers=headers,
+            json={
+                "id": gid,
+                "name": "香港代理双机",
+                "enabled": True,
+                "failover_enabled": True,
+                "cycle": "day",
+                "anchor_time": anchor_hhmm,
+                "pipeline_mode": "zero_downtime",
+                "prewarm_sec": 180,
+                "drain_sec": 60,
+                "health_check": {"type": "none"},
+                "members": [
+                    {"server_id": s1, "hours": 24, "enabled": True},
+                    {"server_id": s2, "hours": 24, "enabled": True},
+                ],
+            },
+        )
+        self.assertEqual(save_r.status_code, 200, save_r.text)
+        saved_group = repo.get_group(gid)
+        assert saved_group is not None
+        self.assertEqual(int(saved_group["anchor_at"]), yesterday_anchor)
+        picked_now = owners.duty_at(saved_group, time.time())
+        assert picked_now is not None
+        self.assertEqual(int(picked_now[0]["server_id"]), s2)
+
+        # 场景 B：若同 slot_key 下残留了旧当班(s1)的 settled 记录，而现在应由 s2 当班，
+        # tick_shift_alarms 必须立刻识别 duty_server_id 不一致并推进切流，不能傻等 5 分钟巡检。
+        self.mock.ecs["i-hk-2"]["status"] = "Stopped"
+        self.mock.ecs["i-hk-1"]["status"] = "Running"
+        repo.update_server_runtime(s2, status="Stopped", public_ip="")
+        repo.update_server_runtime(s1, status="Running", public_ip="47.243.1.1")
+        slot_key = str(picked_now[1])
+        repo.upsert_run(
+            gid,
+            slot_key,
+            phase=shift.PHASE_SETTLED,
+            duty_server_id=s1,
+            standby_server_ids=str(s2),
+        )
+        self.mock.actions.clear()
+        shift.engine.tick_shift_alarms(now_ts=time.time())
+        self.assertEqual(self.mock.ecs["i-hk-2"]["status"], "Running")
+        self.assertTrue(any(a == ("start", "i-hk-2") for a in self.mock.actions))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
