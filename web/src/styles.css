@@ -5535,22 +5535,29 @@ input[type='number']::-webkit-inner-spin-button {
   flex-direction: column;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+  cursor: pointer;
 }
 
 .th-daily-val {
   font-size: 10.5px;
+  line-height: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  white-space: nowrap;
   color: var(--muted);
 }
 
 .th-daily-bar-track {
   width: 100%;
   max-width: 28px;
-  height: 52px;
+  height: 56px;
   border-radius: 5px;
-  background: var(--line);
+  background: color-mix(in srgb, var(--line) 72%, transparent);
   display: flex;
   align-items: flex-end;
   overflow: hidden;
+  transition: background var(--t-fast) var(--ease);
 }
 
 .th-daily-bar-fill {
@@ -5563,7 +5570,12 @@ input[type='number']::-webkit-inner-spin-button {
 
 .th-daily-day {
   font-size: 10.5px;
+  line-height: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  white-space: nowrap;
   color: var(--muted-soft);
+  transition: color var(--t-fast) var(--ease);
 }
 
 @media (max-width: 700px) {
@@ -6119,14 +6131,38 @@ input[type='number']::-webkit-inner-spin-button {
   fill: var(--accent);
 }
 
-.th-daily-day {
-  white-space: nowrap;
-}
-
 .th-bd-grid {
   display: grid;
   gap: 6px;
   align-items: end;
+}
+
+.th-bd-grid.is-compact {
+  gap: 5px;
+}
+
+.th-bd-grid.is-compact .th-daily-bar-track {
+  max-width: 20px;
+  height: 60px;
+  border-radius: 4px;
+}
+
+.th-bd-grid.is-dense {
+  gap: 4px;
+}
+
+.th-bd-grid.is-dense .th-daily-bar-track {
+  max-width: 12px;
+  height: 64px;
+  border-radius: 3px;
+}
+
+.th-bd-grid.is-dense .th-daily-bar-fill {
+  border-radius: 2.5px 2.5px 0 0;
+}
+
+.drawer-panel.is-wide .th-bd-grid.is-dense .th-daily-bar-track {
+  max-width: 15px;
 }
 
 .th-bd-grid.mode-monthly {
@@ -6150,8 +6186,20 @@ input[type='number']::-webkit-inner-spin-button {
   font-weight: 600;
 }
 
+.th-daily-col.is-hover .th-daily-bar-track {
+  background: var(--line-strong);
+}
+
 .th-daily-col.is-hover .th-daily-bar-fill {
   opacity: 1;
+}
+
+.th-daily-col.is-hover .th-daily-day {
+  color: var(--ink);
+}
+
+.th-daily-col.is-peak.is-hover .th-daily-day {
+  color: var(--accent);
 }
 
 /* -------------------------------------------------------------- 账号与安全 / 运维与备份排版 */
@@ -6363,6 +6411,45 @@ input[type='number']::-webkit-inner-spin-button {
 
   .th-cal-grid > .th-cal-item:last-child {
     grid-column: 1 / -1;
+  }
+
+  .th-bd-grid {
+    gap: 4px;
+  }
+
+  .th-bd-grid .th-daily-val {
+    font-size: 9.5px;
+  }
+
+  .th-bd-grid.is-compact {
+    gap: 3px;
+  }
+
+  .th-bd-grid.is-compact .th-daily-bar-track {
+    max-width: 16px;
+    height: 56px;
+  }
+
+  .th-bd-grid.is-dense {
+    gap: 2px;
+  }
+
+  .th-bd-grid.is-dense .th-daily-bar-track {
+    max-width: 100%;
+    height: 60px;
+    border-radius: 2.5px;
+  }
+
+  .th-bd-grid.is-dense .th-daily-day {
+    font-size: 10px;
+  }
+
+  .th-bd-grid.is-dense .th-daily-col:first-child .th-daily-day {
+    align-self: flex-start;
+  }
+
+  .th-bd-grid.is-dense .th-daily-col:last-child .th-daily-day {
+    align-self: flex-end;
   }
 }
 

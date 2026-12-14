@@ -104,6 +104,56 @@ function readDrawerWide(): boolean {
   }
 }
 
+function formatBreakdownLabel(
+  label: string,
+  range: RangeKey,
+  mode: string,
+  count: number,
+): string {
+  if (range === 'month' && mode === 'daily' && count >= 8 && label.includes('-')) {
+    return `${Number(label.split('-')[1])}日`
+  }
+  return label
+}
+
+function selectBreakdownLabelIndices(
+  items: { label: string }[],
+  range: RangeKey,
+  mode: string,
+): Set<number> {
+  const n = items.length
+  const visible = new Set<number>()
+  if (n === 0) return visible
+  if (n <= 12) {
+    for (let i = 0; i < n; i++) visible.add(i)
+    return visible
+  }
+
+  visible.add(0)
+  visible.add(n - 1)
+
+  if (range === 'month' && mode === 'daily') {
+    for (let i = 1; i < n - 1; i++) {
+      const lbl = items[i].label
+      const dayNum = lbl.includes('-') ? Number(lbl.split('-')[1]) : i + 1
+      if (dayNum % 5 === 0 && i >= 3 && n - 1 - i >= 3) {
+        visible.add(i)
+      }
+    }
+    return visible
+  }
+
+  const targetTicks = 6
+  const step = Math.max(2, Math.ceil((n - 1) / (targetTicks - 1)))
+  const minGap = Math.max(3, Math.floor(step * 0.65))
+  for (let i = step; i < n - 1; i += step) {
+    if (n - 1 - i >= minGap) {
+      visible.add(i)
+    }
+  }
+  return visible
+}
+
 type Pt2 = { x: number; y: number }
 
 /** Fritsch-Carlson 单调三次样条控制点：平台期零过冲、双线差值带像素级严丝合缝 */
@@ -323,6 +373,10 @@ export default function TrafficHistoryModal({
 
       if (cached) {
         setSummary(cached.data)
+        if (!opts?.silent) {
+          setHoverIdx(null)
+          setHoverBarIdx(null)
+        }
         if (!opts?.force && now - cached.ts < CACHE_TTL_MS) {
           setLoading(false)
           setError('')
@@ -697,6 +751,14 @@ export default function TrafficHistoryModal({
     breakdown && hoverBarIdx !== null && breakdown.items[hoverBarIdx]
       ? breakdown.items[hoverBarIdx]
       : null
+
+  const breakdownLabels = useMemo(
+    () =>
+      breakdown
+        ? selectBreakdownLabelIndices(breakdown.items, range, breakdown.mode)
+        : new Set<number>(),
+    [breakdown, range],
+  )
 
   const verdictInfo = useMemo(() => {
     if (!summary) return null
@@ -1464,73 +1526,90 @@ export default function TrafficHistoryModal({
                   </div>
 
                   {/* 5) 分段 / 按日 / 跨月柱状图 */}
-                  {breakdown && breakdown.items.length > 0 && (
-                    <div className="th-daily-card">
-                      <div className="th-chart-head">
-                        <span className="th-chart-title">
-                          {hoveredBar ? (
-                            <span className="tnum">
-                              <b>{hoveredBar.label}</b> · +{hoveredBar.delta_gb.toFixed(2)} GB
-                            </span>
-                          ) : (
-                            breakdownTitle
-                          )}
-                        </span>
-                        <span className="hint tnum" style={{ margin: 0 }}>
-                          {breakdown.avg_gb > 0 ? `均值 ${breakdown.avg_gb.toFixed(1)} GB` : 'GB'}
-                        </span>
-                      </div>
-
-                      <div
-                        className={`th-bd-grid mode-${breakdown.mode}`}
-                        style={{
-                          gridTemplateColumns: `repeat(${breakdown.items.length}, minmax(0, 1fr))`,
-                        }}
-                        onMouseLeave={() => setHoverBarIdx(null)}
-                      >
-                        {breakdown.items.map((item, idx) => {
-                          const pct = Math.min(100, Math.round((item.delta_gb / bdMax) * 100))
-                          const dense = breakdown.items.length > 14
-                          const showLabel =
-                            !dense ||
-                            idx === 0 ||
-                            idx === breakdown.items.length - 1 ||
-                            idx % Math.ceil(breakdown.items.length / 7) === 0 ||
-                            item.is_peak
-                          return (
-                            <div
-                              className={`th-daily-col${item.is_peak ? ' is-peak' : ''}${hoverBarIdx === idx ? ' is-hover' : ''}`}
-                              key={item.key}
-                              onMouseEnter={() => setHoverBarIdx(idx)}
-                              title={`${item.label}：+${item.delta_gb.toFixed(2)} GB`}
-                            >
-                              {!dense && (
-                                <span className="th-daily-val tnum">
-                                  {item.delta_gb > 0 ? `+${item.delta_gb.toFixed(1)}` : '0'}
-                                </span>
-                              )}
-                              <div className="th-daily-bar-track">
-                                <div
-                                  className="th-daily-bar-fill"
-                                  style={{ height: `${item.delta_gb > 0 ? Math.max(8, pct) : 2}%` }}
-                                />
-                              </div>
-                              <span className="th-daily-day tnum">
-                                {showLabel
-                                  ? range === 'month' &&
-                                    breakdown.mode === 'daily' &&
-                                    breakdown.items.length >= 8 &&
-                                    item.label.includes('-')
-                                    ? `${Number(item.label.split('-')[1])}日`
-                                    : item.label
-                                  : ''}
+                  {breakdown && breakdown.items.length > 0 && (() => {
+                    const count = breakdown.items.length
+                    const densityClass =
+                      count > 20 ? ' is-dense' : count > 12 ? ' is-compact' : ''
+                    const showValues = count <= 12
+                    const peakSummary =
+                      !showValues && breakdown.peak && breakdown.peak.delta_gb > 0
+                        ? `峰值 ${formatBreakdownLabel(breakdown.peak.label, range, breakdown.mode, count)} +${breakdown.peak.delta_gb.toFixed(1)}G${
+                            breakdown.avg_gb > 0
+                              ? ` · 均值 ${breakdown.avg_gb.toFixed(1)} GB`
+                              : ''
+                          }`
+                        : breakdown.avg_gb > 0
+                          ? `均值 ${breakdown.avg_gb.toFixed(1)} GB`
+                          : 'GB'
+                    return (
+                      <div className="th-daily-card">
+                        <div className="th-chart-head">
+                          <span className="th-chart-title">
+                            {hoveredBar ? (
+                              <span className="tnum">
+                                <b>{hoveredBar.label}</b> · +{hoveredBar.delta_gb.toFixed(2)} GB
                               </span>
-                            </div>
-                          )
-                        })}
+                            ) : (
+                              breakdownTitle
+                            )}
+                          </span>
+                          <span className="hint tnum" style={{ margin: 0 }}>
+                            {peakSummary}
+                          </span>
+                        </div>
+
+                        <div
+                          className={`th-bd-grid mode-${breakdown.mode}${densityClass}`}
+                          style={{
+                            gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))`,
+                          }}
+                          onMouseLeave={() => setHoverBarIdx(null)}
+                        >
+                          {breakdown.items.map((item, idx) => {
+                            const pct = Math.min(100, Math.round((item.delta_gb / bdMax) * 100))
+                            const showLabel = breakdownLabels.has(idx)
+                            const shortLabel = formatBreakdownLabel(
+                              item.label,
+                              range,
+                              breakdown.mode,
+                              count,
+                            )
+                            return (
+                              <div
+                                className={`th-daily-col${item.is_peak ? ' is-peak' : ''}${hoverBarIdx === idx ? ' is-hover' : ''}`}
+                                key={item.key}
+                                onMouseEnter={() => setHoverBarIdx(idx)}
+                                onClick={() =>
+                                  setHoverBarIdx((cur) => (cur === idx ? null : idx))
+                                }
+                                title={`${item.label}：+${item.delta_gb.toFixed(2)} GB`}
+                              >
+                                {showValues && (
+                                  <span className="th-daily-val tnum">
+                                    {item.delta_gb > 0 ? `+${item.delta_gb.toFixed(1)}` : '0'}
+                                  </span>
+                                )}
+                                <div className="th-daily-bar-track">
+                                  {item.delta_gb > 0 && (
+                                    <div
+                                      className="th-daily-bar-fill"
+                                      style={{ height: `${Math.max(7, pct)}%` }}
+                                    />
+                                  )}
+                                </div>
+                                <span
+                                  className="th-daily-day tnum"
+                                  aria-hidden={!showLabel}
+                                >
+                                  {showLabel ? shortLabel : '\u00A0'}
+                                </span>
+                              </div>
+                            )
+                          })}
+                        </div>
                       </div>
-                    </div>
-                  )}
+                    )
+                  })()}
                 </div>
               ) : null}
             </>
