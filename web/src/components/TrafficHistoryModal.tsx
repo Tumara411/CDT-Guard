@@ -54,7 +54,22 @@ export function pickDefaultAnalysisServer(
     const probeOnline = running.find((s) => Boolean(s.probe?.online))
     return probeOnline ?? running[0]
   }
-  return findRunning(primary) ?? findRunning(fallback) ?? primary[0] ?? fallback[0] ?? null
+  const findFallbackDuty = (list: Server[]): Server | undefined => {
+    if (isDuty) {
+      const duty = list.find(isDuty)
+      if (duty) return duty
+    }
+    return list.find((s) => Boolean(s.managed?.duty))
+  }
+  return (
+    findRunning(primary) ??
+    findRunning(fallback) ??
+    findFallbackDuty(primary) ??
+    findFallbackDuty(fallback) ??
+    primary[0] ??
+    fallback[0] ??
+    null
+  )
 }
 
 const RANGE_OPTIONS: { value: RangeKey; label: string }[] = [
@@ -313,6 +328,12 @@ export default function TrafficHistoryModal({
   const [error, setError] = useState('')
   const [summary, setSummary] = useState<ServerTrafficSummary | null>(null)
   const [liveProbe, setLiveProbe] = useState<ServerProbe | null>(server.probe ?? null)
+
+  useEffect(() => {
+    if (!hasProbe && activeTab === 'probe') {
+      setActiveTab('cdt')
+    }
+  }, [serverId, hasProbe, activeTab])
   const [hoverIdx, setHoverIdx] = useState<number | null>(null)
   const [hoverBarIdx, setHoverBarIdx] = useState<number | null>(null)
 
@@ -543,7 +564,6 @@ export default function TrafficHistoryModal({
       projGb,
       1,
     )
-    const maxDelta = Math.max(...pts.map((p) => p.delta_gb), 0.01)
 
     const yFor = (gb: number) => padT + innerH * (1 - Math.min(maxY, Math.max(0, gb)) / maxY)
 
@@ -575,24 +595,6 @@ export default function TrafficHistoryModal({
         pt,
       }
     })
-
-    const activeBands: { x: number; w: number }[] = []
-    let bandStart: number | null = null
-    const stepX = actualW / Math.max(1, pts.length - 1)
-    for (let i = 0; i < coords.length; i++) {
-      const isAct = Boolean(coords[i].pt.active ?? coords[i].pt.status === 'Running')
-      if (isAct && bandStart === null) {
-        bandStart = Math.max(padL, coords[i].x - stepX * 0.5)
-      } else if (!isAct && bandStart !== null) {
-        const endX = Math.min(padL + actualW, coords[i].x - stepX * 0.5)
-        if (endX > bandStart) activeBands.push({ x: bandStart, w: endX - bandStart })
-        bandStart = null
-      }
-    }
-    if (bandStart !== null) {
-      const endX = padL + actualW
-      if (endX > bandStart) activeBands.push({ x: bandStart, w: endX - bandStart })
-    }
 
     const linePath = smoothPath(coords)
     const areaPath = `${linePath} L ${coords[coords.length - 1].x.toFixed(1)} ${baseY.toFixed(1)} L ${coords[0].x.toFixed(1)} ${baseY.toFixed(1)} Z`
@@ -638,12 +640,6 @@ export default function TrafficHistoryModal({
         : null
 
     const thrY = yFor(summary.threshold_gb)
-    const barW = Math.max(2.5, Math.min(10, actualW / pts.length - 2))
-
-    const bars = coords.map((c) => {
-      const h = c.pt.delta_gb > 0 ? Math.max(2, (c.pt.delta_gb / maxDelta) * (innerH * 0.25)) : 0
-      return { x: c.x - barW / 2, y: baseY - h, w: barW, h }
-    })
 
     let projection: {
       x1: number
@@ -724,14 +720,12 @@ export default function TrafficHistoryModal({
       innerW,
       actualW,
       coords,
-      activeBands,
       linePath,
       areaPath,
       probeSegments,
       hasProbeLine,
       tailGap,
       thrY,
-      bars,
       projection,
       ticksY,
       ticksX,
@@ -741,11 +735,24 @@ export default function TrafficHistoryModal({
   const activePoint =
     chart && hoverIdx !== null && chart.coords[hoverIdx] ? chart.coords[hoverIdx] : null
 
+  const unbilledGb = liveProbe?.unbilled_tx_gb ?? 0
+  const hasUnbilled = unbilledGb >= 0.05
+
   const breakdown = summary?.breakdown
+  const canStackUnbilled = Boolean(
+    breakdown &&
+      breakdown.mode === 'daily' &&
+      (range === 'month' || range === '7d' || range === '30d') &&
+      hasUnbilled,
+  )
   const bdMax = useMemo(() => {
     if (!breakdown || !breakdown.items.length) return 1
-    return Math.max(...breakdown.items.map((d) => d.delta_gb), 0.1)
-  }, [breakdown])
+    const lastIdx = breakdown.items.length - 1
+    return Math.max(
+      ...breakdown.items.map((d, i) => d.delta_gb + (canStackUnbilled && i === lastIdx ? unbilledGb : 0)),
+      0.1,
+    )
+  }, [breakdown, canStackUnbilled, unbilledGb])
 
   const hoveredBar =
     breakdown && hoverBarIdx !== null && breakdown.items[hoverBarIdx]
@@ -816,8 +823,6 @@ export default function TrafficHistoryModal({
             : '近 7 日新增'
 
   const isSpinning = activeTab === 'probe' ? probeRefreshing : refreshing
-  const unbilledGb = liveProbe?.unbilled_tx_gb ?? 0
-  const hasUnbilled = unbilledGb >= 0.05
   const officialGb = summary?.current_gb ?? 0
   const effectiveGb =
     summary && hasUnbilled
@@ -1211,36 +1216,43 @@ export default function TrafficHistoryModal({
                       <span className="th-chart-title">
                         <TrendingUp size={12} />
                         {activePoint ? (
-                          <span className="tnum">
-                            {monthDayTimeText(activePoint.pt.ts)} · 官方{' '}
-                            <b>{activePoint.pt.used_gb.toFixed(1)}G</b>
-                            {activePoint.estGb !== null ? (
-                              activePoint.gapGb >= 0.05 ? (
-                                <>
-                                  {' · 探针 '}
-                                  <b className="th-hover-est">
-                                    {activePoint.estGb.toFixed(1)}G
-                                  </b>
-                                  <span className="th-hover-gap">
-                                    {' '}
-                                    (+{activePoint.gapGb.toFixed(1)})
-                                  </span>
-                                </>
-                              ) : (
-                                <span className="th-hover-synced"> · 已同步</span>
-                              )
-                            ) : activePoint.pt.delta_gb > 0 ? (
-                              ` (+${activePoint.pt.delta_gb.toFixed(1)})`
-                            ) : null}
-                          </span>
+                          (() => {
+                            const ptRunning = Boolean(
+                              activePoint.pt.active ?? activePoint.pt.status === 'Running',
+                            )
+                            return (
+                              <span className="tnum">
+                                {monthDayTimeText(activePoint.pt.ts)} ·{' '}
+                                <span className={`th-hover-state${ptRunning ? ' is-on' : ''}`}>
+                                  {ptRunning ? '运行中' : '已停机'}
+                                </span>{' '}
+                                · 官方 <b>{activePoint.pt.used_gb.toFixed(1)}G</b>
+                                {activePoint.estGb !== null ? (
+                                  activePoint.gapGb >= 0.05 ? (
+                                    <>
+                                      {' · 探针 '}
+                                      <b className="th-hover-est">
+                                        {activePoint.estGb.toFixed(1)}G
+                                      </b>
+                                      <span className="th-hover-gap">
+                                        {' '}
+                                        (+{activePoint.gapGb.toFixed(1)})
+                                      </span>
+                                    </>
+                                  ) : (
+                                    <span className="th-hover-synced"> · 已同步</span>
+                                  )
+                                ) : activePoint.pt.delta_gb > 0 ? (
+                                  ` (+${activePoint.pt.delta_gb.toFixed(1)})`
+                                ) : null}
+                              </span>
+                            )
+                          })()
                         ) : (
                           <span>{RANGE_TITLES[range]}</span>
                         )}
                       </span>
                       <span className="ink-spark-legend">
-                        <span className="ink-legend-item">
-                          <i className="th-band-swatch" /> 在线
-                        </span>
                         <span className="ink-legend-item">
                           <i className="ink-legend-line" /> 官方 CDT
                         </span>
@@ -1267,6 +1279,13 @@ export default function TrafficHistoryModal({
                           const idx = Math.round(ratio * (chart.coords.length - 1))
                           setHoverIdx(idx)
                         }}
+                        onClick={(event) => {
+                          const rect = event.currentTarget.getBoundingClientRect()
+                          const relX = ((event.clientX - rect.left) / rect.width) * chart.W
+                          const ratio = Math.max(0, Math.min(1, (relX - chart.padL) / chart.actualW))
+                          const idx = Math.round(ratio * (chart.coords.length - 1))
+                          setHoverIdx((cur) => (cur === idx ? null : idx))
+                        }}
                       >
                         <defs>
                           <linearGradient id="thAreaGrad" x1="0" y1="0" x2="0" y2="1">
@@ -1278,18 +1297,6 @@ export default function TrafficHistoryModal({
                             <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.09" />
                           </linearGradient>
                         </defs>
-
-                        {chart.activeBands.map((band, idx) => (
-                          <rect
-                            key={idx}
-                            x={band.x}
-                            y={chart.padT}
-                            width={band.w}
-                            height={chart.baseY - chart.padT}
-                            fill="var(--green)"
-                            opacity="0.07"
-                          />
-                        ))}
 
                         {chart.ticksY.map((t) => (
                           <g key={t.label}>
@@ -1311,21 +1318,6 @@ export default function TrafficHistoryModal({
                             </text>
                           </g>
                         ))}
-
-                        {chart.bars.map((bar, idx) =>
-                          bar.h > 0 ? (
-                            <rect
-                              key={idx}
-                              x={bar.x}
-                              y={bar.y}
-                              width={bar.w}
-                              height={bar.h}
-                              rx="1.5"
-                              fill="var(--accent)"
-                              opacity={hoverIdx === idx ? 0.56 : 0.18}
-                            />
-                          ) : null,
-                        )}
 
                         <path d={chart.areaPath} fill="url(#thAreaGrad)" />
 
@@ -1531,24 +1523,38 @@ export default function TrafficHistoryModal({
                     const densityClass =
                       count > 20 ? ' is-dense' : count > 12 ? ' is-compact' : ''
                     const showValues = count <= 12
+                    const showAvgLine =
+                      breakdown.avg_gb > 0 && breakdown.mode !== 'monthly' && count >= 4
+                    const avgRatio = showAvgLine
+                      ? Math.max(0.06, Math.min(0.92, breakdown.avg_gb / bdMax))
+                      : 0
                     const peakSummary =
-                      !showValues && breakdown.peak && breakdown.peak.delta_gb > 0
+                      breakdown.peak && breakdown.peak.delta_gb > 0 && (!showValues || showAvgLine)
                         ? `峰值 ${formatBreakdownLabel(breakdown.peak.label, range, breakdown.mode, count)} +${breakdown.peak.delta_gb.toFixed(1)}G${
-                            breakdown.avg_gb > 0
+                            !showAvgLine && breakdown.avg_gb > 0
                               ? ` · 均值 ${breakdown.avg_gb.toFixed(1)} GB`
                               : ''
                           }`
-                        : breakdown.avg_gb > 0
+                        : !showAvgLine && breakdown.avg_gb > 0
                           ? `均值 ${breakdown.avg_gb.toFixed(1)} GB`
                           : 'GB'
+                    const hoveringTodayUnbilled =
+                      canStackUnbilled && hoverBarIdx === count - 1
                     return (
                       <div className="th-daily-card">
                         <div className="th-chart-head">
                           <span className="th-chart-title">
                             {hoveredBar ? (
-                              <span className="tnum">
-                                <b>{hoveredBar.label}</b> · +{hoveredBar.delta_gb.toFixed(2)} GB
-                              </span>
+                              hoveringTodayUnbilled ? (
+                                <span className="tnum">
+                                  <b>{hoveredBar.label}</b> · 官方 +{hoveredBar.delta_gb.toFixed(2)}{' '}
+                                  + 在途 <b className="th-hover-est">+{unbilledGb.toFixed(2)} GB</b>
+                                </span>
+                              ) : (
+                                <span className="tnum">
+                                  <b>{hoveredBar.label}</b> · +{hoveredBar.delta_gb.toFixed(2)} GB
+                                </span>
+                              )
                             ) : (
                               breakdownTitle
                             )}
@@ -1559,53 +1565,107 @@ export default function TrafficHistoryModal({
                         </div>
 
                         <div
-                          className={`th-bd-grid mode-${breakdown.mode}${densityClass}`}
-                          style={{
-                            gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))`,
-                          }}
+                          className={`th-bd-stage mode-${breakdown.mode}${densityClass}`}
                           onMouseLeave={() => setHoverBarIdx(null)}
                         >
-                          {breakdown.items.map((item, idx) => {
-                            const pct = Math.min(100, Math.round((item.delta_gb / bdMax) * 100))
-                            const showLabel = breakdownLabels.has(idx)
-                            const shortLabel = formatBreakdownLabel(
-                              item.label,
-                              range,
-                              breakdown.mode,
-                              count,
-                            )
-                            return (
-                              <div
-                                className={`th-daily-col${item.is_peak ? ' is-peak' : ''}${hoverBarIdx === idx ? ' is-hover' : ''}`}
-                                key={item.key}
-                                onMouseEnter={() => setHoverBarIdx(idx)}
-                                onClick={() =>
-                                  setHoverBarIdx((cur) => (cur === idx ? null : idx))
-                                }
-                                title={`${item.label}：+${item.delta_gb.toFixed(2)} GB`}
-                              >
-                                {showValues && (
-                                  <span className="th-daily-val tnum">
-                                    {item.delta_gb > 0 ? `+${item.delta_gb.toFixed(1)}` : '0'}
-                                  </span>
-                                )}
-                                <div className="th-daily-bar-track">
-                                  {item.delta_gb > 0 && (
-                                    <div
-                                      className="th-daily-bar-fill"
-                                      style={{ height: `${Math.max(7, pct)}%` }}
-                                    />
-                                  )}
-                                </div>
-                                <span
-                                  className="th-daily-day tnum"
-                                  aria-hidden={!showLabel}
+                          <div className="th-bd-baseline" aria-hidden="true" />
+                          {showAvgLine && (
+                            <div
+                              className="th-bd-avg-line"
+                              style={{ ['--avg-ratio' as string]: avgRatio }}
+                              aria-hidden="true"
+                            >
+                              <span className="th-bd-avg-tag tnum">
+                                均 {breakdown.avg_gb.toFixed(1)}G
+                              </span>
+                            </div>
+                          )}
+                          <div
+                            className={`th-bd-grid mode-${breakdown.mode}${densityClass}`}
+                            style={{
+                              gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))`,
+                            }}
+                          >
+                            {breakdown.items.map((item, idx) => {
+                              const isTodayUnbilled = canStackUnbilled && idx === count - 1
+                              const officialGbItem = item.delta_gb
+                              const unbilledItem = isTodayUnbilled ? unbilledGb : 0
+                              const totalItemGb = officialGbItem + unbilledItem
+                              const unbilledPct =
+                                unbilledItem > 0
+                                  ? Math.max(4, Math.min(100, (unbilledItem / bdMax) * 100))
+                                  : 0
+                              const officialPct =
+                                officialGbItem > 0
+                                  ? Math.max(
+                                      3,
+                                      Math.min(100 - unbilledPct, (officialGbItem / bdMax) * 100),
+                                    )
+                                  : 0
+                              const tierClass = item.is_peak
+                                ? ' is-peak'
+                                : breakdown.avg_gb > 0 && breakdown.mode !== 'monthly'
+                                  ? totalItemGb >= breakdown.avg_gb
+                                    ? ' is-above-avg'
+                                    : totalItemGb > 0
+                                      ? ' is-below-avg'
+                                      : ''
+                                  : ''
+                              const showLabel = breakdownLabels.has(idx)
+                              const shortLabel = formatBreakdownLabel(
+                                item.label,
+                                range,
+                                breakdown.mode,
+                                count,
+                              )
+                              const titleText = isTodayUnbilled
+                                ? `${item.label}：官方 +${officialGbItem.toFixed(2)} GB，在途 +${unbilledItem.toFixed(2)} GB`
+                                : `${item.label}：+${officialGbItem.toFixed(2)} GB`
+                              return (
+                                <div
+                                  className={`th-daily-col${tierClass}${hoverBarIdx === idx ? ' is-hover' : ''}`}
+                                  key={item.key}
+                                  onMouseEnter={() => setHoverBarIdx(idx)}
+                                  onClick={() =>
+                                    setHoverBarIdx((cur) => (cur === idx ? null : idx))
+                                  }
+                                  title={titleText}
                                 >
-                                  {showLabel ? shortLabel : '\u00A0'}
-                                </span>
-                              </div>
-                            )
-                          })}
+                                  {showValues && (
+                                    <span className="th-daily-val tnum">
+                                      {totalItemGb > 0 ? `+${totalItemGb.toFixed(1)}` : '0'}
+                                    </span>
+                                  )}
+                                  <div className="th-daily-bar-track">
+                                    {totalItemGb <= 0 ? (
+                                      <div className="th-daily-bar-zero" />
+                                    ) : (
+                                      <>
+                                        {unbilledItem > 0 && (
+                                          <div
+                                            className="th-daily-bar-unbilled"
+                                            style={{ height: `${unbilledPct}%` }}
+                                          />
+                                        )}
+                                        {officialGbItem > 0 && (
+                                          <div
+                                            className={`th-daily-bar-fill${unbilledItem > 0 ? ' has-cap' : ''}`}
+                                            style={{ height: `${officialPct}%` }}
+                                          />
+                                        )}
+                                      </>
+                                    )}
+                                  </div>
+                                  <span
+                                    className="th-daily-day tnum"
+                                    aria-hidden={!showLabel}
+                                  >
+                                    {showLabel ? shortLabel : '\u00A0'}
+                                  </span>
+                                </div>
+                              )
+                            })}
+                          </div>
                         </div>
                       </div>
                     )

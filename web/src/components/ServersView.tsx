@@ -559,10 +559,7 @@ export default function ServersView({
           probeEnabled={probeEnabled}
           onOpenProbeSettings={onOpenProbeSettings}
           onSelectServer={(next) =>
-            setHistoryState((prev) => ({
-              server: next,
-              tab: prev?.tab === 'probe' && next.probe ? 'probe' : 'cdt',
-            }))
+            setHistoryState((prev) => (prev ? { ...prev, server: next } : null))
           }
           onClose={() => setHistoryState(null)}
         />

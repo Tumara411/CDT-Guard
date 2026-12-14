@@ -372,12 +372,14 @@ export default function DashboardView({
     const ids = new Set<number>()
     for (const g of overview.groups) {
       if (!g.enabled) continue
+      if (g.duty_server_id) ids.add(g.duty_server_id)
       for (const m of g.members) {
         if (m.enabled && m.is_duty) ids.add(m.server_id)
       }
     }
     for (const b of overview.balances ?? []) {
       if (!b.enabled) continue
+      if (b.duty_server_id) ids.add(b.duty_server_id)
       for (const m of b.members) {
         if (m.enabled && m.is_duty) ids.add(m.server_id)
       }
@@ -826,7 +828,7 @@ export default function DashboardView({
                     dutyServerIds.has(s.id),
                   )
                   if (!target) return
-                  openHistory(target, showSpeedHero && target.probe ? 'probe' : 'cdt')
+                  openHistory(target, 'cdt')
                 }}
               >
                 <BarChart3 size={13} /> 流量分析
@@ -1090,10 +1092,7 @@ export default function DashboardView({
           probeEnabled={Boolean(probe?.enabled)}
           onOpenProbeSettings={onOpenProbeSettings}
           onSelectServer={(next) =>
-            setHistoryState((prev) => ({
-              server: next,
-              tab: prev?.tab === 'probe' && next.probe ? 'probe' : 'cdt',
-            }))
+            setHistoryState((prev) => (prev ? { ...prev, server: next } : null))
           }
           onClose={() => setHistoryState(null)}
         />

@@ -593,12 +593,21 @@ function ResourceMiniChart({
   title: string
   peakText: string
   points: { ts: number }[]
-  series: { key: string; values: number[]; color: string; fill?: boolean; dashed?: boolean }[]
+  series: {
+    key: string
+    label: string
+    values: number[]
+    color: string
+    fill?: boolean
+    dashed?: boolean
+    formatValue: (v: number) => string
+  }[]
   maxY: number
   formatY: (v: number) => string
   legend?: { label: string; color: string; dashed?: boolean }[]
   hours?: number
 }) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null)
   const W = 396
   const H = 112
   const padL = 46
@@ -614,6 +623,17 @@ function ResourceMiniChart({
   const yAt = (v: number) => baseY - Math.min(1, Math.max(0, v) / safeMax) * innerH
   const ticksY = [0, safeMax * 0.5, safeMax]
   const tickXIdx = points.length >= 3 ? [0, Math.floor(points.length / 2), points.length - 1] : [0]
+
+  const activeIdx = hoverIdx !== null && hoverIdx >= 0 && hoverIdx < points.length ? hoverIdx : null
+  const activeX = activeIdx !== null ? xAt(activeIdx) : 0
+  const placeLeft = activeIdx !== null && activeIdx > points.length * 0.55
+
+  const resolveIdx = (clientX: number, rect: DOMRect) => {
+    if (points.length <= 1) return 0
+    const relX = ((clientX - rect.left) / Math.max(1, rect.width)) * W
+    const ratio = Math.max(0, Math.min(1, (relX - padL) / Math.max(1, innerW)))
+    return Math.max(0, Math.min(points.length - 1, Math.round(ratio * (points.length - 1))))
+  }
 
   return (
     <div className="pr-mini-card">
@@ -638,60 +658,127 @@ function ResourceMiniChart({
           </span>
         )}
       </div>
-      <svg className="pr-mini-svg" viewBox={`0 0 ${W} ${H}`}>
-        {ticksY.map((v, i) => {
-          const y = yAt(v)
-          return (
-            <g key={i}>
+      <div className="pr-mini-wrap">
+        <svg
+          className="pr-mini-svg"
+          viewBox={`0 0 ${W} ${H}`}
+          onMouseLeave={() => setHoverIdx(null)}
+          onMouseMove={(event) => {
+            setHoverIdx(resolveIdx(event.clientX, event.currentTarget.getBoundingClientRect()))
+          }}
+          onClick={(event) => {
+            setHoverIdx(resolveIdx(event.clientX, event.currentTarget.getBoundingClientRect()))
+          }}
+        >
+          {ticksY.map((v, i) => {
+            const y = yAt(v)
+            return (
+              <g key={i}>
+                <line
+                  x1={padL}
+                  x2={W - padR}
+                  y1={y}
+                  y2={y}
+                  stroke="var(--line)"
+                  strokeDasharray={i === 0 ? undefined : '2.5 2.5'}
+                  strokeWidth="0.9"
+                />
+                <text x={padL - 6} y={y + 3} textAnchor="end" className="pr-mini-axis">
+                  {formatY(v)}
+                </text>
+              </g>
+            )
+          })}
+          {series.map((s) => {
+            const coords = s.values.map((v, i) => ({ x: xAt(i), y: yAt(v) }))
+            const line = segmentedPath(coords)
+            const area = s.fill ? segmentedArea(coords, baseY) : ''
+            return (
+              <g key={s.key}>
+                {area && <path d={area} fill={s.color} fillOpacity="0.14" />}
+                <path
+                  d={line}
+                  fill="none"
+                  stroke={s.color}
+                  strokeWidth="1.5"
+                  strokeDasharray={s.dashed ? '3 3' : undefined}
+                  strokeLinejoin="round"
+                />
+              </g>
+            )
+          })}
+          {tickXIdx.map((idx, i) => (
+            <text
+              key={`${idx}-${i}`}
+              x={xAt(idx)}
+              y={H - 5}
+              textAnchor={i === 0 ? 'start' : i === tickXIdx.length - 1 ? 'end' : 'middle'}
+              className="pr-mini-axis"
+            >
+              {points[idx]
+                ? hours > 24
+                  ? monthDayTimeText(points[idx].ts).slice(0, 5)
+                  : clockText(points[idx].ts)
+                : ''}
+            </text>
+          ))}
+          {activeIdx !== null && (
+            <g pointerEvents="none">
               <line
-                x1={padL}
-                x2={W - padR}
-                y1={y}
-                y2={y}
-                stroke="var(--line)"
-                strokeDasharray={i === 0 ? undefined : '2.5 2.5'}
-                strokeWidth="0.9"
+                x1={activeX}
+                x2={activeX}
+                y1={padT}
+                y2={baseY}
+                stroke="var(--muted)"
+                strokeDasharray="3 3"
+                strokeWidth="1"
               />
-              <text x={padL - 6} y={y + 3} textAnchor="end" className="pr-mini-axis">
-                {formatY(v)}
-              </text>
+              {series.map((s) => (
+                <circle
+                  key={`dot-${s.key}`}
+                  cx={activeX}
+                  cy={yAt(s.values[activeIdx] ?? 0)}
+                  r="3.2"
+                  fill={s.color}
+                  stroke="var(--panel-solid)"
+                  strokeWidth="1.5"
+                />
+              ))}
             </g>
-          )
-        })}
-        {series.map((s) => {
-          const coords = s.values.map((v, i) => ({ x: xAt(i), y: yAt(v) }))
-          const line = segmentedPath(coords)
-          const area = s.fill ? segmentedArea(coords, baseY) : ''
-          return (
-            <g key={s.key}>
-              {area && <path d={area} fill={s.color} fillOpacity="0.14" />}
-              <path
-                d={line}
-                fill="none"
-                stroke={s.color}
-                strokeWidth="1.5"
-                strokeDasharray={s.dashed ? '3 3' : undefined}
-                strokeLinejoin="round"
-              />
-            </g>
-          )
-        })}
-        {tickXIdx.map((idx, i) => (
-          <text
-            key={`${idx}-${i}`}
-            x={xAt(idx)}
-            y={H - 5}
-            textAnchor={i === 0 ? 'start' : i === tickXIdx.length - 1 ? 'end' : 'middle'}
-            className="pr-mini-axis"
+          )}
+        </svg>
+
+        {activeIdx !== null && points[activeIdx] && (
+          <div
+            className={`pr-mini-tip${placeLeft ? ' is-left' : ''}`}
+            style={{
+              left: placeLeft
+                ? undefined
+                : `${Math.min(62, (activeX / W) * 100 + 2.5)}%`,
+              right: placeLeft
+                ? `${Math.min(62, ((W - activeX) / W) * 100 + 2.5)}%`
+                : undefined,
+            }}
           >
-            {points[idx]
-              ? hours > 24
-                ? monthDayTimeText(points[idx].ts).slice(0, 5)
-                : clockText(points[idx].ts)
-              : ''}
-          </text>
-        ))}
-      </svg>
+            <div className="pr-mini-tip-time tnum">
+              {hours > 24
+                ? monthDayTimeText(points[activeIdx].ts)
+                : clockText(points[activeIdx].ts)}
+            </div>
+            <div className="pr-mini-tip-grid">
+              {series.map((s) => (
+                <div className="pr-mini-tip-row" key={s.key}>
+                  <span className="pr-mini-tip-label">
+                    <i style={{ background: s.color }} />
+                    {s.label}
+                  </span>
+                  <span className="tnum">{s.formatValue(s.values[activeIdx] ?? 0)}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   )
 }
@@ -918,14 +1005,18 @@ export default function ProbeLatencyPanel({
                 series={[
                   {
                     key: 'rx',
+                    label: '下行',
                     values: metrics.map((m) => m.rx_bps),
                     color: '#4a739c',
                     fill: true,
+                    formatValue: (v) => formatRate(v),
                   },
                   {
                     key: 'tx',
+                    label: '上行',
                     values: metrics.map((m) => m.tx_bps),
                     color: '#c45c3e',
+                    formatValue: (v) => formatRate(v),
                   },
                 ]}
                 legend={[
@@ -943,14 +1034,18 @@ export default function ProbeLatencyPanel({
                 series={[
                   {
                     key: 'mem',
+                    label: '内存',
                     values: metrics.map((m) => m.mem_pct),
                     color: '#4a739c',
                     fill: true,
+                    formatValue: (v) => `${v.toFixed(1)}%`,
                   },
                   {
                     key: 'cpu',
+                    label: 'CPU',
                     values: metrics.map((m) => m.cpu),
                     color: 'var(--ink)',
+                    formatValue: (v) => `${v.toFixed(1)}%`,
                   },
                 ]}
                 legend={[
