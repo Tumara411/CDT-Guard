@@ -24,53 +24,12 @@ import type {
 } from '../types'
 import { regionLabel } from '../regions'
 import { clockText, dateText, monthDayTimeText } from '../time'
+import { pickDefaultAnalysisServer, type DrawerTab } from '../lib/analysis'
 import { Badge, Segmented, statusLabel, statusTone } from './ui'
 import ProbeLatencyPanel from './ProbeLatencyPanel'
 
+export { pickDefaultAnalysisServer, type DrawerTab }
 type RangeKey = '24h' | '7d' | 'month' | '30d' | '90d'
-export type DrawerTab = 'cdt' | 'probe'
-
-/**
- * 通用「流量分析」入口默认选中的实例：
- * 1. 优先当前列表里「运行中且当班」的实例
- * 2. 其次当前列表里第一台「运行中」实例（多台在线时优先探针在线）
- * 3. 若当前筛选列表无运行中实例，再从全量列表按同规则回退
- * 4. 全部停机时回退至列表首台
- */
-export function pickDefaultAnalysisServer(
-  primary: Server[],
-  fallback: Server[] = primary,
-  isDuty?: (server: Server) => boolean,
-): Server | null {
-  const findRunning = (list: Server[]): Server | undefined => {
-    const running = list.filter((s) => s.instance_status === 'Running')
-    if (running.length === 0) return undefined
-    if (isDuty) {
-      const duty = running.find(isDuty)
-      if (duty) return duty
-    }
-    const managedDuty = running.find((s) => Boolean(s.managed?.duty))
-    if (managedDuty) return managedDuty
-    const probeOnline = running.find((s) => Boolean(s.probe?.online))
-    return probeOnline ?? running[0]
-  }
-  const findFallbackDuty = (list: Server[]): Server | undefined => {
-    if (isDuty) {
-      const duty = list.find(isDuty)
-      if (duty) return duty
-    }
-    return list.find((s) => Boolean(s.managed?.duty))
-  }
-  return (
-    findRunning(primary) ??
-    findRunning(fallback) ??
-    findFallbackDuty(primary) ??
-    findFallbackDuty(fallback) ??
-    primary[0] ??
-    fallback[0] ??
-    null
-  )
-}
 
 const RANGE_OPTIONS: { value: RangeKey; label: string }[] = [
   { value: '24h', label: '24h' },
@@ -329,9 +288,16 @@ export default function TrafficHistoryModal({
   const [summary, setSummary] = useState<ServerTrafficSummary | null>(null)
   const [liveProbe, setLiveProbe] = useState<ServerProbe | null>(server.probe ?? null)
 
+  const prevTabServerRef = useRef(serverId)
   useEffect(() => {
-    if (!hasProbe && activeTab === 'probe') {
-      setActiveTab('cdt')
+    if (prevTabServerRef.current !== serverId) {
+      prevTabServerRef.current = serverId
+      // 仅在切换实例且新实例无探针时回退到 CDT 账期，允许用户在未绑定探针的机器上点击「实时探针」查看引导
+      if (!hasProbe && activeTab === 'probe') {
+        setActiveTab('cdt')
+      }
+      setProbeHistory(null)
+      setProbeError('')
     }
   }, [serverId, hasProbe, activeTab])
   const [hoverIdx, setHoverIdx] = useState<number | null>(null)
@@ -362,8 +328,17 @@ export default function TrafficHistoryModal({
   const probeCacheRef = useRef<Map<string, { data: ProbeHistoryResponse; ts: number }>>(new Map())
   const cdtReqRef = useRef(0)
   const probeReqRef = useRef(0)
+  const cdtAbortRef = useRef<AbortController | null>(null)
+  const probeAbortRef = useRef<AbortController | null>(null)
   const prevCdtServerRef = useRef(serverId)
   const prevProbeServerRef = useRef(serverId)
+
+  useEffect(() => {
+    return () => {
+      cdtAbortRef.current?.abort()
+      probeAbortRef.current?.abort()
+    }
+  }, [])
 
   // 仅平滑更新实时 CPU / 内存 / 硬盘 / 网速快照，不触发任何历史重拉
   useEffect(() => {
@@ -408,6 +383,9 @@ export default function TrafficHistoryModal({
       }
 
       const seq = ++cdtReqRef.current
+      cdtAbortRef.current?.abort()
+      const ctrl = new AbortController()
+      cdtAbortRef.current = ctrl
       if (opts?.silent) {
         setRefreshing(true)
       } else {
@@ -422,15 +400,16 @@ export default function TrafficHistoryModal({
       try {
         const res = await api<ServerSamplesResponse>(
           `/api/v1/servers/${serverId}/samples?range=${r}`,
+          { signal: ctrl.signal },
         )
-        if (seq !== cdtReqRef.current) return
+        if (seq !== cdtReqRef.current || ctrl.signal.aborted) return
         if (res.summary) {
           cdtCacheRef.current.set(key, { data: res.summary, ts: Date.now() })
         }
         setSummary(res.summary)
         if (res.probe !== undefined && res.probe) setLiveProbe(res.probe)
       } catch (err) {
-        if (seq !== cdtReqRef.current) return
+        if (seq !== cdtReqRef.current || ctrl.signal.aborted) return
         setError(err instanceof Error ? err.message : '加载历史流量失败')
       } finally {
         if (seq === cdtReqRef.current) {
@@ -488,6 +467,9 @@ export default function TrafficHistoryModal({
       }
 
       const seq = ++probeReqRef.current
+      probeAbortRef.current?.abort()
+      const ctrl = new AbortController()
+      probeAbortRef.current = ctrl
       if (opts?.silent) {
         setProbeRefreshing(true)
       } else {
@@ -498,13 +480,14 @@ export default function TrafficHistoryModal({
       try {
         const res = await api<ProbeHistoryResponse>(
           `/api/v1/servers/${serverId}/probe-history?hours=${hrs}`,
+          { signal: ctrl.signal },
         )
-        if (seq !== probeReqRef.current) return
+        if (seq !== probeReqRef.current || ctrl.signal.aborted) return
         probeCacheRef.current.set(key, { data: res, ts: Date.now() })
         setProbeHistory(res)
         if (res.probe) setLiveProbe(res.probe)
       } catch (err) {
-        if (seq !== probeReqRef.current) return
+        if (seq !== probeReqRef.current || ctrl.signal.aborted) return
         setProbeError(err instanceof Error ? err.message : '拉取探针历史失败')
       } finally {
         if (seq === probeReqRef.current) {
@@ -526,16 +509,38 @@ export default function TrafficHistoryModal({
     }
   }, [activeTab, hasProbe, pingHours, fetchProbeHistory])
 
-  // 停留在探针 Tab 时按 45s 静默更新延迟/资源曲线（stale-while-revalidate，零闪白）
+  // 停留在探针 Tab 时按 45s 静默更新延迟/资源曲线；切回前台标签页时自动校验陈旧数据
   useEffect(() => {
-    if (activeTab !== 'probe' || !hasProbe) return
+    const onVisibility = () => {
+      if (document.hidden) return
+      if (activeTab === 'probe' && hasProbe) {
+        const key = `${serverId}:${probeNodeId}:${pingHours}`
+        const hit = probeCacheRef.current.get(key)
+        if (!hit || Date.now() - hit.ts >= CACHE_TTL_MS) {
+          void fetchProbeHistory(pingHours, { force: true, silent: true })
+        }
+      } else if (activeTab === 'cdt') {
+        const key = `${serverId}:${range}`
+        const hit = cdtCacheRef.current.get(key)
+        if (!hit || Date.now() - hit.ts >= CACHE_TTL_MS) {
+          void fetchHistory(range, { force: true, silent: true })
+        }
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    if (activeTab !== 'probe' || !hasProbe) {
+      return () => document.removeEventListener('visibilitychange', onVisibility)
+    }
     const timer = window.setInterval(() => {
       if (!document.hidden) {
         void fetchProbeHistory(pingHours, { force: true, silent: true })
       }
     }, PROBE_BG_REFRESH_MS)
-    return () => window.clearInterval(timer)
-  }, [activeTab, hasProbe, pingHours, fetchProbeHistory])
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [activeTab, hasProbe, serverId, probeNodeId, pingHours, range, fetchHistory, fetchProbeHistory])
 
   const chart = useMemo(() => {
     if (!summary || summary.points.length < 2) return null

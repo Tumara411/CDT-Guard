@@ -285,6 +285,7 @@ CREATE TABLE IF NOT EXISTS events (
     pending_ts     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_events_running ON events(group_id, server_id, pending_kind) WHERE status='running';
 
 CREATE TABLE IF NOT EXISTS flags (
     key        TEXT PRIMARY KEY,
@@ -311,6 +312,7 @@ CREATE TABLE IF NOT EXISTS traffic_samples (
     status     TEXT    NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_samples_server_ts ON traffic_samples(server_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_samples_ts ON traffic_samples(ts);
 
 -- 外部 API Token（只存 SHA-256 哈希，支持 readonly / admin 两种权限）
 CREATE TABLE IF NOT EXISTS api_tokens (
@@ -555,6 +557,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
     # 老库上 idx_dns_target 是「一个目标只能占一条记录」的 UNIQUE 索引，
     # 现在一个目标可以挂多条域名，必须把它拆掉，否则第二条绑不上。
     conn.execute("DROP INDEX IF EXISTS idx_dns_target")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_events_running "
+        "ON events(group_id, server_id, pending_kind) WHERE status='running'"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_ts ON traffic_samples(ts)")
 
     # 老库里还在转的事件没有 pending_ts（新列默认 0）：补成创建时刻，等价于
     # 升级前的行为（超时按 ts 算），不会因为升级把在跑的事件一次性判超时。
@@ -604,6 +611,17 @@ def init_db() -> None:
                 (key, value),
             )
         _initialized = True
+
+
+def close_thread_conn() -> None:
+    """显式关闭当前线程持有的 SQLite 连接，供短生命周期线程池退出前清理句柄。"""
+    conn = getattr(_local, "conn", None)
+    if conn is not None:
+        _local.conn = None
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def query(sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:

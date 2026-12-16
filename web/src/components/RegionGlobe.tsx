@@ -467,10 +467,13 @@ export default function RegionGlobe({
     }
 
     const tick = (now: number) => {
-      raf = inView ? requestAnimationFrame(tick) : 0
+      if (!inView || !view.size || document.hidden) {
+        raf = 0
+        return
+      }
+      raf = requestAnimationFrame(tick)
       const dt = Math.min(0.05, Math.max(0, (now - last) / 1000))
       last = now
-      if (!inView || !view.size || document.hidden) return
 
       const { clusters: list, selectedRegion: sel } = liveRef.current
       const fleet = list.map((m) => `${m.regionId}${m.count}`).join()
@@ -668,6 +671,20 @@ export default function RegionGlobe({
     })
     seen.observe(canvas)
 
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (raf) {
+          cancelAnimationFrame(raf)
+          raf = 0
+        }
+      } else if (inView && !raf) {
+        syncTheme()
+        last = performance.now()
+        raf = requestAnimationFrame(tick)
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+
     canvas.addEventListener('pointerdown', onDown)
     canvas.addEventListener('pointermove', onMove)
     canvas.addEventListener('pointerup', onUp)
@@ -675,10 +692,11 @@ export default function RegionGlobe({
     canvas.addEventListener('pointerenter', onEnter)
     canvas.addEventListener('pointerleave', onLeave)
     resize()
-    raf = requestAnimationFrame(tick)
+    if (!document.hidden) raf = requestAnimationFrame(tick)
 
     return () => {
       cancelAnimationFrame(raf)
+      document.removeEventListener('visibilitychange', onVisibility)
       themeObs.disconnect()
       darkMq?.removeEventListener?.('change', syncTheme)
       sized.disconnect()

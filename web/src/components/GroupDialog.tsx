@@ -11,7 +11,7 @@ import {
   TriangleAlert,
 } from 'lucide-react'
 import { api, post, SLOW_TIMEOUT_MS } from '../api'
-import type { Server, ShiftGroup } from '../types'
+import type { Managed, Server, ShiftGroup } from '../types'
 import { Modal, Segmented, Switch } from './ui'
 import ServerPicker from './ServerPicker'
 import Time24Input from './Time24Input'
@@ -179,6 +179,7 @@ function detectInitialMode(group: ShiftGroup | null): ScheduleMode {
 type Props = {
   group: ShiftGroup | null
   servers: Server[]
+  owners?: ReadonlyMap<number, Managed>
   monthDays: number
   onClose: () => void
   onSaved: (message: string) => void
@@ -188,6 +189,7 @@ type Props = {
 export default function GroupDialog({
   group,
   servers,
+  owners,
   monthDays,
   onClose,
   onSaved,
@@ -245,6 +247,7 @@ export default function GroupDialog({
     return [emptyRow(24), emptyRow(24)]
   })
 
+  const [durationDrafts, setDurationDrafts] = useState<Record<number, string>>({})
   const [picking, setPicking] = useState<number | null>(null)
   const [record, setRecord] = useState(group?.ddns_record?.split('、')[0] ?? '')
   const [recordOptions, setRecordOptions] = useState<string[]>([])
@@ -788,12 +791,32 @@ export default function GroupDialog({
                           min={row.unit === 'day' ? 1 : 0.5}
                           max={row.unit === 'day' ? 30 : 720}
                           step={row.unit === 'day' ? 1 : 1}
-                          value={displayDurationVal || ''}
+                          value={
+                            durationDrafts[index] !== undefined
+                              ? durationDrafts[index]
+                              : String(displayDurationVal || '')
+                          }
                           onChange={(event) => {
-                            const raw = Number(event.target.value)
-                            if (Number.isNaN(raw)) return
+                            const valStr = event.target.value
+                            setDurationDrafts((prev) => ({ ...prev, [index]: valStr }))
+                            if (valStr === '') return
+                            const raw = Number(valStr)
+                            if (Number.isNaN(raw) || raw <= 0) return
                             const hrs = row.unit === 'day' ? raw * 24 : raw
                             update(index, { hours: Math.max(0.5, Math.min(720, hrs)) })
+                          }}
+                          onBlur={() => {
+                            const draft = durationDrafts[index]
+                            if (draft !== undefined) {
+                              const raw = Number(draft)
+                              const hrs = Number.isFinite(raw) && raw > 0 ? (row.unit === 'day' ? raw * 24 : raw) : 0.5
+                              update(index, { hours: Math.max(0.5, Math.min(720, hrs)) })
+                              setDurationDrafts((prev) => {
+                                const next = { ...prev }
+                                delete next[index]
+                                return next
+                              })
+                            }
                           }}
                         />
                         <div className="shift-unit-toggle" role="group" aria-label="时长单位">
@@ -1154,6 +1177,7 @@ export default function GroupDialog({
       {picking !== null && (
         <ServerPicker
           servers={servers}
+          owners={owners}
           currentKind="group"
           currentGroupId={group?.id || undefined}
           taken={

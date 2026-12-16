@@ -25,7 +25,7 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { Suspense, lazy, memo, useMemo, useState } from 'react'
 import type { EventItem, Overview, ProbeSpeedPoint, Server, TrafficTrend } from '../types'
 import { formatGb, formatRate, splitRate, useRoll } from '../lib/format'
 import { clockText, timeAgo } from '../time'
@@ -34,10 +34,20 @@ import { ownerIcon, ownerLabel } from '../owners'
 import { Badge, Empty, Meter, OwnerIcon, money, statusLabel, statusTone } from './ui'
 import KoiPondCanvas, { type SceneMode } from './KoiPondCanvas'
 import RegionGlobe from './RegionGlobe'
-import TrafficHistoryModal, {
-  pickDefaultAnalysisServer,
-  type DrawerTab,
-} from './TrafficHistoryModal'
+import { pickDefaultAnalysisServer, type DrawerTab } from '../lib/analysis'
+
+const TrafficHistoryModal = lazy(() => import('./TrafficHistoryModal'))
+
+const RollingRateValue = memo(function RollingRateValue({ bps }: { bps: number }) {
+  const rolled = useRoll(bps, 480)
+  const fmt = splitRate(rolled)
+  return (
+    <div className="ink-kpi-value tnum">
+      {fmt.num}
+      <small>{fmt.unit}</small>
+    </div>
+  )
+})
 
 const EVENT_ICON: Record<string, typeof Info> = {
   shift_done: Zap,
@@ -350,11 +360,6 @@ export default function DashboardView({
   const hasLiveProbe = Boolean(probe?.enabled && probe.connected && probe.matched_count > 0)
   const showSpeedHero = hasLiveProbe && heroMode === 'speed'
 
-  const rolledRx = useRoll(probe?.total_rx_bps ?? 0, 480)
-  const rolledTx = useRoll(probe?.total_tx_bps ?? 0, 480)
-  const rxFmt = splitRate(rolledRx)
-  const txFmt = splitRate(rolledTx)
-
   const switchHeroMode = (mode: HeroMode) => {
     setHeroMode(mode)
     try {
@@ -601,19 +606,13 @@ export default function DashboardView({
                     <span className="ink-kpi-label">
                       <ArrowDown size={12} className="arrow-rx" /> 实时下行
                     </span>
-                    <div className="ink-kpi-value tnum">
-                      {rxFmt.num}
-                      <small>{rxFmt.unit}</small>
-                    </div>
+                    <RollingRateValue bps={probe.total_rx_bps ?? 0} />
                   </div>
                   <div className="ink-kpi-item">
                     <span className="ink-kpi-label">
                       <ArrowUp size={12} className="arrow-tx" /> 实时上行
                     </span>
-                    <div className="ink-kpi-value tnum">
-                      {txFmt.num}
-                      <small>{txFmt.unit}</small>
-                    </div>
+                    <RollingRateValue bps={probe.total_tx_bps ?? 0} />
                   </div>
                 </>
               ) : (
@@ -1082,20 +1081,22 @@ export default function DashboardView({
       </div>
 
       {historyState && (
-        <TrafficHistoryModal
-          server={
-            servers.find((s) => s.id === historyState.server.id) ?? historyState.server
-          }
-          servers={servers}
-          initialTab={historyState.tab}
-          defaultPingHours={probe?.ping_hours ?? 6}
-          probeEnabled={Boolean(probe?.enabled)}
-          onOpenProbeSettings={onOpenProbeSettings}
-          onSelectServer={(next) =>
-            setHistoryState((prev) => (prev ? { ...prev, server: next } : null))
-          }
-          onClose={() => setHistoryState(null)}
-        />
+        <Suspense fallback={null}>
+          <TrafficHistoryModal
+            server={
+              servers.find((s) => s.id === historyState.server.id) ?? historyState.server
+            }
+            servers={servers}
+            initialTab={historyState.tab}
+            defaultPingHours={probe?.ping_hours ?? 6}
+            probeEnabled={Boolean(probe?.enabled)}
+            onOpenProbeSettings={onOpenProbeSettings}
+            onSelectServer={(next) =>
+              setHistoryState((prev) => (prev ? { ...prev, server: next } : null))
+            }
+            onClose={() => setHistoryState(null)}
+          />
+        </Suspense>
       )}
     </>
   )

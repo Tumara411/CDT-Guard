@@ -254,9 +254,17 @@ def refresh_due(now_ts: float | None = None) -> int:
             except Exception:  # noqa: BLE001
                 log.exception("刷新费用快照失败 server=%s", sid)
     else:
+        def _run_billing(sid: int) -> dict[str, Any] | None:
+            from . import db
+
+            try:
+                return refresh_server(sid)
+            finally:
+                db.close_thread_conn()
+
         workers = min(settings.REFRESH_WORKERS, len(due_ids))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="cdt-billing") as pool:
-            futures = [(sid, pool.submit(refresh_server, sid)) for sid in due_ids]
+            futures = [(sid, pool.submit(_run_billing, sid)) for sid in due_ids]
             for sid, fut in futures:
                 try:
                     if fut.result() is not None:

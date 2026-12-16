@@ -597,15 +597,16 @@ def run_probe_guard_tick(config: dict[str, str] | None = None, *, poll: bool = T
         return {"nodes": 0, "bursts": 0, "stops": 0}
     servers = repo.list_servers()
 
-    # 后台推进所有已匹配实例（含停机轮班机）的 24h 滞后窗记录与 8h 落定自动校准
+    # 后台推进所有已匹配实例（含停机轮班机）的 24h 滞后窗记录与 8h 落定自动校准，并共享本轮 overlays
+    overlays: dict[int, dict[str, Any]] | None = None
     try:
-        probe.refresh_calibrations(servers, cfg)
+        overlays = probe.refresh_calibrations(servers, cfg)
     except Exception as exc:  # noqa: BLE001
         log.debug("推进探针后台校准失败：%s", exc)
 
     # 0) 动态变频监测：若从低频巡航突然进入逼近警戒（fast），立刻唤醒主循环避免干等巡航周期
     if cfg.get("probe_adaptive_poll") == "1":
-        rec = probe.recommended_reconcile_interval(servers, cfg)
+        rec = probe.recommended_reconcile_interval(servers, cfg, overlays=overlays)
         mode = str(rec.get("mode") or "base")
         if mode == "fast" and _last_adaptive_mode != "fast":
             trigger_now()
@@ -614,7 +615,7 @@ def run_probe_guard_tick(config: dict[str, str] | None = None, *, poll: bool = T
         _last_adaptive_mode = "base"
 
     # 1) 突发带宽实时预警（不触发停机）
-    bursts = probe.evaluate_bursts(servers, cfg)
+    bursts = probe.evaluate_bursts(servers, cfg, overlays=overlays)
     thr_mbps = float(cfg.get("probe_burst_mbps") or 0)
     for srv, ov, tx_mbps, sustained in bursts:
         sid = int(srv["id"])
@@ -642,7 +643,7 @@ def run_probe_guard_tick(config: dict[str, str] | None = None, *, poll: bool = T
         trigger_now()
         trigger_shift()
 
-    for srv, ov in probe.evaluate_assist_stop(servers, cfg):
+    for srv, ov in probe.evaluate_assist_stop(servers, cfg, overlays=overlays):
         res = guard.request_prestop(
             int(srv["id"]),
             official_gb=float(srv.get("traffic_used") or 0.0),

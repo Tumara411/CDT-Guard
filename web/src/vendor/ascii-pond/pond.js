@@ -763,15 +763,27 @@ export function mount(target, options = {}) {
       removeEventListener("click", onClick);
       removeEventListener("blur", calm);
       removeEventListener("scroll", onScroll, { capture: true });
+      document.removeEventListener("visibilitychange", onVisibility);
       document.documentElement.removeEventListener("pointerleave", calm);
       prefersLight.removeEventListener("change", onOsTheme);
       if (owned) canvas.remove();
     },
   };
 
+  function onVisibility() {
+    if (document.hidden) {
+      cancelAnimationFrame(raf);
+      raf = 0;
+    } else if (running && inView && !raf) {
+      last = performance.now();
+      raf = requestAnimationFrame(frame);
+    }
+  }
+  document.addEventListener("visibilitychange", onVisibility);
+
   function frame(now) {
     raf = 0; // [patch]
-    if (!running) return;
+    if (!running || document.hidden) return;
     // [patch] Out of view: stop until the observer above starts it again.
     if (!inView) return;
     // [patch] Capped at `fps`: a frame that comes too soon after the last one drawn is skipped,

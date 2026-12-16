@@ -104,18 +104,27 @@ def clear_hold(server_id: int) -> None:
     repo.clear_flag(_legacy_hold_key(server_id))
 
 
+_legacy_hold_absent: bool | None = None
+
+
 def hold_remaining(server_id: int, *, now_ts: float | None = None) -> int:
     """返回实例临时锁剩余秒数；到期自动清理并返回 0。"""
+    global _legacy_hold_absent
     sid = int(server_id)
     expire_at = repo.get_server_hold_until(sid)
     used_legacy = False
     if expire_at <= 0:
-        legacy_key = _legacy_hold_key(sid)
-        legacy_age = repo.flag_age(legacy_key)
-        if legacy_age != -1:
-            # 历史 flags 表里 created_at 存的是过期时间戳；仅当还留着旧键时平滑读取一次
-            from . import db
+        from . import db
 
+        if _legacy_hold_absent is None:
+            _legacy_hold_absent = (
+                db.query_one(
+                    "SELECT 1 FROM flags WHERE key >= 'probe_hold:' AND key < 'probe_hold:\uffff' LIMIT 1"
+                )
+                is None
+            )
+        if not _legacy_hold_absent:
+            legacy_key = _legacy_hold_key(sid)
             row = db.query_one("SELECT created_at FROM flags WHERE key=?", (legacy_key,))
             if row:
                 try:
@@ -492,13 +501,21 @@ def parallel_refresh(
                 errors[sid] = exc
         return errors
 
+    def _run_refresh(srv: dict[str, Any]) -> None:
+        from . import db
+
+        try:
+            _refresh(srv, with_traffic=with_traffic)
+        finally:
+            db.close_thread_conn()
+
     workers = min(settings.REFRESH_WORKERS, len(servers))
     errors = {}
     with aliyun.reconcile_cache():
         aliyun.prefetch_instances(servers)
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="cdt-refresh") as pool:
             futures = [
-                (int(srv["id"]), pool.submit(_refresh, srv, with_traffic))
+                (int(srv["id"]), pool.submit(_run_refresh, srv))
                 for srv in servers
             ]
             for sid, fut in futures:

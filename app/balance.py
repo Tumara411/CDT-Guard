@@ -145,18 +145,25 @@ def over_limit(server: dict[str, Any]) -> bool:
 
 
 def _least(
-    rows: list[dict[str, Any]], exclude: set[int] = frozenset()  # type: ignore[assignment]
+    rows: list[dict[str, Any]],
+    exclude: set[int] = frozenset(),  # type: ignore[assignment]
+    group_id: int = 0,
 ) -> dict[str, Any] | None:
     """累计用得最少的那台。流量相同时按组内顺序，保证结果稳定。
 
-    已到阈值的、正在被排除的、流量还没读到的，都不参与 —— 读不到就选，
-    可能把域名指给一台其实已经超额停机的机器。
+    已到阈值的、正在被排除的、探活失败冷却中的、流量还没读到的，都不参与 ——
+    读不到就选，可能把域名指给一台其实已经超额停机的机器。
     """
-    pool = [
-        row
-        for row in rows
-        if int(row["id"]) not in exclude and not over_limit(row) and _used(row) is not None
-    ]
+    pool = []
+    for row in rows:
+        sid = int(row["id"])
+        if sid in exclude or over_limit(row) or _used(row) is None:
+            continue
+        if group_id > 0:
+            q_age = repo.flag_age(f"bal_quarantine:{group_id}:{sid}")
+            if 0 <= q_age < 900:
+                continue
+        pool.append(row)
     if not pool:
         return None
     pool.sort(key=lambda row: (_used(row) or 0.0, int(row.get("position") or 0)))
@@ -451,14 +458,14 @@ def _reconcile(
     # 就地纠正到整点网格，不用等下一次切换才归位。只改还没到点的：
     # 已经过期的点照常立刻评估，评估完自然会排到下一个整点。
     next_eval = int(state.get("next_eval_at") or 0)
-    if next_eval > now and not _on_grid(next_eval, interval, tz):
+    if next_eval > now and (not _on_grid(next_eval, interval, tz) or (next_eval - now) > interval):
         state = repo.upsert_balance_state(group_id, next_eval_at=_next_slot(now, interval, tz))
 
     duty = _find(rows, int(state.get("duty_server_id") or 0))
 
     # 还没有当班：直接指派用得最少的一台
     if duty is None:
-        pick = _least(rows)
+        pick = _least(rows, group_id=group_id)
         if pick is None:
             return _no_candidate(group, rows, config, now, set())
         return _begin(group, state, rows, config, now, pick, "first", verify=not fast)
@@ -488,7 +495,7 @@ def _reconcile(
             # 组里关了故障转移，但「不让机器烧穿流量」是全局约定，比组的开关更靠前：
             # 只停当班这一台，其余成员不动，等流量回落或人工处理。
             return _stop_duty(group, state, rows, config, now, duty)
-        pick = _least(rows, exclude={int(duty["id"])})
+        pick = _least(rows, exclude={int(duty["id"])}, group_id=group_id)
         if pick is None:
             return _no_candidate(
                 group, rows, config, now, {int(duty["id"])}, note="其余成员也已到阈值"
@@ -520,7 +527,7 @@ def _reconcile(
                 continue
             if over_limit(row):
                 _stop_member(group, row, config)
-        pick = _least(rows, exclude={int(duty["id"])})
+        pick = _least(rows, exclude={int(duty["id"])}, group_id=group_id)
         if pick is None:
             status = _candidate_status(rows, {int(duty["id"])})
             if status == "unknown":
@@ -658,7 +665,7 @@ def _advance(
     # 这中间域名还白白指了一趟烧穿流量的机器。
     if over_limit(target):
         exclude = {target_id, int(state.get("prev_duty_id") or 0)}
-        pick = _least(rows, exclude=exclude)
+        pick = _least(rows, exclude=exclude, group_id=group_id)
         if pick is None:
             result = _no_candidate(
                 group, rows, config, now, exclude, note="接替成员也已到阈值"
@@ -711,13 +718,40 @@ def _advance(
                 repo.clear_flag(ok_key)
                 if (now - float(state.get("last_switch_at") or now)) < 90:
                     return {"group": group_id, "state": "starting"}
-                # 探活超时：进入正常失败切换/中止流程
+                # 探活超时：隔离当前失败节点、按配置停机后顺位尝试下一候选；若无人可接则推后 next_eval_at 防死循环
+                q_key = f"bal_quarantine:{group_id}:{target_id}"
+                repo.clear_flag(q_key)
+                repo.set_flag(q_key)
+                if str(target.get("off_action") or "keep") == "stop":
+                    try:
+                        guard.stop_server_by_pref(dict(target))
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("均衡探活失败后停机失败 group=%s server=%s: %s", group_id, target_id, exc)
+                exclude = {target_id, int(state.get("prev_duty_id") or 0)}
+                pick = _least(rows, exclude=exclude, group_id=group_id)
+                if pick is not None:
+                    repo.add_event_progress(
+                        int(state.get("event_id") or 0),
+                        f"{target.get('label') or '接替成员'} 就绪探活超时（{res.detail}），改由 {pick.get('label') or '其他成员'} 接替",
+                        once=True,
+                    )
+                    _clear_wait(group_id, target_id)
+                    repo.upsert_balance_state(group_id, phase="idle")
+                    fresh = repo.get_balance_state(group_id) or {}
+                    return _begin(group, fresh, rows, config, now, pick, "stall", verify=not fast)
                 repo.add_event_progress(
                     int(state.get("event_id") or 0),
                     f"{target.get('label')} 就绪探活超时（{res.detail}），中止向其切流",
                     once=True,
                 )
-                return _give_up_switch(group_id, state, f"接替成员探活未通过：{res.detail}")
+                interval = max(60, int(group.get("interval_minutes") or 60)) * 60
+                tz = guard._timezone(config.get("timezone") or "Asia/Shanghai")
+                return _give_up_switch(
+                    group_id,
+                    state,
+                    f"接替成员探活未通过：{res.detail}",
+                    next_eval_at=_next_slot(now, interval, tz),
+                )
 
         # 起来了：把「掉线多久 / 试了几次」清掉，下次它再掉线从头算
         _clear_wait(group_id, target_id)
@@ -739,7 +773,7 @@ def _advance(
 
     if (attempts >= START_TRIES and down_for >= STALL_SECONDS) or waited > START_TIMEOUT:
         exclude = {target_id, int(state.get("prev_duty_id") or 0)}
-        pick = _least(rows, exclude=exclude)
+        pick = _least(rows, exclude=exclude, group_id=group_id)
         if pick is None:
             result = _no_candidate(
                 group, rows, config, now, exclude, note="接替成员多次拉起未成功"
@@ -1565,7 +1599,13 @@ def _settle_abandon(group_id: int, note: str) -> None:
         repo.upsert_balance_state(group_id, settle="", phase="idle")
 
 
-def _give_up_switch(group_id: int, state: dict[str, Any], note: str) -> dict[str, Any]:
+def _give_up_switch(
+    group_id: int,
+    state: dict[str, Any],
+    note: str,
+    *,
+    next_eval_at: int | None = None,
+) -> dict[str, Any]:
     """这一轮切换推不下去了（没有可接替的成员 / 流量读不到）：收尾事件并退回原当班。
 
     两件事都不能省：
@@ -1575,6 +1615,7 @@ def _give_up_switch(group_id: int, state: dict[str, Any], note: str) -> dict[str
         状态不能跑到现实前面，否则下一轮会按「当班是那台没起来的机器」去判断。
     """
     _abort_event(state, note)
+    extra: dict[str, Any] = {"next_eval_at": next_eval_at} if next_eval_at is not None else {}
     repo.upsert_balance_state(
         group_id,
         phase="idle",
@@ -1584,6 +1625,7 @@ def _give_up_switch(group_id: int, state: dict[str, Any], note: str) -> dict[str
         attempts=0,
         event_id=0,
         note="",
+        **extra,
     )
     return {"group": group_id, "state": "idle", "note": note}
 

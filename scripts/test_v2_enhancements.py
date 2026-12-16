@@ -860,6 +860,370 @@ class TestV2Enhancements(unittest.TestCase):
         self.assertEqual(s90["breakdown"]["mode"], "monthly")
         self.assertEqual(len(s90["breakdown"]["items"]), 3)
 
+    # 15) 同秒并发采样排序/合并、微小倒挂防误判跨月清零、真正跨月清零兼容
+    def test_traffic_sample_same_second_dedup_and_reset_guard(self) -> None:
+        import datetime as dt
+
+        self._setup_admin()
+        tz = dt.timezone(dt.timedelta(hours=8))
+
+        def _make_srv(label: str, idx: int, used_gb: float) -> dict:
+            sid = repo.upsert_server(
+                {
+                    "label": label,
+                    "access_key_id": f"AK_SMP_{idx}",
+                    "access_key_secret": f"SK_SMP_{idx}",
+                    "region_id": "cn-hongkong",
+                    "instance_id": f"i-smp-{idx}",
+                    "quota_gb": 200,
+                    "threshold_gb": 180,
+                }
+            )
+            repo.update_server_runtime(sid, traffic=used_gb, status="Running")
+            srv = repo.get_server(sid)
+            assert srv is not None
+            return srv
+
+        # 1) 存量库里同秒两条旧读数 + 新读数，在 idx_samples_server_ts(ts DESC) 下也不误判跨月清零
+        srv1 = _make_srv("同秒双行复现", 1, 78.33)
+        sid1 = int(srv1["id"])
+        now_dec16 = int(dt.datetime(2026, 12, 16, 12, 0, 0, tzinfo=tz).timestamp())
+        t_tie = int(dt.datetime(2026, 12, 16, 10, 45, 1, tzinfo=tz).timestamp())
+        for ts_v, used_v in (
+            (now_dec16 - 18 * 3600, 78.3100),
+            (t_tie, 78.3244),
+            (t_tie, 78.3282),
+            (now_dec16 - 60, 78.3300),
+        ):
+            db.execute(
+                "INSERT INTO traffic_samples (server_id, ts, used, status) VALUES (?, ?, ?, ?)",
+                (sid1, ts_v, used_v, "Running"),
+            )
+
+        h24 = repo.server_traffic_history(srv1, tz_offset_seconds=8 * 3600, now_ts=now_dec16, range_key="24h")
+        hm = repo.server_traffic_history(srv1, tz_offset_seconds=8 * 3600, now_ts=now_dec16, range_key="month")
+        self.assertLess(h24["delta_gb"], 0.1)
+        self.assertAlmostEqual(h24["delta_gb"], 0.02, places=2)
+        self.assertLess(hm["delta_gb"], 0.1)
+        self.assertLess(hm["projected_month_end_gb"], 100.0)
+        self.assertAlmostEqual(hm["daily"][-1]["delta_gb"], 0.02, places=2)
+
+        # 2) 同月乱序微小回退（78.3282 -> 78.3244 -> 78.3300）保持单调且不误加整包流量
+        srv2 = _make_srv("同月微小倒挂", 2, 78.33)
+        sid2 = int(srv2["id"])
+        t_base = int(dt.datetime(2026, 12, 16, 10, 45, 1, tzinfo=tz).timestamp())
+        for ts_v, used_v in (
+            (t_base - 3600, 78.3100),
+            (t_base, 78.3282),
+            (t_base + 1, 78.3244),
+            (now_dec16 - 60, 78.3300),
+        ):
+            db.execute(
+                "INSERT INTO traffic_samples (server_id, ts, used, status) VALUES (?, ?, ?, ?)",
+                (sid2, ts_v, used_v, "Running"),
+            )
+        hm2 = repo.server_traffic_history(srv2, tz_offset_seconds=8 * 3600, now_ts=now_dec16, range_key="month")
+        self.assertAlmostEqual(hm2["delta_gb"], 0.02, places=2)
+        self.assertAlmostEqual(hm2["daily"][-1]["delta_gb"], 0.02, places=2)
+        pts2 = [p["used_gb"] for p in hm2["points"]]
+        self.assertEqual(pts2, sorted(pts2))
+
+        # 3a) 跨月零点附近微小倒挂（78.3282 -> 78.3244）后接延迟真清零（0.05 -> 2.05）
+        srv3 = _make_srv("跨月零点延迟清零", 3, 2.05)
+        sid3 = int(srv3["id"])
+        now_dec1 = int(dt.datetime(2026, 12, 1, 12, 5, 0, tzinfo=tz).timestamp())
+        for ts_v, used_v in (
+            (int(dt.datetime(2026, 11, 30, 23, 55, 0, tzinfo=tz).timestamp()), 78.3282),
+            (int(dt.datetime(2026, 12, 1, 0, 0, 5, tzinfo=tz).timestamp()), 78.3244),
+            (int(dt.datetime(2026, 12, 1, 0, 15, 0, tzinfo=tz).timestamp()), 0.05),
+            (int(dt.datetime(2026, 12, 1, 12, 0, 0, tzinfo=tz).timestamp()), 2.05),
+        ):
+            db.execute(
+                "INSERT INTO traffic_samples (server_id, ts, used, status) VALUES (?, ?, ?, ?)",
+                (sid3, ts_v, used_v, "Running"),
+            )
+        hm3 = repo.server_traffic_history(srv3, tz_offset_seconds=8 * 3600, now_ts=now_dec1, range_key="month")
+        h7_3 = repo.server_traffic_history(srv3, tz_offset_seconds=8 * 3600, now_ts=now_dec1, range_key="7d")
+        self.assertAlmostEqual(hm3["delta_gb"], 2.05, places=2)
+        self.assertAlmostEqual(hm3["daily"][-1]["delta_gb"], 2.05, places=2)
+        self.assertAlmostEqual(h7_3["delta_gb"], 2.05, places=2)
+        self.assertAlmostEqual(h7_3["daily"][-1]["delta_gb"], 2.05, places=2)
+
+        # 3b) 低用量跨月清零（0.60 -> 0.05 -> 0.55）仍能正确识别
+        srv4 = _make_srv("低用量跨月清零", 4, 0.55)
+        sid4 = int(srv4["id"])
+        for ts_v, used_v in (
+            (int(dt.datetime(2026, 11, 30, 23, 55, 0, tzinfo=tz).timestamp()), 0.60),
+            (int(dt.datetime(2026, 12, 1, 0, 5, 0, tzinfo=tz).timestamp()), 0.05),
+            (int(dt.datetime(2026, 12, 1, 12, 0, 0, tzinfo=tz).timestamp()), 0.55),
+        ):
+            db.execute(
+                "INSERT INTO traffic_samples (server_id, ts, used, status) VALUES (?, ?, ?, ?)",
+                (sid4, ts_v, used_v, "Running"),
+            )
+        hm4 = repo.server_traffic_history(srv4, tz_offset_seconds=8 * 3600, now_ts=now_dec1, range_key="month")
+        h7_4 = repo.server_traffic_history(srv4, tz_offset_seconds=8 * 3600, now_ts=now_dec1, range_key="7d")
+        self.assertAlmostEqual(hm4["delta_gb"], 0.55, places=2)
+        self.assertAlmostEqual(hm4["daily"][-1]["delta_gb"], 0.55, places=2)
+        self.assertAlmostEqual(h7_4["delta_gb"], 0.55, places=2)
+
+        # 4) 写入侧 add_sample：同秒并发合并、t+1 微小倒挂钳平、手工对齐降 est_used、跨月真清零放行
+        srv5 = _make_srv("写入防抖与去重", 5, 78.33)
+        sid5 = int(srv5["id"])
+        t_write = 1_797_389_101
+        repo.add_sample(sid5, 78.3282, "Running", est_used=79.5, now_ts=t_write)
+        repo.add_sample(sid5, 78.3244, "Running", est_used=None, now_ts=t_write)
+        rows5 = db.query("SELECT ts, used, est_used FROM traffic_samples WHERE server_id=? ORDER BY ts ASC, id ASC", (sid5,))
+        self.assertEqual(len(rows5), 1)
+        self.assertAlmostEqual(float(rows5[0]["used"]), 78.3282, places=4)
+        self.assertAlmostEqual(float(rows5[0]["est_used"]), 79.5, places=3)
+
+        # 手工对齐时显式下调 est_used 到官方读数仍保留
+        repo.add_sample(sid5, 78.3282, "Running", est_used=78.3282, now_ts=t_write)
+        rows5 = db.query("SELECT ts, used, est_used FROM traffic_samples WHERE server_id=? ORDER BY ts ASC, id ASC", (sid5,))
+        self.assertEqual(len(rows5), 1)
+        self.assertAlmostEqual(float(rows5[0]["est_used"]), 78.328, places=3)
+
+        # t+1 微小回退（无探针大幅跃迁）被节流跳过
+        repo.add_sample(sid5, 78.3244, "Running", est_used=None, now_ts=t_write + 1)
+        self.assertEqual(
+            len(db.query("SELECT id FROM traffic_samples WHERE server_id=?", (sid5,))),
+            1,
+        )
+
+        # t+1 探针大幅增长伴随官方旧值：记录新点但 used 钳平在高水位不倒挂
+        repo.add_sample(sid5, 78.3244, "Running", est_used=80.1, now_ts=t_write + 1)
+        rows5 = db.query("SELECT ts, used, est_used FROM traffic_samples WHERE server_id=? ORDER BY ts ASC, id ASC", (sid5,))
+        self.assertEqual(len(rows5), 2)
+        self.assertAlmostEqual(float(rows5[1]["used"]), 78.3282, places=4)
+        self.assertAlmostEqual(float(rows5[1]["est_used"]), 80.1, places=3)
+
+        # 真正跨月清零（78.3282 -> 0.05）不被误钳，正常写库
+        repo.add_sample(sid5, 0.05, "Running", est_used=None, now_ts=t_write + 10)
+        rows5 = db.query("SELECT ts, used FROM traffic_samples WHERE server_id=? ORDER BY ts ASC, id ASC", (sid5,))
+        self.assertEqual(len(rows5), 3)
+        self.assertAlmostEqual(float(rows5[2]["used"]), 0.05, places=4)
+
+    # 16) 架构性能优化与状态机健壮性专项回归
+    def test_architecture_perf_indexes_caches_and_state_machines(self) -> None:
+        import datetime as dt
+        from app import balance, guard, readiness, security
+
+        hdrs = self._setup_admin()
+
+        # 1) 热路径索引 idx_samples_ts 与 idx_events_running 已建立
+        idx_names = {
+            str(r["name"])
+            for r in db.query("SELECT name FROM sqlite_master WHERE type='index'")
+        }
+        self.assertIn("idx_samples_ts", idx_names)
+        self.assertIn("idx_events_running", idx_names)
+
+        # 2) clear_flags_like 前缀范围查询不把 _ / % 当通配符，也不误删邻居键
+        repo.set_flag("dns_fail:a_b.com:1")
+        repo.set_flag("dns_fail:a_b.com:2")
+        repo.set_flag("dns_fail:axb.com:1")
+        repo.set_flag("dns_fail:a%b.com:1")
+        repo.clear_flags_like("dns_fail:a_b.com:")
+        self.assertFalse(repo.get_flag("dns_fail:a_b.com:1"))
+        self.assertFalse(repo.get_flag("dns_fail:a_b.com:2"))
+        self.assertTrue(repo.get_flag("dns_fail:axb.com:1"))
+        self.assertTrue(repo.get_flag("dns_fail:a%b.com:1"))
+
+        # 3) get_settings / _server_row 掩码缓存对原库变更与密钥重置保持一致
+        repo.set_settings({"timezone": "Asia/Shanghai"})
+        self.assertEqual(repo.get_settings()["timezone"], "Asia/Shanghai")
+        db.execute("UPDATE settings SET value='UTC' WHERE key='timezone'")
+        self.assertEqual(repo.get_settings()["timezone"], "UTC")
+
+        sid1 = repo.upsert_server(
+            {
+                "label": "缓存与错误测试1",
+                "access_key_id": "AK_ARCH_1",
+                "access_key_secret": "SECRET_ARCH_VALUE_1",
+                "region_id": "cn-hongkong",
+                "instance_id": "i-arch-1",
+                "quota_gb": 200,
+                "threshold_gb": 180,
+            }
+        )
+        sid2 = repo.upsert_server(
+            {
+                "label": "均衡测试2",
+                "access_key_id": "AK_ARCH_2",
+                "access_key_secret": "SECRET_ARCH_VALUE_2",
+                "region_id": "cn-hongkong",
+                "instance_id": "i-arch-2",
+                "quota_gb": 200,
+                "threshold_gb": 180,
+            }
+        )
+        sid3 = repo.upsert_server(
+            {
+                "label": "均衡测试3",
+                "access_key_id": "AK_ARCH_3",
+                "access_key_secret": "SECRET_ARCH_VALUE_3",
+                "region_id": "cn-hongkong",
+                "instance_id": "i-arch-3",
+                "quota_gb": 200,
+                "threshold_gb": 180,
+            }
+        )
+        masked_before = repo.get_server(sid1)["access_key_masked"]
+        self.assertIn("****", masked_before)
+        security._MASTER_KEY = None  # noqa: SLF001
+        self.assertEqual(repo.get_server(sid1)["access_key_masked"], masked_before)
+
+        # 4) AliyunError 返回 502（aliyun_error），不再吞成 500
+        with mock.patch.object(
+            aliyun, "get_traffic_gb", side_effect=aliyun.AliyunError("实例不存在", kind="other")
+        ):
+            r_err = self.client.post(f"/api/v1/servers/{sid1}/refresh", headers=hdrs)
+        self.assertEqual(r_err.status_code, 502, r_err.text)
+        err_body = r_err.json()
+        self.assertEqual(err_body["error"]["code"], "aliyun_error")
+        self.assertIn("实例不存在", err_body["error"]["message"])
+
+        # 5) /samples?range=month 省略无用 items；不传 range 时仍保留 items
+        now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
+        repo.update_server_runtime(sid1, traffic=25.0, status="Running")
+        db.execute(
+            "INSERT INTO traffic_samples (server_id, ts, used, status) VALUES (?, ?, ?, ?)",
+            (sid1, now_ts - 3600, 20.0, "Running"),
+        )
+        db.execute(
+            "INSERT INTO traffic_samples (server_id, ts, used, status) VALUES (?, ?, ?, ?)",
+            (sid1, now_ts - 60, 25.0, "Running"),
+        )
+        r_month = self.client.get(f"/api/v1/servers/{sid1}/samples?range=month")
+        self.assertEqual(r_month.status_code, 200, r_month.text)
+        self.assertEqual(r_month.json()["items"], [])
+        self.assertIsNotNone(r_month.json()["summary"])
+
+        r_raw = self.client.get(f"/api/v1/servers/{sid1}/samples?hours=24")
+        self.assertEqual(r_raw.status_code, 200, r_raw.text)
+        self.assertEqual(len(r_raw.json()["items"]), 2)
+
+        # 6) delete_server 拒绝仍在 balance_members 中的实例
+        bid = repo.upsert_balance_group(
+            {
+                "name": "均衡删除护栏",
+                "enabled": True,
+                "failover_enabled": True,
+                "interval_minutes": 60,
+                "diff_gb": 10,
+                "health_check": {"type": "tcp", "port": 443, "consecutive": 1},
+                "members": [
+                    {"server_id": sid1, "off_action": "stop", "enabled": True},
+                    {"server_id": sid2, "off_action": "stop", "enabled": True},
+                    {"server_id": sid3, "off_action": "stop", "enabled": True},
+                ],
+            }
+        )
+        with self.assertRaises(ValueError):
+            repo.delete_server(sid2)
+
+        # 7) 均衡组就绪探活超时：停掉并隔离失败候选，自动故障转移到下一候选；若无人可接则推后 next_eval_at
+        repo.update_server_runtime(sid1, traffic=50.0, status="Running", public_ip="1.1.1.1")
+        repo.update_server_runtime(sid2, traffic=10.0, status="Running", public_ip="2.2.2.2")
+        repo.update_server_runtime(sid3, traffic=20.0, status="Stopped")
+        tz = dt.timezone(dt.timedelta(hours=8))
+        cycle = dt.datetime.fromtimestamp(now_ts, tz=tz).strftime("%Y-%m")
+        repo.upsert_balance_state(
+            bid,
+            phase="starting",
+            duty_server_id=sid2,
+            prev_duty_id=sid1,
+            cycle_key=cycle,
+            last_switch_at=now_ts - 120,
+            next_eval_at=now_ts - 10,
+            note="traffic",
+        )
+        bgroup = repo.get_balance_group(bid)
+        assert bgroup is not None
+        with (
+            mock.patch.object(guard, "_refresh", return_value=None),
+            mock.patch.object(guard, "stop_server_by_pref", return_value="StopCharging") as mock_bstop,
+            mock.patch.object(aliyun, "start_instance") as mock_bstart,
+            mock.patch.object(
+                readiness,
+                "probe_once",
+                return_value=readiness.ProbeResult(ok=False, latency_ms=0.0, detail="timeout"),
+            ),
+        ):
+            res_bal = balance._reconcile(bgroup, repo.get_settings(), float(now_ts), fast=True)  # noqa: SLF001
+        self.assertEqual(res_bal["state"], "starting")
+        mock_bstop.assert_called_once()
+        mock_bstart.assert_called_once()
+        bstate = repo.get_balance_state(bid) or {}
+        self.assertEqual(int(bstate["duty_server_id"]), sid3)
+        self.assertGreaterEqual(repo.flag_age(f"bal_quarantine:{bid}:{sid2}"), 0.0)
+
+        # 若第 3 台也探活超时且原当班已超阈值（无更多候选）：推后 next_eval_at 避免 2.5 分钟死循环
+        repo.update_server_runtime(sid1, traffic=190.0, status="Running", public_ip="1.1.1.1")
+        repo.update_server_runtime(sid3, traffic=20.0, status="Running", public_ip="3.3.3.3")
+        repo.upsert_balance_state(bid, last_switch_at=now_ts - 120)
+        bgroup = repo.get_balance_group(bid)
+        assert bgroup is not None
+        with (
+            mock.patch.object(guard, "_refresh", return_value=None),
+            mock.patch.object(guard, "stop_server_by_pref", return_value="StopCharging"),
+            mock.patch.object(
+                readiness,
+                "probe_once",
+                return_value=readiness.ProbeResult(ok=False, latency_ms=0.0, detail="timeout"),
+            ),
+        ):
+            res_abort = balance._reconcile(bgroup, repo.get_settings(), float(now_ts), fast=True)  # noqa: SLF001
+        self.assertEqual(res_abort["state"], "idle")
+        bstate_after = repo.get_balance_state(bid) or {}
+        self.assertGreater(int(bstate_after["next_eval_at"]), now_ts)
+        repo.delete_balance_group(bid)
+
+        # 8) 无损换班回滚后保留 PHASE_ROLLED_BACK 与 keep_failed_running，不被稳态巡检覆盖
+        repo.update_server_runtime(sid1, traffic=5.0, status="Running", public_ip="1.1.1.1")
+        repo.update_server_runtime(sid2, traffic=5.0, status="Running", public_ip="2.2.2.2")
+        gid = repo.upsert_group(
+            {
+                "name": "回滚保护测试",
+                "enabled": True,
+                "failover_enabled": True,
+                "pipeline_mode": "zero_downtime",
+                "members": [
+                    {"server_id": sid1, "hours": 12, "enabled": True},
+                    {"server_id": sid2, "hours": 12, "enabled": True},
+                ],
+            }
+        )
+        sgroup = repo.get_group(gid)
+        assert sgroup is not None
+        slot_key = str(shift.actual_duty(sgroup, float(now_ts))[1])
+        repo.upsert_run(
+            gid,
+            slot_key,
+            phase=shift.PHASE_ROLLED_BACK,
+            duty_server_id=sid1,
+            prev_duty_id=sid2,
+            note="canary_fail",
+        )
+        repo.set_flag(f"shift_keep_running:{gid}:{slot_key}:{sid2}")
+        sgroup = repo.get_group(gid)
+        assert sgroup is not None
+        with (
+            mock.patch.object(shift, "parallel_refresh", return_value={}),
+            mock.patch.object(shift, "stop_server_by_pref") as mock_sstop,
+        ):
+            shift.engine.reconcile_group(
+                sgroup,
+                repo.get_settings(),
+                dt.datetime.fromtimestamp(now_ts, tz=tz),
+                float(now_ts),
+            )
+        mock_sstop.assert_not_called()
+        run_after = repo.get_run(gid, slot_key) or {}
+        self.assertEqual(run_after["phase"], shift.PHASE_ROLLED_BACK)
+        self.assertEqual(run_after["note"], "canary_fail")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

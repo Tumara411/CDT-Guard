@@ -92,6 +92,9 @@ _assist_stopped_at: dict[int, float] = {}
 
 # 节点历史 / 延迟短缓存：(url, node_id, hours) -> (fetched_at, payload)
 _history_cache: dict[tuple[str, int, int], tuple[float, dict[str, Any]]] = {}
+_HISTORY_CACHE_MAX = 128
+# Hub 域名 SSRF 解析短期缓存：(host, port) -> monotonic_expires_at
+_dns_ok_cache: dict[tuple[str, int], float] = {}
 
 # 云厂商元数据 IP（严禁 SSRF 访问，防止泄露实例 RAM 角色凭据）
 _BLOCKED_METADATA_IPS = {
@@ -132,6 +135,7 @@ def reset_runtime_state(*, clear_db: bool = False) -> None:
         _burst_alerted_at.clear()
         _assist_stopped_at.clear()
         _history_cache.clear()
+        _dns_ok_cache.clear()
     if clear_db:
         try:
             repo.clear_probe_calibrations()
@@ -187,22 +191,28 @@ def validate_hub_url(raw_url: str) -> str:
     except ValueError as exc:
         if "安全策略" in str(exc):
             raise
-        # 域名场景：尽力解析一次，阻止指向云元数据 IP 的 DNS 重绑定
-        try:
-            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
-            for info in infos:
-                addr = info[4][0]
-                if addr in _BLOCKED_METADATA_IPS:
-                    raise ValueError("目标域名解析到了云元数据地址，已拒绝连接")
-                try:
-                    if ipaddress.ip_address(addr).is_link_local:
-                        raise ValueError("目标域名解析到了链路本地地址，已拒绝连接")
-                except ValueError as inner:
-                    if "链路本地" in str(inner):
-                        raise
-        except socket.gaierror:
-            # 离线或容器 DNS 尚未就绪时放行格式校验，由实际请求报错
-            pass
+        # 域名场景：尽力解析一次（结果缓存 300s），阻止指向云元数据 IP 的 DNS 重绑定
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        now_mono = time.monotonic()
+        if _dns_ok_cache.get((host, port), 0.0) <= now_mono:
+            try:
+                infos = socket.getaddrinfo(host, port)
+                for info in infos:
+                    addr = info[4][0]
+                    if addr in _BLOCKED_METADATA_IPS:
+                        raise ValueError("目标域名解析到了云元数据地址，已拒绝连接")
+                    try:
+                        if ipaddress.ip_address(addr).is_link_local:
+                            raise ValueError("目标域名解析到了链路本地地址，已拒绝连接")
+                    except ValueError as inner:
+                        if "链路本地" in str(inner):
+                            raise
+                if len(_dns_ok_cache) > 64:
+                    _dns_ok_cache.clear()
+                _dns_ok_cache[(host, port)] = now_mono + 300.0
+            except socket.gaierror:
+                # 离线或容器 DNS 尚未就绪时放行格式校验，由实际请求报错
+                pass
 
     base_path = parsed.path.rstrip("/")
     if base_path.endswith("/api"):
@@ -486,8 +496,29 @@ def inject_snapshot(
             _record_speed_sample(nodes, ts)
         if history_map:
             for (nid, hrs), payload in history_map.items():
-                _history_cache[(hub_url.rstrip("/"), int(nid), int(hrs))] = (ts, payload)
+                _cache_history_put((hub_url.rstrip("/"), int(nid), int(hrs)), ts, payload)
     return nodes
+
+
+def _cache_history_put(key: tuple[str, int, int], ts: float, payload: dict[str, Any]) -> None:
+    """写入 _history_cache 并控制容量上限，避免长期运行无限增长。"""
+    if len(_history_cache) >= _HISTORY_CACHE_MAX:
+        expired = [k for k, (t, _) in _history_cache.items() if (ts - t) >= HISTORY_CACHE_TTL]
+        for k in expired:
+            _history_cache.pop(k, None)
+        while len(_history_cache) >= _HISTORY_CACHE_MAX:
+            oldest = min(_history_cache, key=lambda k: _history_cache[k][0])
+            _history_cache.pop(oldest, None)
+    _history_cache[key] = (ts, payload)
+
+
+def should_skip_sync_poll(cooldown_sec: float = 15.0) -> bool:
+    """最近刚拉取失败且当前无节点缓存时短时退避，避免接口同步等待卡住 UI。"""
+    with _lock:
+        if _state["nodes"]:
+            return False
+        err_at = float(_state.get("last_err_at") or 0.0)
+        return bool(_state.get("last_error")) and err_at > 0 and (time.time() - err_at) < cooldown_sec
 
 
 def poll_once(config: dict[str, str], *, now_ts: float | None = None) -> list[dict[str, Any]]:
@@ -739,31 +770,41 @@ def _parse_ring_from_db(raw: str) -> deque[tuple[float, float]]:
     return ring
 
 
-def _persist_calibration(sid: int, anchor: dict[str, Any], track: dict[str, Any], ts: float, *, force: bool = False) -> None:
+def _prepare_calibration_payload(
+    anchor: dict[str, Any], track: dict[str, Any], ts: float, *, force: bool = False
+) -> dict[str, Any] | None:
+    """在 _lock 内构造校准持久化载荷并更新节流戳；实际 SQLite 写入放到锁外执行。"""
     last_saved = float(anchor.get("last_saved_ts") or 0.0)
     if not force and (ts - last_saved) < CALIBRATION_SAVE_SEC:
+        return None
+    anchor["last_saved_ts"] = ts
+    return {
+        "node_id": int(anchor["node_id"]),
+        "month_key": str(anchor.get("month_key") or _bill_month_key(ts)),
+        "bias_gb": round(float(anchor.get("bias_gb") or 0.0), 4),
+        "last_cdt_gb": round(float(anchor.get("cdt_gb") or 0.0), 4),
+        "last_cdt_change_ts": int(anchor.get("last_cdt_change_ts") or ts),
+        "last_tx_gb": float(track.get("last_raw_tx") or 0.0) / GIB,
+        "last_tx_active_ts": int(anchor.get("last_tx_active_ts") or ts),
+        "watermark_gb": round(float(anchor.get("watermark_gb") or 0.0), 4),
+        "calibrated_at": int(anchor.get("calibrated_at") or ts),
+        "calibration_kind": str(anchor.get("calibration_kind") or "init"),
+        "ring_json": _compact_ring_for_db(track["ring"], ts),
+        "updated_at": int(ts),
+    }
+
+
+def _write_calibration_payload(sid: int, payload: dict[str, Any] | None) -> None:
+    if payload is None:
         return
     try:
-        repo.upsert_probe_calibration(
-            sid,
-            {
-                "node_id": int(anchor["node_id"]),
-                "month_key": str(anchor.get("month_key") or _bill_month_key(ts)),
-                "bias_gb": round(float(anchor.get("bias_gb") or 0.0), 4),
-                "last_cdt_gb": round(float(anchor.get("cdt_gb") or 0.0), 4),
-                "last_cdt_change_ts": int(anchor.get("last_cdt_change_ts") or ts),
-                "last_tx_gb": float(track.get("last_raw_tx") or 0.0) / GIB,
-                "last_tx_active_ts": int(anchor.get("last_tx_active_ts") or ts),
-                "watermark_gb": round(float(anchor.get("watermark_gb") or 0.0), 4),
-                "calibrated_at": int(anchor.get("calibrated_at") or ts),
-                "calibration_kind": str(anchor.get("calibration_kind") or "init"),
-                "ring_json": _compact_ring_for_db(track["ring"], ts),
-                "updated_at": int(ts),
-            },
-        )
-        anchor["last_saved_ts"] = ts
+        repo.upsert_probe_calibration(sid, payload)
     except Exception as exc:  # noqa: BLE001
         log.debug("持久化探针校准状态失败（server=%s）：%s", sid, exc)
+
+
+def _persist_calibration(sid: int, anchor: dict[str, Any], track: dict[str, Any], ts: float, *, force: bool = False) -> None:
+    _write_calibration_payload(sid, _prepare_calibration_payload(anchor, track, ts, force=force))
 
 
 def _compute_drift_pct(bias_gb: float, cdt_gb: float, watermark_gb: float, has_month_tx: bool) -> float | None:
@@ -981,6 +1022,7 @@ def compute_unbilled_delta(
     *,
     now_ts: float | None = None,
     lag_sec: int = CDT_LAG_WINDOW_SEC,
+    pool_shared: bool | None = None,
 ) -> dict[str, Any]:
     """基于「持久化月度 month_tx 偏置校准 + 24h 超长滞后窗」估算未入账公网出向增量（GB）。
 
@@ -1020,7 +1062,11 @@ def compute_unbilled_delta(
     inst_status = str(server.get("instance_status") or "")
     m = node.get("metrics") or {}
     net_tx_bps = _safe_float(m.get("net_tx"))
+    if pool_shared is None and inst_status == "Stopped":
+        pool_shared = _is_pool_shared_server(server)
 
+    pending_save: dict[str, Any] | None = None
+    init_result: dict[str, Any] | None = None
     with _lock:
         # 若内存中尚未建立该实例缓存（例如容器刚重启），优先尝试从 SQLite 恢复持久化校准
         if sid not in _anchors or _anchors[sid].get("node_id") != nid:
@@ -1064,9 +1110,9 @@ def compute_unbilled_delta(
                 "last_saved_ts": 0.0,
             }
             _anchors[sid] = anchor
-            _persist_calibration(sid, anchor, track, ts, force=True)
+            pending_save = _prepare_calibration_payload(anchor, track, ts, force=True)
             unbilled_init = round(max(0.0, init_wm - cdt_gb), 3)
-            return {
+            init_result = {
                 "unbilled_tx_gb": unbilled_init,
                 "estimated_total_gb": round(cdt_gb + unbilled_init, 3),
                 "since_cdt_sec": since_cdt,
@@ -1077,6 +1123,13 @@ def compute_unbilled_delta(
                 "calibration_kind": init_kind,
                 "lag_window_hours": lag_hours,
             }
+    if init_result is not None:
+        _write_calibration_payload(sid, pending_save)
+        return init_result
+
+    with _lock:
+        anchor = _anchors[sid]
+        track = _tx_tracks[sid]
 
         if status == "jump":
             bias_cur = float(anchor.get("bias_gb") or 0.0)
@@ -1135,7 +1188,7 @@ def compute_unbilled_delta(
             #    本机已物理停机满 8h 时直接落定归零，避免被同池活跃机器拖死到满 24h。
             idle_sec = ts - float(anchor.get("last_tx_active_ts") or ts)
             cdt_quiet_sec = ts - float(anchor.get("last_cdt_change_ts") or ts)
-            stopped_pool_settled = bool(inst_status == "Stopped" and idle_sec >= SETTLE_IDLE_SEC and _is_pool_shared_server(server))
+            stopped_pool_settled = bool(inst_status == "Stopped" and idle_sec >= SETTLE_IDLE_SEC and pool_shared)
             if (
                 watermark > cdt_gb + 0.005
                 and (inst_status == "Stopped" or idle_sec >= SETTLE_IDLE_SEC)
@@ -1165,13 +1218,13 @@ def compute_unbilled_delta(
         anchor["bias_gb"] = bias_gb
         anchor["watermark_gb"] = watermark
         anchor["recorded_at"] = ts
-        _persist_calibration(sid, anchor, track, ts, force=force_save)
+        pending_save = _prepare_calibration_payload(anchor, track, ts, force=force_save)
 
         elapsed = max(1.0, ts - float(track["last_ts"]))
         eff_since = since_cdt if checked_at > 0 else int(elapsed)
         safe_delta = round(max(0.0, watermark - cdt_gb), 3)
         plausible = bool(node.get("online") and cdt_val is not None and eff_since <= 3600)
-        return {
+        res_out = {
             "unbilled_tx_gb": safe_delta,
             "estimated_total_gb": round(cdt_gb + safe_delta, 3),
             "since_cdt_sec": eff_since,
@@ -1182,6 +1235,8 @@ def compute_unbilled_delta(
             "calibration_kind": str(anchor.get("calibration_kind") or ""),
             "lag_window_hours": lag_hours,
         }
+    _write_calibration_payload(sid, pending_save)
+    return res_out
 
 
 def align_server_calibration(
@@ -1234,7 +1289,8 @@ def align_server_calibration(
         }
         _tx_tracks[sid] = track
         _anchors[sid] = anchor
-        _persist_calibration(sid, anchor, track, ts, force=True)
+        pending_align = _prepare_calibration_payload(anchor, track, ts, force=True)
+    _write_calibration_payload(sid, pending_align)
 
     try:
         repo.add_sample(
@@ -1413,30 +1469,33 @@ def refresh_calibrations(
     config: dict[str, str],
     *,
     now_ts: float | None = None,
-) -> None:
-    """后台推进全量实例（含停机中实例）的 24h 滞后窗记录、8h 落定自动校准与双轨历史采样。"""
+) -> dict[int, dict[str, Any]]:
+    """后台推进全量实例（含停机中实例）的 24h 滞后窗记录、8h 落定自动校准与双轨历史采样，并返回共享 overlays。"""
     if config.get("probe_enabled") != "1":
-        return
+        return {}
     ts = float(now_ts if now_ts is not None else time.time())
     auto_match = config.get("probe_auto_match", "1") == "1"
     with _lock:
         nodes = list(_state["nodes"])
     if not nodes:
-        return
+        return {}
+    pool_counts: dict[tuple[str, str], int] = {}
+    for srv in servers:
+        pkey = _server_pool_key(srv)
+        pool_counts[pkey] = pool_counts.get(pkey, 0) + 1
     overlays: dict[int, dict[str, Any]] = {}
     for srv in servers:
-        node, _ = match_server_node(srv, nodes, auto_match=auto_match)
-        if node is not None:
-            est = compute_unbilled_delta(srv, node, now_ts=ts)
-            overlays[int(srv["id"])] = {
-                "node_id": int(node["id"]),
-                "unbilled_tx_gb": float(est["unbilled_tx_gb"]),
-                "self_unbilled_tx_gb": float(est["unbilled_tx_gb"]),
-                "estimated_total_gb": float(est["estimated_total_gb"]),
-                "est_plausible": bool(est["plausible"]),
-            }
+        ov = build_server_probe_overlay(
+            srv,
+            nodes,
+            auto_match=auto_match,
+            now_ts=ts,
+            pool_shared=pool_counts.get(_server_pool_key(srv), 0) >= 2,
+        )
+        if ov is not None:
+            overlays[int(srv["id"])] = ov
     if not overlays:
-        return
+        return {}
     _apply_pool_aggregation(servers, overlays)
     for srv in servers:
         sid = int(srv["id"])
@@ -1444,15 +1503,28 @@ def refresh_calibrations(
         if ov is None or srv.get("traffic_used") is None:
             continue
         try:
+            # 防止 probe 线程拿旧 servers 快照覆盖 guard 刚刷新的官方 CDT 流量，写入前复核库内最新读数
+            fresh = repo.get_server(sid)
+            if (
+                fresh is not None
+                and fresh.get("traffic_used") is not None
+                and int(fresh.get("traffic_checked_at") or 0) > int(srv.get("traffic_checked_at") or 0)
+            ):
+                official_used = float(fresh["traffic_used"])
+                status_str = str(fresh.get("instance_status") or srv.get("instance_status") or "")
+            else:
+                official_used = float(srv["traffic_used"])
+                status_str = str(srv.get("instance_status") or "")
             repo.add_sample(
                 sid,
-                float(srv["traffic_used"]),
-                str(srv.get("instance_status") or ""),
-                est_used=float(ov["estimated_total_gb"]),
+                official_used,
+                status_str,
+                est_used=max(official_used, float(ov["estimated_total_gb"])),
                 now_ts=int(ts),
             )
         except Exception as exc:  # noqa: BLE001
             log.debug("记录探针双轨采样失败（server=%s）：%s", sid, exc)
+    return overlays
 
 
 def _apply_pool_aggregation(
@@ -1504,13 +1576,14 @@ def build_server_probe_overlay(
     *,
     auto_match: bool = True,
     now_ts: float | None = None,
+    pool_shared: bool | None = None,
 ) -> dict[str, Any] | None:
     """为单台实例构造精简、统一的探针实时遥测叠加对象（挂载在 server.probe 上）。"""
     node, mode = match_server_node(server, nodes, auto_match=auto_match)
     if node is None:
         return None
     m = node.get("metrics")
-    est = compute_unbilled_delta(server, node, now_ts=now_ts)
+    est = compute_unbilled_delta(server, node, now_ts=now_ts, pool_shared=pool_shared)
     return {
         "node_id": node["id"],
         "node_name": node["name"],
@@ -1664,9 +1737,19 @@ def overview_snapshot(
     online_matched = 0
     top_cpu: dict[str, Any] | None = None
 
+    pool_counts: dict[tuple[str, str], int] = {}
+    for srv in servers:
+        pkey = _server_pool_key(srv)
+        pool_counts[pkey] = pool_counts.get(pkey, 0) + 1
     for srv in servers:
         sid = int(srv["id"])
-        ov = build_server_probe_overlay(srv, nodes, auto_match=auto_match, now_ts=now_ts)
+        ov = build_server_probe_overlay(
+            srv,
+            nodes,
+            auto_match=auto_match,
+            now_ts=now_ts,
+            pool_shared=pool_counts.get(_server_pool_key(srv), 0) >= 2,
+        )
         if ov is None:
             continue
         overlays[sid] = ov
@@ -1764,7 +1847,8 @@ def recommended_reconcile_interval(
     # 已安全停机超过 15 分钟的长滞后锁期不刷高频接口，回归巡航/基础周期平稳等待阿里云补账
     for srv in servers:
         sid = int(srv["id"])
-        rem_hold = probe_hold_remaining(sid, now_ts=ts)
+        ov_entry = overlays.get(sid)
+        rem_hold = int(ov_entry["hold_remaining"]) if ov_entry and "hold_remaining" in ov_entry else probe_hold_remaining(sid, now_ts=ts)
         if rem_hold > 0 and (
             str(srv.get("instance_status") or "") != "Stopped"
             or rem_hold <= 900
@@ -2103,8 +2187,8 @@ def fetch_node_history(
         "cached": False,
     }
     with _lock:
-        _history_cache[(hub_url, int(node_id), hrs)] = (ts, payload)
-        _history_cache[cache_key] = (ts, payload)
+        _cache_history_put((hub_url, int(node_id), hrs), ts, payload)
+        _cache_history_put(cache_key, ts, payload)
     return payload
 
 
@@ -2112,6 +2196,7 @@ def evaluate_bursts(
     servers: list[dict[str, Any]],
     config: dict[str, str],
     *,
+    overlays: dict[int, dict[str, Any]] | None = None,
     now_ts: float | None = None,
 ) -> list[tuple[dict[str, Any], dict[str, Any], float, int]]:
     """检测持续超出出向突发带宽阈值（MB/s）的实例，返回待告警列表。
@@ -2126,18 +2211,18 @@ def evaluate_bursts(
 
     need_sec = max(15, min(600, _safe_int(config.get("probe_burst_seconds"), 60) or 60))
     ts = float(now_ts if now_ts is not None else time.time())
-    threshold_bps = threshold_mbps * 1024.0 * 1024.0
     auto_match = config.get("probe_auto_match", "1") == "1"
 
     with _lock:
         nodes = list(_state["nodes"])
 
+    threshold_bps = threshold_mbps * 1024.0 * 1024.0
     triggered: list[tuple[dict[str, Any], dict[str, Any], float, int]] = []
     seen_sids: set[int] = set()
     for srv in servers:
         sid = int(srv["id"])
         seen_sids.add(sid)
-        ov = build_server_probe_overlay(srv, nodes, auto_match=auto_match, now_ts=ts)
+        ov = overlays.get(sid) if overlays is not None else build_server_probe_overlay(srv, nodes, auto_match=auto_match, now_ts=ts)
         if ov is None or not ov["online"] or ov["net_tx_bps"] < threshold_bps:
             with _lock:
                 _burst_since.pop(sid, None)
@@ -2203,17 +2288,20 @@ def flush_server_calibration(server_id: int) -> None:
     """换班停机/回滚边界强制落盘探针校准状态，消除 5 分钟节流窗口导致的重启漂移。"""
     sid = int(server_id)
     now = time.time()
+    pending: dict[str, Any] | None = None
     with _lock:
         anchor = _anchors.get(sid)
         track = _tx_tracks.get(sid)
         if anchor is not None and track is not None:
-            _persist_calibration(sid, anchor, track, now, force=True)
+            pending = _prepare_calibration_payload(anchor, track, now, force=True)
+    _write_calibration_payload(sid, pending)
 
 
 def evaluate_assist_stop(
     servers: list[dict[str, Any]],
     config: dict[str, str],
     *,
+    overlays: dict[int, dict[str, Any]] | None = None,
     now_ts: float | None = None,
 ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     """可选高级护盾：当 probe_assist_stop=1 且 (官方CDT + 探针未入账出向) >= 停机阈值时返回候选实例。
@@ -2234,13 +2322,24 @@ def evaluate_assist_stop(
     with _lock:
         nodes = list(_state["nodes"])
 
-    # 先对全部实例构建叠加对象并合并同账号同池未入账增量
-    overlays: dict[int, dict[str, Any]] = {}
-    for srv in servers:
-        ov = build_server_probe_overlay(srv, nodes, auto_match=auto_match, now_ts=ts)
-        if ov is not None:
-            overlays[int(srv["id"])] = ov
-    _apply_pool_aggregation(servers, overlays)
+    # 先对全部实例构建叠加对象并合并同账号同池未入账增量（优先复用调用方传入的 overlays）
+    if overlays is None:
+        overlays = {}
+        pool_counts: dict[tuple[str, str], int] = {}
+        for srv in servers:
+            pkey = _server_pool_key(srv)
+            pool_counts[pkey] = pool_counts.get(pkey, 0) + 1
+        for srv in servers:
+            ov = build_server_probe_overlay(
+                srv,
+                nodes,
+                auto_match=auto_match,
+                now_ts=ts,
+                pool_shared=pool_counts.get(_server_pool_key(srv), 0) >= 2,
+            )
+            if ov is not None:
+                overlays[int(srv["id"])] = ov
+        _apply_pool_aggregation(servers, overlays)
 
     # 统计每个同账号共享池里正在运行且有自身流量的实例，防预热新机被连坐双停
     running_by_pool: dict[tuple[str, str], list[tuple[int, float]]] = {}

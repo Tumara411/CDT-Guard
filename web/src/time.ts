@@ -43,8 +43,13 @@ export function currentTs(): number {
   return NOW_TS + Math.floor((Date.now() - CLIENT_AT) / 1000)
 }
 
-function parts(ts: number): Record<string, string> {
-  const date = new Date(ts * 1000)
+let cachedFormatter: Intl.DateTimeFormat | null = null
+let cachedTz = ''
+
+function getFormatter(): Intl.DateTimeFormat {
+  if (cachedFormatter !== null && cachedTz === TZ) {
+    return cachedFormatter
+  }
   const options: Intl.DateTimeFormatOptions = {
     timeZone: TZ,
     year: 'numeric',
@@ -54,15 +59,20 @@ function parts(ts: number): Record<string, string> {
     minute: '2-digit',
     hour12: false,
   }
-  let formatter: Intl.DateTimeFormat
   try {
-    formatter = new Intl.DateTimeFormat('zh-CN', options)
+    cachedFormatter = new Intl.DateTimeFormat('zh-CN', options)
   } catch {
     // 浏览器不认识这个时区名（极罕见）：退回本地时区，总比整页报错好
-    formatter = new Intl.DateTimeFormat('zh-CN', { ...options, timeZone: undefined })
+    cachedFormatter = new Intl.DateTimeFormat('zh-CN', { ...options, timeZone: undefined })
   }
+  cachedTz = TZ
+  return cachedFormatter
+}
+
+function parts(ts: number): Record<string, string> {
+  const date = new Date(ts * 1000)
   const result: Record<string, string> = {}
-  for (const item of formatter.formatToParts(date)) {
+  for (const item of getFormatter().formatToParts(date)) {
     if (item.type !== 'literal') result[item.type] = item.value
   }
   return result

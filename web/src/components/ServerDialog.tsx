@@ -29,7 +29,7 @@ type Props = {
   defaultThresholdPercent?: number
   probeEnabled?: boolean
   onClose: () => void
-  onSaved: (message: string) => void
+  onSaved: (message: string, newId?: number) => void
 }
 
 export default function ServerDialog({
@@ -205,8 +205,14 @@ export default function ServerDialog({
   async function submit() {
     setBusy(true)
     try {
-      await post('/api/v1/servers', { ...form, access_key_id: form.access_key_id.trim() })
-      onSaved(editing ? '实例已更新' : '实例已添加')
+      const res = await post<{ id?: number }>('/api/v1/servers', {
+        ...form,
+        label: form.label.trim(),
+        access_key_id: form.access_key_id.trim(),
+        instance_id: form.instance_id.trim(),
+        region_id: form.region_id.trim(),
+      })
+      onSaved(editing ? '实例已更新' : '实例已添加', !editing ? res?.id : undefined)
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败')
     } finally {

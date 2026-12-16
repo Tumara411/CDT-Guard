@@ -14,6 +14,10 @@ from . import aliyun, db, readiness, security
 # 事件进度是「读-改-写」三段：对账线程与事件确认线程会同时追加同一条事件的进度，
 # 无锁会丢更新。这把锁只保护进程内这两条后台线程的互斥（架构是单进程多线程）。
 _event_lock = threading.Lock()
+_cache_lock = threading.Lock()
+_settings_cache_key: tuple[bytes, tuple[tuple[str, str], ...]] | None = None
+_settings_cache_val: dict[str, str] | None = None
+_mask_cache: dict[tuple[bytes, str], tuple[str, bool]] = {}
 
 SENSITIVE_SETTINGS = {
     "admin_password",
@@ -47,14 +51,23 @@ def is_hhmm(value: str) -> bool:
 # --------------------------------------------------------------------------
 
 def get_settings() -> dict[str, str]:
-    rows = db.query("SELECT key, value FROM settings")
-    data = {row["key"]: row["value"] for row in rows}
+    global _settings_cache_key, _settings_cache_val
+    rows = db.query("SELECT key, value FROM settings ORDER BY key")
+    mkey = security.master_key()
+    raw_key = (mkey, tuple((str(row["key"]), str(row["value"])) for row in rows))
+    with _cache_lock:
+        if raw_key == _settings_cache_key and _settings_cache_val is not None:
+            return dict(_settings_cache_val)
+    data = {str(row["key"]): str(row["value"]) for row in rows}
     for key in SENSITIVE_SETTINGS:
         if data.get(key):
             try:
                 data[key] = security.decrypt(data[key])
             except Exception:
                 data[key] = ""
+    with _cache_lock:
+        _settings_cache_key = raw_key
+        _settings_cache_val = dict(data)
     return data
 
 
@@ -136,11 +149,13 @@ def flag_value(key: str) -> int:
 def clear_flags_like(prefix: str) -> None:
     """按前缀清一批标记（如 `dns_fail:a.example.com:` 的所有失败类型）。
 
-    用 substr 比较而不是 LIKE：记录名里允许多种字符，`_` 在 LIKE 里是通配符，
-    会把不该清的标记一起删掉。
+    使用范围边界比较而非 LIKE：记录名里允许多种字符，`_` 与 `%` 在 LIKE 里是通配符，
+    同时相比 substr() 可直接命中主键 B-Tree 索引。
     """
+    if not prefix:
+        return
     db.execute(
-        "DELETE FROM flags WHERE substr(key, 1, ?) = ?", (len(prefix), prefix)
+        "DELETE FROM flags WHERE key >= ? AND key < ?", (prefix, prefix + "\uffff")
     )
 
 
@@ -340,11 +355,28 @@ def _server_row(row: Any, decrypt_secret: bool = False) -> dict[str, Any]:
                 ) from exc
     else:
         # master.key 丢了 / 换了，解密会抛错：这里不能把整个列表接口带崩
-        try:
-            item["access_key_masked"] = security.mask(security.decrypt(secret))
-        except Exception:
-            item["access_key_masked"] = "⚠️ 解密失败"
-            item["secret_configured"] = False
+        if not secret:
+            item["access_key_masked"] = ""
+        else:
+            mkey = security.master_key()
+            ckey = (mkey, secret)
+            with _cache_lock:
+                cached_mask = _mask_cache.get(ckey)
+            if cached_mask is not None:
+                item["access_key_masked"], item["secret_configured"] = cached_mask
+            else:
+                try:
+                    masked = security.mask(security.decrypt(secret))
+                    ok = True
+                except Exception:
+                    masked = "⚠️ 解密失败"
+                    ok = False
+                with _cache_lock:
+                    if len(_mask_cache) > 512:
+                        _mask_cache.clear()
+                    _mask_cache[ckey] = (masked, ok)
+                item["access_key_masked"] = masked
+                item["secret_configured"] = ok
     return item
 
 
@@ -610,6 +642,9 @@ def delete_server(server_id: int) -> None:
     used = db.query_one("SELECT 1 FROM shift_members WHERE server_id=?", (server_id,))
     if used is not None:
         raise ValueError("该服务器仍在某个换班组里，请先移出")
+    bal_used = db.query_one("SELECT 1 FROM balance_members WHERE server_id=?", (server_id,))
+    if bal_used is not None:
+        raise ValueError("该服务器仍在某个流量均衡组里，请先移出")
     # 多步删除包进一个事务：中途任何一条失败都整体回滚，别留半截状态。
     conn = db.connect()
     conn.execute("BEGIN")
@@ -700,39 +735,27 @@ def update_server_runtime(
     region_id: str | None = None,
 ) -> None:
     now = int(time.time())
+    sets: list[str] = []
+    params: list[Any] = []
     if traffic is not None:
-        db.execute(
-            "UPDATE servers SET traffic_used=?, traffic_checked_at=? WHERE id=?",
-            (traffic, now, server_id),
-        )
+        sets.extend(["traffic_used=?", "traffic_checked_at=?"])
+        params.extend([traffic, now])
     if status is not None:
+        sets.extend(["instance_status=?", "stopped_mode=?", "status_checked_at=?"])
+        params.extend([status, stopped_mode or "", now])
+        is_stopped = status.startswith("Stop") or "Releas" in status
         if public_ip:
-            db.execute(
-                "UPDATE servers SET instance_status=?, stopped_mode=?, public_ip=?, "
-                "status_checked_at=? WHERE id=?",
-                (status, stopped_mode or "", public_ip, now, server_id),
-            )
-        elif status.startswith("Stop") or "Releas" in status:
-            # 停机/释放后公网 IP 确实没了，清掉才对
-            db.execute(
-                "UPDATE servers SET instance_status=?, stopped_mode=?, public_ip='', public_ipv6='', "
-                "status_checked_at=? WHERE id=?",
-                (status, stopped_mode or "", now, server_id),
-            )
-        else:
-            # 运行中/启动中却拿不到公网 IP：多半是 DescribeInstances 瞬时缺字段。
-            # 这时候把库里已经存着的 IP 抹成空，会让 DNS 目标判定、通知里的 IP 行
-            # 集体变成空值，宁可先留着上一轮的读数。
-            db.execute(
-                "UPDATE servers SET instance_status=?, stopped_mode=?, "
-                "status_checked_at=? WHERE id=?",
-                (status, stopped_mode or "", now, server_id),
-            )
-        if public_ipv6 and not (status.startswith("Stop") or "Releas" in status):
-            db.execute(
-                "UPDATE servers SET public_ipv6=? WHERE id=?",
-                (public_ipv6, server_id),
-            )
+            sets.append("public_ip=?")
+            params.append(public_ip)
+        elif is_stopped:
+            # 停机/释放后公网 IP 确实没了，清掉才对；运行中/启动中瞬时缺字段则保留旧读数
+            sets.extend(["public_ip=''", "public_ipv6=''"])
+        if public_ipv6 and not is_stopped:
+            sets.append("public_ipv6=?")
+            params.append(public_ipv6)
+    if sets:
+        params.append(server_id)
+        db.execute(f"UPDATE servers SET {', '.join(sets)} WHERE id=?", params)
     if region_id:
         # 从 ECS DescribeInstances 返回值动态回填真实地域，避免手工填错/漏填。
         # 配额只在「还是老地域的默认额度」或缺失时才跟着新地域走：用户按账号实际
@@ -766,29 +789,63 @@ def add_sample(
     now = int(now_ts if now_ts is not None else time.time())
     used_f = float(used)
     est_val = round(max(used_f, float(est_used)), 3) if est_used is not None else None
-    last = db.query_one(
-        "SELECT used, est_used, ts FROM traffic_samples WHERE server_id=? ORDER BY ts DESC LIMIT 1",
-        (server_id,),
-    )
-    if last is not None and now - int(last["ts"]) < 600:
-        used_changed = abs(float(last["used"]) - used_f) >= 0.001
-        if not used_changed:
-            if est_val is None:
-                return
-            prev_est = float(last["est_used"]) if last["est_used"] is not None else None
-            base_ref = prev_est if prev_est is not None else float(last["used"])
-            est_diff = abs(base_ref - est_val)
-            # 阿里云出账滞后期间探针估算持续爬升：至少间隔 120s 或单次增量 >= 0.25 GB 才补记，避免高频写盘
-            if prev_est is not None and est_diff < 0.05:
-                return
-            if prev_est is None and est_diff < 0.05:
-                return
-            if now - int(last["ts"]) < 120 and est_diff < 0.25:
-                return
-    db.insert(
-        "INSERT INTO traffic_samples(server_id, ts, used, est_used, status) VALUES(?,?,?,?,?)",
-        (server_id, now, used_f, est_val, status),
-    )
+    with db.transaction() as conn:
+        # 同一秒并发写入去重：guard 与 probe 线程可能在同 1 秒各自采样，原地合并避免同 ts 乱序双行
+        same_ts = conn.execute(
+            "SELECT id, used, est_used, status FROM traffic_samples WHERE server_id=? AND ts=? ORDER BY id DESC LIMIT 1",
+            (server_id, now),
+        ).fetchone()
+        if same_ts is not None:
+            existing_used = float(same_ts["used"] or 0.0)
+            same_cycle = used_f >= existing_used - 1.0 or used_f > existing_used * 0.5
+            merged_used = max(existing_used, used_f) if same_cycle else used_f
+            if est_val is not None:
+                merged_est: float | None = round(max(merged_used, est_val), 3)
+            elif same_cycle and same_ts["est_used"] is not None:
+                merged_est = round(max(merged_used, float(same_ts["est_used"])), 3)
+            else:
+                merged_est = None
+            merged_status = status or str(same_ts["status"] or "")
+            conn.execute(
+                "UPDATE traffic_samples SET used=?, est_used=?, status=? WHERE id=?",
+                (merged_used, merged_est, merged_status, int(same_ts["id"])),
+            )
+            return
+
+        last = conn.execute(
+            "SELECT used, est_used, ts FROM traffic_samples WHERE server_id=? ORDER BY ts DESC, id DESC LIMIT 1",
+            (server_id,),
+        ).fetchone()
+        if last is not None and now - int(last["ts"]) < 600:
+            last_used = float(last["used"] or 0.0)
+            # 短窗口内陈旧快照并发回写导致微小倒挂时钳平为高水位；真实跨月清零（跌去 >= 1 GB 或剩不足一半）放行
+            if (
+                now > int(last["ts"])
+                and used_f < last_used
+                and used_f > last_used * 0.5
+                and (last_used - used_f) < 1.0
+            ):
+                used_f = last_used
+                if est_val is not None:
+                    est_val = round(max(used_f, est_val), 3)
+            used_changed = abs(last_used - used_f) >= 0.001
+            if not used_changed:
+                if est_val is None:
+                    return
+                prev_est = float(last["est_used"]) if last["est_used"] is not None else None
+                base_ref = prev_est if prev_est is not None else last_used
+                est_diff = abs(base_ref - est_val)
+                # 阿里云出账滞后期间探针估算持续爬升：至少间隔 120s 或单次增量 >= 0.25 GB 才补记，避免高频写盘
+                if prev_est is not None and est_diff < 0.05:
+                    return
+                if prev_est is None and est_diff < 0.05:
+                    return
+                if now - int(last["ts"]) < 120 and est_diff < 0.25:
+                    return
+        conn.execute(
+            "INSERT INTO traffic_samples(server_id, ts, used, est_used, status) VALUES(?,?,?,?,?)",
+            (server_id, now, used_f, est_val, status),
+        )
 
 
 def last_sample_ts(server_id: int) -> int:
@@ -808,7 +865,7 @@ def last_sample_ts(server_id: int) -> int:
 def list_samples(server_id: int, hours: int = 72) -> list[dict[str, Any]]:
     since = int(time.time()) - hours * 3600
     rows = db.query(
-        "SELECT ts, used, est_used, status FROM traffic_samples WHERE server_id=? AND ts>=? ORDER BY ts",
+        "SELECT ts, used, est_used, status FROM traffic_samples WHERE server_id=? AND ts>=? ORDER BY ts ASC, id ASC",
         (server_id, since),
     )
     return [dict(row) for row in rows]
@@ -816,7 +873,7 @@ def list_samples(server_id: int, hours: int = 72) -> list[dict[str, Any]]:
 
 def latest_samples(server_id: int) -> dict[str, Any] | None:
     row = db.query_one(
-        "SELECT used, ts FROM traffic_samples WHERE server_id=? ORDER BY ts DESC LIMIT 1",
+        "SELECT used, ts FROM traffic_samples WHERE server_id=? ORDER BY ts DESC, id DESC LIMIT 1",
         (server_id,),
     )
     return dict(row) if row else None
@@ -923,7 +980,7 @@ def traffic_trend(
 
     # 取窗口内所有采样 + 窗口前每个实例的最后一条基线采样（用于起始桶前向填充）
     rows = db.query(
-        "SELECT server_id, ts, used FROM traffic_samples WHERE ts >= ? ORDER BY ts ASC",
+        "SELECT server_id, ts, used FROM traffic_samples WHERE ts >= ? ORDER BY ts ASC, id ASC",
         (since,),
     )
     if len(rows) < 2:
@@ -1086,13 +1143,13 @@ def server_traffic_history(
     threshold_used_pct = round(min(999.0, (current_gb / threshold_gb) * 100.0), 1) if threshold_gb > 0 else 0.0
 
     rows = db.query(
-        "SELECT ts, used, est_used, status FROM traffic_samples WHERE server_id=? AND ts>=? ORDER BY ts ASC",
+        "SELECT ts, used, est_used, status FROM traffic_samples WHERE server_id=? AND ts>=? ORDER BY ts ASC, id ASC",
         (server_id, since),
     )
     items = [dict(r) for r in rows]
 
     seed = db.query_one(
-        "SELECT ts, used, est_used, status FROM traffic_samples WHERE server_id=? AND ts<? ORDER BY ts DESC LIMIT 1",
+        "SELECT ts, used, est_used, status FROM traffic_samples WHERE server_id=? AND ts<? ORDER BY ts DESC, id DESC LIMIT 1",
         (server_id, since),
     )
 
@@ -1101,6 +1158,23 @@ def server_traffic_history(
 
     def _month_key(ts_val: int) -> str:
         return dt.datetime.fromtimestamp(ts_val, tz=tz).strftime("%Y-%m")
+
+    def _is_billing_reset(prev_u: float, cur_u: float, prev_ts_val: int, cur_ts_val: int) -> bool:
+        """区分真实跨月/账期清零与同秒并发/陈旧快照导致的微小数值回退。"""
+        if cur_u >= prev_u:
+            return False
+        drop = prev_u - cur_u
+        if drop >= 1.0 and cur_u <= prev_u * 0.5:
+            return True
+        if _month_key(cur_ts_val) != _month_key(prev_ts_val):
+            if cur_u <= prev_u * 0.5:
+                return True
+            if drop >= 1.0 and (cur_ts_val - prev_ts_val) >= 3600:
+                return True
+            return False
+        if dt.datetime.fromtimestamp(cur_ts_val, tz=tz).day == 1 and drop >= 0.1 and cur_u <= prev_u * 0.5:
+            return True
+        return False
 
     def _empty_result() -> dict[str, Any]:
         remaining = round(max(0.0, threshold_gb - current_gb), 2)
@@ -1161,7 +1235,7 @@ def server_traffic_history(
                 e0 = max(u0, float(seed["est_used"]))
                 e1 = max(u1, float(items[0]["est_used"])) if items[0]["est_used"] is not None else e0
                 prev_est = max(prev_used, e0 + (e1 - e0) * frac) if e1 >= e0 else max(prev_used, e0)
-        elif rkey == "month" and u1 < u0:
+        elif rkey == "month" and _is_billing_reset(u0, u1, t0, first_ts):
             # 本月账期视角：1 日 00:00 阿里云 CDT 清零，起点按 0 GB 计，避免把上月累计值画在月初
             prev_used = 0.0
             prev_est = None
@@ -1180,7 +1254,7 @@ def server_traffic_history(
     if last_sample_t <= start_ts and len(items) < 2:
         return _empty_result()
 
-    sample_events: list[tuple[int, float, float | None, float, str]] = []
+    sample_events: list[tuple[int, float, float | None, float, str, bool]] = []
     daily_delta: dict[str, float] = {}
     daily_peak: dict[str, float] = {}
     monthly_delta: dict[str, float] = {}
@@ -1190,21 +1264,32 @@ def server_traffic_history(
     baseline_used = prev_used
     baseline_est = prev_est
     prev_t = start_ts
+    prev_sample_t = int(seed["ts"]) if seed is not None else first_ts
     prev_st_iter = prev_status
 
     for idx_i, row in enumerate(items):
         ts_val = int(row["ts"])
         used_val = float(row["used"] or 0.0)
         est_raw = row.get("est_used")
-        est_val = max(used_val, float(est_raw)) if est_raw is not None else None
         st_val = str(row["status"] or "")
+        is_reset = False
         if idx_i == 0 and seed is None:
             seg = 0.0
+            eff_used = used_val
         elif used_val >= prev_used:
             seg = used_val - prev_used
-        else:
+            eff_used = used_val
+        elif _is_billing_reset(prev_used, used_val, prev_sample_t, ts_val):
             # 跨月清零：新月从 0 涨到 used_val
             seg = used_val
+            eff_used = used_val
+            is_reset = True
+        else:
+            # 同账期内偶发微小回退（如历史同秒并发乱序或陈旧快照）：忽略倒挂避免误算清零
+            seg = 0.0
+            eff_used = prev_used
+
+        est_val = max(eff_used, float(est_raw)) if est_raw is not None else None
 
         dt_sec = max(0, ts_val - prev_t)
         if prev_st_iter == "Running" or (not prev_st_iter and st_val == "Running"):
@@ -1213,7 +1298,7 @@ def server_traffic_history(
         total_delta += seg
         dkey = _day_key(ts_val)
         daily_delta[dkey] = daily_delta.get(dkey, 0.0) + seg
-        daily_peak[dkey] = max(daily_peak.get(dkey, 0.0), used_val)
+        daily_peak[dkey] = max(daily_peak.get(dkey, 0.0), eff_used)
         mkey = _month_key(ts_val)
         monthly_delta[mkey] = monthly_delta.get(mkey, 0.0) + seg
 
@@ -1221,9 +1306,10 @@ def server_traffic_history(
             h2 = (dt.datetime.fromtimestamp(ts_val, tz=tz).hour // 2) * 2
             hourly2_delta[h2] = hourly2_delta.get(h2, 0.0) + seg
 
-        sample_events.append((ts_val, used_val, est_val, seg, st_val))
-        prev_used = used_val
+        sample_events.append((ts_val, eff_used, est_val, seg, st_val, is_reset))
+        prev_used = eff_used
         prev_t = ts_val
+        prev_sample_t = ts_val
         if st_val:
             prev_st_iter = st_val
 
@@ -1245,8 +1331,8 @@ def server_traffic_history(
         edge = int(start_ts + b * step) if b < buckets - 1 else now
         bucket_delta = 0.0
         while ev_idx < n_ev and sample_events[ev_idx][0] <= edge:
-            _, u_val, e_val, seg_val, st_val = sample_events[ev_idx]
-            if u_val < cur_used - 1.0 and e_val is None:
+            _, u_val, e_val, seg_val, st_val, ev_reset = sample_events[ev_idx]
+            if (ev_reset or u_val < cur_used - 1.0) and e_val is None:
                 # 跨月清零且无新探针采样：不把上月高估算带进新月
                 cur_est = None
             cur_used = u_val
@@ -1675,8 +1761,22 @@ def set_dns_state(record: str, ip: str, status: str, at: int | None = None) -> N
 
 def list_groups() -> list[dict[str, Any]]:
     groups = [dict(row) for row in db.query("SELECT * FROM shift_groups ORDER BY id")]
+    if not groups:
+        return groups
+    rows = db.query(
+        "SELECT m.id, m.group_id, m.server_id, m.position, m.hours, m.enabled, "
+        "m.slot_name, m.start_time, m.end_time, m.days, "
+        "s.label, s.instance_id, s.region_id, s.site, s.instance_status, s.stop_mode, s.stopped_mode, "
+        "s.public_ip, s.public_ipv6, s.traffic_used, s.quota_gb, s.threshold_gb, s.status_checked_at "
+        "FROM shift_members m LEFT JOIN servers s ON s.id=m.server_id "
+        "ORDER BY m.group_id, m.position"
+    )
+    by_gid: dict[int, list[dict[str, Any]]] = {}
+    for row in rows:
+        item = dict(row)
+        by_gid.setdefault(int(item["group_id"]), []).append(item)
     for group in groups:
-        group["members"] = list_members(int(group["id"]))
+        group["members"] = by_gid.get(int(group["id"]), [])
     return groups
 
 
@@ -2021,8 +2121,22 @@ BALANCE_OFF_ACTIONS = ("keep", "stop")
 
 def list_balance_groups() -> list[dict[str, Any]]:
     groups = [dict(row) for row in db.query("SELECT * FROM balance_groups ORDER BY id")]
+    if not groups:
+        return groups
+    rows = db.query(
+        "SELECT m.id, m.group_id, m.server_id, m.position, m.off_action, m.enabled, "
+        "s.label, s.instance_id, s.region_id, s.site, s.instance_status, s.stop_mode, "
+        "s.stopped_mode, s.public_ip, s.public_ipv6, s.traffic_used, s.quota_gb, s.threshold_gb, "
+        "s.status_checked_at, s.traffic_checked_at "
+        "FROM balance_members m LEFT JOIN servers s ON s.id=m.server_id "
+        "ORDER BY m.group_id, m.position"
+    )
+    by_gid: dict[int, list[dict[str, Any]]] = {}
+    for row in rows:
+        item = dict(row)
+        by_gid.setdefault(int(item["group_id"]), []).append(item)
     for group in groups:
-        group["members"] = list_balance_members(int(group["id"]))
+        group["members"] = by_gid.get(int(group["id"]), [])
     return groups
 
 

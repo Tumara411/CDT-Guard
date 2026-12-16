@@ -1,7 +1,8 @@
-import { useState } from 'react'
+import { Suspense, lazy, useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   BarChart3,
+  Check,
   GripVertical,
   Globe2,
   Hand,
@@ -17,6 +18,7 @@ import {
   RefreshCw,
   Repeat,
   Scale,
+  Search,
   Server as ServerIcon,
   Trash2,
   TrendingUp,
@@ -44,10 +46,18 @@ import {
   statusTone,
   stoppedModeLabel,
 } from './ui'
-import TrafficHistoryModal, {
-  pickDefaultAnalysisServer,
-  type DrawerTab,
-} from './TrafficHistoryModal'
+import { pickDefaultAnalysisServer, type DrawerTab } from '../lib/analysis'
+
+const TrafficHistoryModal = lazy(() => import('./TrafficHistoryModal'))
+const SERVERS_VIEW_KEY = 'cdt_servers_view'
+
+function readStoredServersView(): ViewMode {
+  try {
+    return localStorage.getItem(SERVERS_VIEW_KEY) === 'list' ? 'list' : 'card'
+  } catch {
+    return 'card'
+  }
+}
 
 /**
  * 归属胶囊：卡片和列表共用这一份。
@@ -151,15 +161,41 @@ export default function ServersView({
   defaultPingHours = 6,
   onOpenProbeSettings,
 }: Props) {
-  const [viewMode, setViewMode] = useState<ViewMode>('card')
+  const [viewMode, setViewMode] = useState<ViewMode>(() => readStoredServersView())
   // 归属筛选：'all' = 不过滤，其余见 ownerKeyOf
   const [ownerKey, setOwnerKey] = useState<string>('all')
-  // 拖拽排序：记录当前被拖的 id 与悬停目标 id，用于视觉反馈与松手换位
+  const [query, setQuery] = useState('')
+  // 拖拽排序：仅在按住手柄时 arm draggable，允许卡片内自由划选文本
+  const [dragArmedId, setDragArmedId] = useState<number | null>(null)
   const [dragId, setDragId] = useState<number | null>(null)
   const [overId, setOverId] = useState<number | null>(null)
+  const [copiedKey, setCopiedKey] = useState<string>('')
+  const copyTimerRef = useRef<number>(0)
   const [historyState, setHistoryState] = useState<{ server: Server; tab: DrawerTab } | null>(null)
   const openHistory = (srv: Server, tab: DrawerTab = 'cdt') =>
     setHistoryState({ server: srv, tab: tab === 'probe' && srv.probe ? 'probe' : 'cdt' })
+
+  useEffect(() => () => {
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current)
+  }, [])
+
+  const switchViewMode = (next: ViewMode) => {
+    setViewMode(next)
+    try {
+      localStorage.setItem(SERVERS_VIEW_KEY, next)
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const copyText = (key: string, text: string) => {
+    if (!text) return
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopiedKey(key)
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => setCopiedKey(''), 1400)
+    }).catch(() => {})
+  }
 
   const ownerOf = (server: Server): Managed | null => owners.get(server.id) ?? server.managed ?? null
 
@@ -175,10 +211,18 @@ export default function ServersView({
 
   // 选中的这一档没了（最后一台机器移出该流程）就退回「全部」，别停在空列表上
   const activeKey = ownerKey === 'all' || counted.has(ownerKey) ? ownerKey : 'all'
-  const visible =
-    activeKey === 'all'
-      ? servers
-      : servers.filter((server) => ownerKeyOf(ownerOf(server)) === activeKey)
+  const qLower = query.trim().toLowerCase()
+  const visible = servers.filter((server) => {
+    if (activeKey !== 'all' && ownerKeyOf(ownerOf(server)) !== activeKey) return false
+    if (!qLower) return true
+    return (
+      server.label.toLowerCase().includes(qLower) ||
+      (server.public_ip || '').toLowerCase().includes(qLower) ||
+      (server.instance_id || '').toLowerCase().includes(qLower) ||
+      (server.region_id || '').toLowerCase().includes(qLower) ||
+      regionLabel(server.region_id).toLowerCase().includes(qLower)
+    )
+  })
   const idleCount = counted.get('free') ?? 0
 
   function handleDrop(targetId: number) {
@@ -220,13 +264,25 @@ export default function ServersView({
           </p>
         </div>
         <div className="page-actions">
+          {servers.length >= 4 && (
+            <label className="server-search-wrap" aria-label="搜索实例">
+              <Search size={13} />
+              <input
+                type="search"
+                className="server-search-input"
+                placeholder="搜名称 / IP / 地域…"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+              />
+            </label>
+          )}
           {servers.length > 1 && (
             <div className="view-toggle" role="group" aria-label="视图切换">
               <button
                 type="button"
                 className={`btn sm${viewMode === 'card' ? ' primary' : ''}`}
                 title="卡片视图"
-                onClick={() => setViewMode('card')}
+                onClick={() => switchViewMode('card')}
               >
                 <LayoutGrid size={13} /> 卡片
               </button>
@@ -234,7 +290,7 @@ export default function ServersView({
                 type="button"
                 className={`btn sm${viewMode === 'list' ? ' primary' : ''}`}
                 title="列表视图"
-                onClick={() => setViewMode('list')}
+                onClick={() => switchViewMode('list')}
               >
                 <List size={13} /> 列表
               </button>
@@ -307,6 +363,8 @@ export default function ServersView({
           owners={owners}
           busyId={busyId}
           billingId={billingId}
+          copiedKey={copiedKey}
+          onCopy={copyText}
           onEdit={onEdit}
           onDelete={onDelete}
           onRefresh={onRefresh}
@@ -330,8 +388,12 @@ export default function ServersView({
                   dragId === server.id ? ' dragging' : ''
                 }${overId === server.id ? ' drag-over' : ''}`}
                 key={server.id}
-                draggable
+                draggable={dragArmedId === server.id && !qLower}
                 onDragStart={(event) => {
+                  if (qLower) {
+                    event.preventDefault()
+                    return
+                  }
                   setDragId(server.id)
                   event.dataTransfer.effectAllowed = 'move'
                   // Firefox 需要设置 data 才会真正启动拖拽
@@ -347,15 +409,29 @@ export default function ServersView({
                 }}
                 onDrop={(event) => {
                   event.preventDefault()
+                  setDragArmedId(null)
                   handleDrop(server.id)
                 }}
                 onDragEnd={() => {
+                  setDragArmedId(null)
                   setDragId(null)
                   setOverId(null)
                 }}
+                onPointerUp={() => setDragArmedId(null)}
+                onMouseLeave={() => {
+                  if (dragId === null) setDragArmedId(null)
+                }}
               >
                 <div className="head">
-                  <GripVertical size={13} className="drag-handle" aria-hidden />
+                  <span
+                    className="drag-handle-wrap"
+                    title={qLower ? '清空搜索后可拖拽排序' : '按住拖拽排序'}
+                    onPointerDown={() => {
+                      if (!qLower) setDragArmedId(server.id)
+                    }}
+                  >
+                    <GripVertical size={13} className="drag-handle" aria-hidden />
+                  </span>
                   <Badge tone={statusTone(server.instance_status)} pulse={running}>
                     {statusLabel(server.instance_status, server.stopped_mode)}
                   </Badge>
@@ -395,18 +471,48 @@ export default function ServersView({
 
                 {/* 身份行：IP + 地域/站点简洁呈现，实例 ID 弱化收于副行避免胶囊堆叠 */}
                 <div className="meta-line">
-                  <span className="inst-ip-text" title="公网 IP">
-                    {server.public_ip || '无公网 IP'}
-                  </span>
+                  {server.public_ip ? (
+                    <button
+                      type="button"
+                      className="copy-inline inst-ip-text"
+                      title="点击复制公网 IP"
+                      onClick={() => copyText(`ip:${server.id}`, server.public_ip)}
+                    >
+                      {server.public_ip}
+                      {copiedKey === `ip:${server.id}` && (
+                        <span className="copied-pill">
+                          <Check size={10} /> 已复制
+                        </span>
+                      )}
+                    </button>
+                  ) : (
+                    <span className="inst-ip-text" title="公网 IP">
+                      无公网 IP
+                    </span>
+                  )}
                   <span className="card-region meta-right" title={server.region_id}>
                     <MapPin size={11} />
                     {regionLabel(server.region_id)}
                   </span>
                 </div>
                 <div className="meta-line">
-                  <span className="server-id-subtle" title={server.instance_id}>
-                    {server.instance_id || '未填实例 ID'}
-                  </span>
+                  {server.instance_id ? (
+                    <button
+                      type="button"
+                      className="copy-inline server-id-subtle"
+                      title={`点击复制实例 ID：${server.instance_id}`}
+                      onClick={() => copyText(`id:${server.id}`, server.instance_id)}
+                    >
+                      {server.instance_id}
+                      {copiedKey === `id:${server.id}` && (
+                        <span className="copied-pill">
+                          <Check size={10} /> 已复制
+                        </span>
+                      )}
+                    </button>
+                  ) : (
+                    <span className="server-id-subtle">未填实例 ID</span>
+                  )}
                   <span
                     className={`site-tag meta-right ${server.site === 'international' ? 'intl' : ''}`}
                   >
@@ -551,18 +657,20 @@ export default function ServersView({
       )}
 
       {historyState && (
-        <TrafficHistoryModal
-          server={servers.find((s) => s.id === historyState.server.id) ?? historyState.server}
-          servers={servers}
-          initialTab={historyState.tab}
-          defaultPingHours={defaultPingHours}
-          probeEnabled={probeEnabled}
-          onOpenProbeSettings={onOpenProbeSettings}
-          onSelectServer={(next) =>
-            setHistoryState((prev) => (prev ? { ...prev, server: next } : null))
-          }
-          onClose={() => setHistoryState(null)}
-        />
+        <Suspense fallback={null}>
+          <TrafficHistoryModal
+            server={servers.find((s) => s.id === historyState.server.id) ?? historyState.server}
+            servers={servers}
+            initialTab={historyState.tab}
+            defaultPingHours={defaultPingHours}
+            probeEnabled={probeEnabled}
+            onOpenProbeSettings={onOpenProbeSettings}
+            onSelectServer={(next) =>
+              setHistoryState((prev) => (prev ? { ...prev, server: next } : null))
+            }
+            onClose={() => setHistoryState(null)}
+          />
+        </Suspense>
       )}
     </>
   )
@@ -574,6 +682,8 @@ function ServerTable({
   owners,
   busyId,
   billingId,
+  copiedKey,
+  onCopy,
   onEdit,
   onDelete,
   onRefresh,
@@ -586,6 +696,8 @@ function ServerTable({
   owners: Map<number, Managed>
   busyId: number | null
   billingId: number | null
+  copiedKey: string
+  onCopy: (key: string, text: string) => void
   onEdit: (server: Server) => void
   onDelete: (server: Server) => void
   onRefresh: (server: Server) => void
@@ -664,7 +776,23 @@ function ServerTable({
                       并成一列后横向省下约 120px，正好让给左边的实例名。
                       data-label 比表头的「IP / 域名」短一截 —— 手机上标签只有 68px，长了会压到数值 */}
                   <div className="server-table-net">
-                    <span className="addr-chip">{server.public_ip || '—'}</span>
+                    {server.public_ip ? (
+                      <button
+                        type="button"
+                        className="copy-inline addr-chip"
+                        title="点击复制公网 IP"
+                        onClick={() => onCopy(`tbl-ip:${server.id}`, server.public_ip)}
+                      >
+                        {server.public_ip}
+                        {copiedKey === `tbl-ip:${server.id}` && (
+                          <span className="copied-pill">
+                            <Check size={10} /> 已复制
+                          </span>
+                        )}
+                      </button>
+                    ) : (
+                      <span className="addr-chip">—</span>
+                    )}
                     <div className="server-table-dns">
                       {/* 与卡片同一套数据：换班组绑定的域名只出现在当班那台 */}
                       {dnsRecords(server.dns_record).map((record) => (

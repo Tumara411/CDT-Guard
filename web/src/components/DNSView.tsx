@@ -251,9 +251,24 @@ export default function DNSView({
   const [draft, setDraft] = useState('')
   const [draftType, setDraftType] = useState<'A' | 'AAAA'>('A')
   const [saving, setSaving] = useState(false)
-  // 拖拽排序：记录当前被拖的记录名与悬停目标，用于视觉反馈与松手换位
+  // 拖拽排序：仅在按住手柄时 arm draggable，允许域名自由划选与点击复制
+  const [dragArmedRecord, setDragArmedRecord] = useState<string | null>(null)
   const [dragRecord, setDragRecord] = useState<string | null>(null)
   const [overRecord, setOverRecord] = useState<string | null>(null)
+  const [copiedRecord, setCopiedRecord] = useState<string>('')
+  const copyTimerRef = useRef<number>(0)
+
+  useEffect(() => () => {
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current)
+  }, [])
+
+  function copyRecord(recordName: string) {
+    void navigator.clipboard?.writeText(recordName).then(() => {
+      setCopiedRecord(recordName)
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => setCopiedRecord(''), 1400)
+    }).catch(() => {})
+  }
 
   function handleDrop(target: string) {
     if (!dragRecord || dragRecord === target) {
@@ -455,7 +470,7 @@ export default function DNSView({
                   dragRecord === record.record ? ' dragging' : ''
                 }${overRecord === record.record ? ' drag-over' : ''}`}
                 key={record.record}
-                draggable
+                draggable={dragArmedRecord === record.record}
                 onDragStart={(event) => {
                   setDragRecord(record.record)
                   event.dataTransfer.effectAllowed = 'move'
@@ -472,17 +487,41 @@ export default function DNSView({
                 }}
                 onDrop={(event) => {
                   event.preventDefault()
+                  setDragArmedRecord(null)
                   handleDrop(record.record)
                 }}
                 onDragEnd={() => {
+                  setDragArmedRecord(null)
                   setDragRecord(null)
                   setOverRecord(null)
                 }}
+                onPointerUp={() => setDragArmedRecord(null)}
+                onMouseLeave={() => {
+                  if (dragRecord === null) setDragArmedRecord(null)
+                }}
               >
                 <div className="dns-row-head">
-                  <GripVertical size={13} className="drag-handle" aria-hidden />
+                  <span
+                    className="drag-handle-wrap"
+                    title="按住拖拽排序"
+                    onPointerDown={() => setDragArmedRecord(record.record)}
+                  >
+                    <GripVertical size={13} className="drag-handle" aria-hidden />
+                  </span>
                   <Globe2 size={15} style={{ color: 'var(--accent)', flex: 'none' }} />
-                  <code className="dns-name">{record.record}</code>
+                  <button
+                    type="button"
+                    className="copy-inline dns-name"
+                    title="点击复制域名"
+                    onClick={() => copyRecord(record.record)}
+                  >
+                    <code>{record.record}</code>
+                    {copiedRecord === record.record && (
+                      <span className="copied-pill">
+                        <Check size={10} /> 已复制
+                      </span>
+                    )}
+                  </button>
                   <button
                     type="button"
                     className="dns-tag"

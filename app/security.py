@@ -121,6 +121,8 @@ def _load_master_key() -> bytes:
 
 _MASTER_KEY: bytes | None = None
 _KEY_LOCK = threading.Lock()
+_AESGCM_KEY: bytes | None = None
+_AESGCM_INST: AESGCM | None = None
 
 
 def master_key() -> bytes:
@@ -132,12 +134,26 @@ def master_key() -> bytes:
     return _MASTER_KEY
 
 
+def _cipher() -> AESGCM:
+    """复用当前主密钥对应的 AESGCM 实例；若主密钥被轮换/重置则自动重建。"""
+    global _AESGCM_KEY, _AESGCM_INST
+    key = master_key()
+    inst = _AESGCM_INST
+    if inst is None or _AESGCM_KEY != key:
+        with _KEY_LOCK:
+            if _AESGCM_INST is None or _AESGCM_KEY != key:
+                _AESGCM_INST = AESGCM(key)
+                _AESGCM_KEY = key
+            inst = _AESGCM_INST
+    return inst
+
+
 def encrypt(plain: str) -> str:
     """返回 `v1:<base64(nonce+ct)>`；空串原样返回，方便前端「留空表示不修改」。"""
     if plain is None or plain == "":
         return ""
     nonce = os.urandom(12)
-    blob = AESGCM(master_key()).encrypt(nonce, plain.encode(), None)
+    blob = _cipher().encrypt(nonce, plain.encode(), None)
     return "v1:" + base64.b64encode(nonce + blob).decode()
 
 
@@ -148,7 +164,7 @@ def decrypt(stored: str) -> str:
         # 兼容历史明文
         return stored
     raw = base64.b64decode(stored[3:])
-    return AESGCM(master_key()).decrypt(raw[:12], raw[12:], None).decode()
+    return _cipher().decrypt(raw[:12], raw[12:], None).decode()
 
 
 def mask(secret: str) -> str:

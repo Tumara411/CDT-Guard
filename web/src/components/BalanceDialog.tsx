@@ -9,7 +9,7 @@ import {
   TriangleAlert,
 } from 'lucide-react'
 import { api, post, SLOW_TIMEOUT_MS } from '../api'
-import type { BalanceGroup, Server } from '../types'
+import type { BalanceGroup, Managed, Server } from '../types'
 import { Modal, Switch } from './ui'
 import ServerPicker from './ServerPicker'
 
@@ -39,11 +39,12 @@ const DIFF_OPTIONS = [1, 5, 10, 30, 50]
 type Props = {
   group: BalanceGroup | null
   servers: Server[]
+  owners?: ReadonlyMap<number, Managed>
   onClose: () => void
   onSaved: (message: string) => void
 }
 
-export default function BalanceDialog({ group, servers, onClose, onSaved }: Props) {
+export default function BalanceDialog({ group, servers, owners, onClose, onSaved }: Props) {
   const editing = Boolean(group && group.id)
   const [name, setName] = useState(group?.name ?? '均衡组')
   const [enabled, setEnabled] = useState(group?.enabled ?? true)
@@ -361,6 +362,7 @@ export default function BalanceDialog({ group, servers, onClose, onSaved }: Prop
       {picking !== null && (
         <ServerPicker
           servers={servers}
+          owners={owners}
           currentKind="balance"
           currentGroupId={group?.id || undefined}
           taken={

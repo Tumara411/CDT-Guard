@@ -1904,13 +1904,18 @@ class Engine:
         if not settled_before:
             repo.add_event_progress(event_id, f"当班 {duty.get('label')} 已开机", once=True)
 
-        # 预热豁免集合：若已进入下一班的 Pre-Warm 窗口，豁免正在预热的下一班机不被 Step 5 误停
+        # 预热豁免集合：若已进入下一班的 Pre-Warm 窗口，豁免正在预热的下一班机不被 Step 5 误停；
+        # 若回滚时显式保留了异常新机用于排障（keep_failed_running），同样豁免不被稳态巡检误停。
         exempt_ids: set[int] = set()
         prewarm_sid = int(run.get("prewarm_server_id") or 0)
         if prewarm_sid and prewarm_sid != int(duty["id"]):
             lead_sec = int(group.get("prewarm_sec") or 0)
             if self._is_zero_downtime(group) and lead_sec > 0 and upcoming_shift(group, now_ts, lead_sec + 60) is not None:
                 exempt_ids.add(prewarm_sid)
+        for srv_other in others:
+            oid = int(srv_other["id"])
+            if repo.get_flag(f"shift_keep_running:{group_id}:{slot_key}:{oid}"):
+                exempt_ids.add(oid)
 
         # 无损换班流水线（pipeline_mode == "zero_downtime"）：
         # 先主动探活门禁 → 再原子并发切流 → 保留旧机热排空（前 60s Canary 自动热回滚）→ 优雅软停旧机
@@ -2113,17 +2118,27 @@ class Engine:
             and not manual_switch
         )
         first_settle = ready and not settled_before and not recovered
+        preserved_rollback = (
+            ready
+            and str(run.get("phase") or "") == PHASE_ROLLED_BACK
+            and int(run.get("duty_server_id") or 0) == int(duty["id"])
+            and not failover_flag
+        )
         if not ready:
             phase = PHASE_SWITCHING
         elif failover_flag:
             # 真·流量超限转移优先：手动切的班次后续又超限，那也是故障转移
             phase = PHASE_FAILOVER
+        elif preserved_rollback:
+            # 回滚态进入稳态巡检时保留「已回滚」徽章与原回滚原因，不被误洗成 settled
+            phase = PHASE_ROLLED_BACK
         else:
             # 手动切完也归「已完成」：徽章写「手动换班」会让人以为还在切，
             # 这次是人切的这件事，事件标题和报告标题里已经说清楚了。
             phase = PHASE_SETTLED
         stage = "" if ready else "stopping_standby"
 
+        note_kwargs: dict[str, Any] = {"note": str(run.get("note") or "")} if preserved_rollback else {}
         repo.upsert_run(
             group_id,
             slot_key,
@@ -2134,6 +2149,7 @@ class Engine:
             standby_server_ids=_encode_ids(others),
             failover=failover_flag,
             attempts=int(run.get("attempts") or 0) + 1,
+            **note_kwargs,
             **(restart_clock if not ready else {}),
         )
 
@@ -2976,6 +2992,11 @@ class Engine:
         cur_run = repo.get_run(group_id, slot_key) or {}
         rb_count = int(cur_run.get("rollback_count") or 0) + 1
 
+        keep_key = f"shift_keep_running:{group_id}:{slot_key}:{bad_id}"
+        if keep_failed_running:
+            repo.set_flag(keep_key)
+        else:
+            repo.clear_flag(keep_key)
         if not keep_failed_running and old_running:
             try:
                 self._flush_calibration(bad_id)

@@ -51,7 +51,8 @@ export default function KeepaliveView({
   onAction,
   onRefresh,
 }: Props) {
-  const available = servers.length - keepalives.length
+  const keepaliveIds = new Set(keepalives.map((item) => item.server_id))
+  const available = servers.filter((s) => !keepaliveIds.has(s.id) && !groupedIds.has(s.id)).length
 
   return (
     <>

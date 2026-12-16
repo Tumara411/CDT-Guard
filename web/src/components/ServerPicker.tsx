@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Check, HeartPulse, TriangleAlert } from 'lucide-react'
 import { del } from '../api'
 import { ownerBase, ownerIcon, ownerLabel, ownerTone } from '../owners'
-import type { Server } from '../types'
+import type { Managed, Server } from '../types'
 import { Modal, OwnerIcon } from './ui'
 
 type Props = {
@@ -16,6 +16,8 @@ type Props = {
   currentGroupId?: number
   /** 本组其它行已经占用的实例 id，避免同一台被选两次 */
   taken: Set<number>
+  /** 全量归属表（含停用组员），优先于 server.managed */
+  owners?: ReadonlyMap<number, Managed>
   onClose: () => void
   onPick: (server: Server) => void
   /** 取消保活成功后通知父级刷新实例归属 */
@@ -34,6 +36,7 @@ export default function ServerPicker({
   currentKind = 'group',
   currentGroupId,
   taken,
+  owners,
   onClose,
   onPick,
   onKeepaliveCleared,
@@ -44,7 +47,8 @@ export default function ServerPicker({
 
   function pick(server: Server) {
     setError('')
-    if (server.managed?.kind === 'keepalive') {
+    const owner = owners?.get(server.id) ?? server.managed ?? null
+    if (owner?.kind === 'keepalive') {
       setConfirming(server)
       return
     }
@@ -52,7 +56,8 @@ export default function ServerPicker({
   }
 
   async function dropKeepalive(server: Server) {
-    const keepaliveId = server.managed?.keepalive_id
+    const owner = owners?.get(server.id) ?? server.managed ?? null
+    const keepaliveId = owner?.keepalive_id
     if (!keepaliveId) {
       setError('这条保活记录没有 ID，请到「单机保活」页手动移出后再选')
       return
@@ -135,7 +140,7 @@ export default function ServerPicker({
       ) : (
         <div className="server-pick-list">
           {servers.map((server) => {
-            const owner = server.managed ?? null
+            const owner = owners?.get(server.id) ?? server.managed ?? null
             // 本组自己的成员可以留在这里（编辑已有组时不至于把自己的机器灰掉）
             const sameGroup =
               owner?.kind === currentKind &&

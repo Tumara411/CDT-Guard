@@ -103,8 +103,11 @@ def create_app() -> FastAPI:
                 theme = "system"
             return "<script>window.__BOOT_THEME__=" + json.dumps(theme) + ";</script>"
 
+        _index_cache: tuple[int, str] | None = None
+
         @app.get("/{full_path:path}")
         def spa(full_path: str):  # noqa: ANN202
+            nonlocal _index_cache
             if full_path.startswith("api/"):
                 return JSONResponse(status_code=404, content={"error": {"code": "not_found", "message": "接口不存在"}})
             candidate = (static / full_path).resolve()
@@ -113,8 +116,10 @@ def create_app() -> FastAPI:
                 return FileResponse(candidate)
             # 统一单套「墨池 · Claude (Inkpond)」前端构建
             entry = static / "index.html"
-            html = entry.read_text(encoding="utf-8")
-            return HTMLResponse(html.replace("<head>", "<head>" + _boot_script(), 1))
+            mtime_ns = entry.stat().st_mtime_ns
+            if _index_cache is None or _index_cache[0] != mtime_ns:
+                _index_cache = (mtime_ns, entry.read_text(encoding="utf-8"))
+            return HTMLResponse(_index_cache[1].replace("<head>", "<head>" + _boot_script(), 1))
     else:
 
         @app.get("/")

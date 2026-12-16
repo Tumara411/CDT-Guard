@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Check,
@@ -34,18 +34,20 @@ import type {
 } from './types'
 import Auth from './components/Auth'
 import DashboardView from './components/DashboardView'
-import KeepaliveView from './components/KeepaliveView'
-import KeepaliveDialog from './components/KeepaliveDialog'
-import ServersView from './components/ServersView'
-import ShiftView from './components/ShiftView'
-import ServerDialog from './components/ServerDialog'
-import BalanceDialog from './components/BalanceDialog'
-import BalanceView from './components/BalanceView'
-import GroupDialog from './components/GroupDialog'
-import SettingsView, { type SettingsTab } from './components/SettingsView'
 import ConfirmDialog from './components/ConfirmDialog'
-import DNSView from './components/DNSView'
+import type { SettingsTab } from './components/SettingsView'
 import { Badge, Modal, OwnerIcon } from './components/ui'
+
+const KeepaliveView = lazy(() => import('./components/KeepaliveView'))
+const KeepaliveDialog = lazy(() => import('./components/KeepaliveDialog'))
+const ServersView = lazy(() => import('./components/ServersView'))
+const ShiftView = lazy(() => import('./components/ShiftView'))
+const ServerDialog = lazy(() => import('./components/ServerDialog'))
+const BalanceDialog = lazy(() => import('./components/BalanceDialog'))
+const BalanceView = lazy(() => import('./components/BalanceView'))
+const GroupDialog = lazy(() => import('./components/GroupDialog'))
+const SettingsView = lazy(() => import('./components/SettingsView'))
+const DNSView = lazy(() => import('./components/DNSView'))
 import { ownerIcon, ownerLabel, ownerTone } from './owners'
 import { syncClock } from './time'
 import { applyScene, applyTheme, readStoredScene, watchSystemTheme } from './theme'
@@ -396,14 +398,21 @@ export default function App() {
         })
     }
 
-    polling.current = window.setInterval(() => {
-      // 页面切到后台标签页时暂停轮询，节省客户端电量与后端数据库读取
-      if (document.hidden) return
-      pollOnce()
-    }, probeActive ? PROBE_REFRESH_MS : REFRESH_MS)
+    const periodMs = probeActive ? PROBE_REFRESH_MS : REFRESH_MS
+    const startInterval = () => {
+      if (polling.current) window.clearInterval(polling.current)
+      polling.current = window.setInterval(() => {
+        if (!document.hidden) pollOnce()
+      }, periodMs)
+    }
+    startInterval()
 
     const onVisibility = () => {
-      if (!document.hidden) pollOnce()
+      if (!document.hidden) {
+        pollOnce()
+        // 切回前台时重置周期计时器，避免刚拉完立即又撞上旧定时器
+        startInterval()
+      }
     }
     document.addEventListener('visibilitychange', onVisibility)
 
@@ -844,6 +853,22 @@ export default function App() {
     guardSettingsDirty('退出登录', () => void doLogout())
   }
 
+  const keepaliveIds = useMemo(
+    () => new Set(overview?.keepalives.map((item) => item.server_id) ?? []),
+    [overview?.keepalives],
+  )
+  // 已编进换班组或均衡组的机器按对应流程自动启停，单机保活会自动让位，界面上不再给"加入"入口
+  const groupedIds = useMemo(
+    () =>
+      new Set([
+        ...(overview?.groups.flatMap((group) => group.members.map((member) => member.server_id)) ?? []),
+        ...(overview?.balances ?? []).flatMap((group) => group.members.map((member) => member.server_id)),
+      ]),
+    [overview?.groups, overview?.balances],
+  )
+  // 全量归属（含停用的组员）：实例管理顶部的归属筛选、加入保活选择器都用这一份
+  const owners = useMemo(() => (overview ? ownerMap(overview) : new Map<number, Managed>()), [overview])
+
   if (phase === 'loading') {
     return (
       <div className="boot">
@@ -885,14 +910,6 @@ export default function App() {
       </div>
     )
   }
-
-  const keepaliveIds = new Set(overview.keepalives.map((item) => item.server_id))
-  // 已编进换班组的机器按班次自动启停，单机保活会自动让位，界面上不再给"加入"入口
-  const groupedIds = new Set(
-    overview.groups.flatMap((group) => group.members.map((member) => member.server_id)),
-  )
-  // 全量归属（含停用的组员）：实例管理顶部的归属筛选、加入保活选择器都用这一份
-  const owners = ownerMap(overview)
 
   // 侧栏一行：图标 + 名称 +（有东西才显示的）数量胶囊。
   // 上段页面和下段托管方式共用这一份，避免两处各写一遍、样式慢慢走偏。
@@ -1060,108 +1077,110 @@ export default function App() {
           />
         )}
 
-        {view === 'keepalive' && (
-          <KeepaliveView
-            keepalives={overview.keepalives}
-            servers={overview.servers}
-            groupedIds={groupedIds}
-            busyId={busyServer}
-            togglingId={busyKeepalive}
-            onAdd={() => setKeepalivePicker(true)}
-            onToggle={toggleKeepalive}
-            onEdit={(item) => setKeepaliveDialog({ server: null, item })}
-            onRemove={removeKeepalive}
-            onAction={serverAction}
-            onRefresh={refreshServer}
-          />
-        )}
+        <Suspense fallback={null}>
+          {view === 'keepalive' && (
+            <KeepaliveView
+              keepalives={overview.keepalives}
+              servers={overview.servers}
+              groupedIds={groupedIds}
+              busyId={busyServer}
+              togglingId={busyKeepalive}
+              onAdd={() => setKeepalivePicker(true)}
+              onToggle={toggleKeepalive}
+              onEdit={(item) => setKeepaliveDialog({ server: null, item })}
+              onRemove={removeKeepalive}
+              onAction={serverAction}
+              onRefresh={refreshServer}
+            />
+          )}
 
-        {view === 'shift' && (
-          <ShiftView
-            groups={overview.groups}
-            serverCount={overview.servers.length}
-            monthDays={overview.month_days}
-            busyId={busyGroup}
-            onAdd={() => setGroupDialog({ open: true, group: null })}
-            onEdit={(group) => setGroupDialog({ open: true, group })}
-            onDelete={deleteGroup}
-            onSwitch={switchGroup}
-            onRollback={rollbackGroup}
-          />
-        )}
+          {view === 'shift' && (
+            <ShiftView
+              groups={overview.groups}
+              serverCount={overview.servers.length}
+              monthDays={overview.month_days}
+              busyId={busyGroup}
+              onAdd={() => setGroupDialog({ open: true, group: null })}
+              onEdit={(group) => setGroupDialog({ open: true, group })}
+              onDelete={deleteGroup}
+              onSwitch={switchGroup}
+              onRollback={rollbackGroup}
+            />
+          )}
 
-        {view === 'balance' && (
-          <BalanceView
-            groups={overview.balances ?? []}
-            serverCount={overview.servers.length}
-            busyId={busyBalance}
-            onAdd={() => setBalanceDialog({ open: true, group: null })}
-            onEdit={(group) => setBalanceDialog({ open: true, group })}
-            onDelete={deleteBalance}
-            onSwitch={switchBalance}
-          />
-        )}
+          {view === 'balance' && (
+            <BalanceView
+              groups={overview.balances ?? []}
+              serverCount={overview.servers.length}
+              busyId={busyBalance}
+              onAdd={() => setBalanceDialog({ open: true, group: null })}
+              onEdit={(group) => setBalanceDialog({ open: true, group })}
+              onDelete={deleteBalance}
+              onSwitch={switchBalance}
+            />
+          )}
 
-        {view === 'servers' && (
-          <ServersView
-            servers={overview.servers}
-            owners={owners}
-            busyId={busyServer}
-            billingId={billingServer}
-            onAdd={() => setServerDialog({ open: true, server: null })}
-            onEdit={(server) => setServerDialog({ open: true, server })}
-            onDelete={deleteServer}
-            onRefresh={(server) => refreshServer(server.id)}
-            onAction={(server, action) => serverAction(server.id, action)}
-            onBilling={serverBilling}
-            onReorder={reorderServers}
-            probeEnabled={Boolean(overview.probe?.enabled)}
-            defaultPingHours={overview.probe?.ping_hours ?? 6}
-            onOpenProbeSettings={() => {
-              setSettingsTab('integrations')
-              goTo('settings')
-            }}
-            onAddToKeepalive={(server) => {
-              if (keepaliveIds.has(server.id)) {
-                toast('这台已经在单机保活里了', 'info')
-                return
-              }
-              openKeepaliveDialog(server)
-            }}
-          />
-        )}
+          {view === 'servers' && (
+            <ServersView
+              servers={overview.servers}
+              owners={owners}
+              busyId={busyServer}
+              billingId={billingServer}
+              onAdd={() => setServerDialog({ open: true, server: null })}
+              onEdit={(server) => setServerDialog({ open: true, server })}
+              onDelete={deleteServer}
+              onRefresh={(server) => refreshServer(server.id)}
+              onAction={(server, action) => serverAction(server.id, action)}
+              onBilling={serverBilling}
+              onReorder={reorderServers}
+              probeEnabled={Boolean(overview.probe?.enabled)}
+              defaultPingHours={overview.probe?.ping_hours ?? 6}
+              onOpenProbeSettings={() => {
+                setSettingsTab('integrations')
+                goTo('settings')
+              }}
+              onAddToKeepalive={(server) => {
+                if (keepaliveIds.has(server.id)) {
+                  toast('这台已经在单机保活里了', 'info')
+                  return
+                }
+                openKeepaliveDialog(server)
+              }}
+            />
+          )}
 
-        {view === 'dns' && (
-          <DNSView
-            dns={overview.dns}
-            servers={overview.servers}
-            keepalives={overview.keepalives}
-            groups={overview.groups}
-            balances={overview.balances}
-            owners={owners}
-            busy={busyDns}
-            syncingAll={dnsSyncingAll}
-            onBind={bindDns}
-            onSync={syncDns}
-            onSyncAll={syncAllDns}
-            onAddRecord={addDnsRecord}
-            onToggleRecordType={toggleDnsRecordType}
-            onRemoveRecord={removeDnsRecord}
-            onReorder={reorderDns}
-            onOpenSettings={() => goTo('settings')}
-          />
-        )}
+          {view === 'dns' && (
+            <DNSView
+              dns={overview.dns}
+              servers={overview.servers}
+              keepalives={overview.keepalives}
+              groups={overview.groups}
+              balances={overview.balances}
+              owners={owners}
+              busy={busyDns}
+              syncingAll={dnsSyncingAll}
+              onBind={bindDns}
+              onSync={syncDns}
+              onSyncAll={syncAllDns}
+              onAddRecord={addDnsRecord}
+              onToggleRecordType={toggleDnsRecordType}
+              onRemoveRecord={removeDnsRecord}
+              onReorder={reorderDns}
+              onOpenSettings={() => goTo('settings')}
+            />
+          )}
 
-        {view === 'settings' && settings && (
-          <SettingsView
-            settings={settings}
-            scene={scene}
-            initialTab={settingsTab}
-            onSelectScene={selectScene}
-            onSaved={refreshAfterSave}
-            onDirtyChange={setSettingsDirty}
-          />
-        )}
+          {view === 'settings' && settings && (
+            <SettingsView
+              settings={settings}
+              scene={scene}
+              initialTab={settingsTab}
+              onSelectScene={selectScene}
+              onSaved={refreshAfterSave}
+              onDirtyChange={setSettingsDirty}
+            />
+          )}
+        </Suspense>
 
         <footer className="ink-footer">
           <div className="ink-footer-bar">
@@ -1213,44 +1232,53 @@ export default function App() {
         </footer>
       </main>
 
-      {serverDialog.open && (
-        <ServerDialog
-          server={serverDialog.server}
-          defaultThresholdPercent={Number(settings.traffic_threshold_pct) || 90}
-          probeEnabled={Boolean(settings.probe?.enabled)}
-          onClose={() => setServerDialog({ open: false, server: null })}
-          onSaved={(message) => {
-            setServerDialog({ open: false, server: null })
-            void refreshAfterSave(message)
-          }}
-        />
-      )}
+      <Suspense fallback={null}>
+        {serverDialog.open && (
+          <ServerDialog
+            server={serverDialog.server}
+            defaultThresholdPercent={Number(settings.traffic_threshold_pct) || 90}
+            probeEnabled={Boolean(settings.probe?.enabled)}
+            onClose={() => setServerDialog({ open: false, server: null })}
+            onSaved={(message, newId) => {
+              setServerDialog({ open: false, server: null })
+              void refreshAfterSave(message)
+              if (newId) {
+                void post(`/api/v1/servers/${newId}/refresh`, undefined, SLOW_TIMEOUT_MS)
+                  .then(() => loadAll())
+                  .catch(() => {})
+              }
+            }}
+          />
+        )}
 
-      {groupDialog.open && (
-        <GroupDialog
-          group={groupDialog.group}
-          servers={overview.servers}
-          monthDays={overview.month_days}
-          onClose={() => setGroupDialog({ open: false, group: null })}
-          onKeepaliveCleared={() => void loadAll()}
-          onSaved={(message) => {
-            setGroupDialog({ open: false, group: null })
-            void refreshAfterSave(message)
-          }}
-        />
-      )}
+        {groupDialog.open && (
+          <GroupDialog
+            group={groupDialog.group}
+            servers={overview.servers}
+            owners={owners}
+            monthDays={overview.month_days}
+            onClose={() => setGroupDialog({ open: false, group: null })}
+            onKeepaliveCleared={() => void loadAll()}
+            onSaved={(message) => {
+              setGroupDialog({ open: false, group: null })
+              void refreshAfterSave(message)
+            }}
+          />
+        )}
 
-      {balanceDialog.open && (
-        <BalanceDialog
-          group={balanceDialog.group}
-          servers={overview.servers}
-          onClose={() => setBalanceDialog({ open: false, group: null })}
-          onSaved={(message) => {
-            setBalanceDialog({ open: false, group: null })
-            void refreshAfterSave(message)
-          }}
-        />
-      )}
+        {balanceDialog.open && (
+          <BalanceDialog
+            group={balanceDialog.group}
+            servers={overview.servers}
+            owners={owners}
+            onClose={() => setBalanceDialog({ open: false, group: null })}
+            onSaved={(message) => {
+              setBalanceDialog({ open: false, group: null })
+              void refreshAfterSave(message)
+            }}
+          />
+        )}
+      </Suspense>
 
       {keepalivePicker && (
         <Modal
@@ -1274,16 +1302,16 @@ export default function App() {
           ) : (
             <div className="server-pick-list">
               {overview.servers.map((server) => {
+                // 归属标签：全量归属表优先（含停用组员），再退回后端 managed
+                const display = owners.get(server.id) ?? server.managed ?? null
                 const inKeepalive = keepaliveIds.has(server.id)
                 const inGroup = groupedIds.has(server.id)
                 const blocked = inKeepalive || inGroup
                 const reason = inGroup
-                  ? '已加入联合换班组，一台机器只能进一个组'
+                  ? `已加入${display?.kind === 'balance' ? '流量均衡组' : '联合换班组'}，一台机器只能归一个流程`
                   : inKeepalive
                     ? '已加入单机保活，先移出后再添加'
                     : ''
-                // 归属标签：全量归属表优先（含停用组员），再退回后端 managed
-                const display = owners.get(server.id) ?? server.managed ?? null
                 return (
                   <button
                     type="button"
@@ -1312,16 +1340,18 @@ export default function App() {
       )}
 
       {keepaliveDialog && (
-        <KeepaliveDialog
-          server={keepaliveDialog.server}
-          item={keepaliveDialog.item}
-          onClose={() => setKeepaliveDialog(null)}
-          onSaved={(message) => {
-            setKeepaliveDialog(null)
-            void loadAll()
-            toast(message, 'success')
-          }}
-        />
+        <Suspense fallback={null}>
+          <KeepaliveDialog
+            server={keepaliveDialog.server}
+            item={keepaliveDialog.item}
+            onClose={() => setKeepaliveDialog(null)}
+            onSaved={(message) => {
+              setKeepaliveDialog(null)
+              void loadAll()
+              toast(message, 'success')
+            }}
+          />
+        </Suspense>
       )}
 
       {confirmBox && (

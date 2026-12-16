@@ -55,6 +55,7 @@ function collectDimBoxes(canvas: HTMLCanvasElement): Box[] {
 function followHostLayout(host: Element | null, measure: () => void): () => void {
   if (!host) return () => {}
   let frame = 0
+  let mutTimer = 0
   const soon = () => {
     if (!frame) {
       frame = requestAnimationFrame(() => {
@@ -63,14 +64,24 @@ function followHostLayout(host: Element | null, measure: () => void): () => void
       })
     }
   }
+  const soonThrottled = () => {
+    if (!mutTimer) {
+      mutTimer = window.setTimeout(() => {
+        mutTimer = 0
+        soon()
+      }, 250)
+    }
+  }
   const sized = new ResizeObserver(soon)
   sized.observe(host)
-  const changed = new MutationObserver(soon)
-  changed.observe(host, { childList: true, subtree: true, characterData: true })
+  // 不监听 characterData：数字滚动动画每帧改文本，无需重建字符避让距离场
+  const changed = new MutationObserver(soonThrottled)
+  changed.observe(host, { childList: true, subtree: true })
   return () => {
     sized.disconnect()
     changed.disconnect()
     if (frame) cancelAnimationFrame(frame)
+    if (mutTimer) window.clearTimeout(mutTimer)
   }
 }
 

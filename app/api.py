@@ -813,6 +813,11 @@ def register(app: FastAPI) -> None:
         code = "unauthorized" if exc.status_code == 401 else "request_failed"
         return _error(exc.status_code, code, str(exc.detail))
 
+    @app.exception_handler(aliyun.AliyunError)
+    def _aliyun_error(_request: Request, exc: aliyun.AliyunError):  # noqa: ANN202
+        # AliyunError 文案已由 aliyun._clean_error 脱敏，直接作为 502 返回给前端提示具体原因
+        return _error(502, "aliyun_error", str(exc))
+
     @app.exception_handler(Exception)
     def _unhandled(_request: Request, exc: Exception):  # noqa: ANN202
         # 兜住所有没被上面 handler 接住的异常（阿里云调用、SQLite 锁、出网失败等），
@@ -1032,6 +1037,7 @@ def register(app: FastAPI) -> None:
         server_id: int,
         hours: int = 168,
         range: str = "",  # noqa: A002
+        include_items: int | None = None,
         user: str = Depends(require_admin),  # noqa: ANN202, ARG001
     ):
         clamped = max(1, min(hours, 2160))
@@ -1039,7 +1045,8 @@ def register(app: FastAPI) -> None:
         if rkey not in ("", "24h", "7d", "month", "30d", "90d"):
             raise ValueError("不支持的时间范围，可选 24h / 7d / month / 30d / 90d")
         list_hours = {"24h": 24, "7d": 168, "month": 744, "30d": 720, "90d": 2160}.get(rkey, clamped)
-        items = repo.list_samples(server_id, list_hours)
+        want_items = (include_items == 1) or (include_items is None and rkey == "")
+        items = repo.list_samples(server_id, list_hours) if want_items else []
         srv = repo.get_server(server_id)
         if srv is None:
             return {"items": items, "summary": None}
@@ -1055,9 +1062,12 @@ def register(app: FastAPI) -> None:
             range_key=rkey,
             retain_days=settings.SAMPLE_RETAIN_DAYS,
         )
-        all_servers = repo.list_servers()
-        _, overlays = probe.overview_snapshot(all_servers, config)
-        overlay = overlays.get(int(srv["id"]))
+        overlay = None
+        if config.get("probe_enabled") == "1" and (config.get("probe_url") or "").strip():
+            pool_key = probe._server_pool_key(srv)  # noqa: SLF001
+            peer_servers = [s for s in repo.list_servers() if probe._server_pool_key(s) == pool_key]  # noqa: SLF001
+            _, overlays = probe.overview_snapshot(peer_servers or [srv], config, now_ts=float(now_dt.timestamp()))
+            overlay = overlays.get(int(srv["id"]))
         summary = probe.enrich_traffic_summary(summary, srv, overlay, now_ts=int(now_dt.timestamp()))
         return {"items": items, "summary": summary, "probe": overlay}
 
@@ -1068,7 +1078,7 @@ def register(app: FastAPI) -> None:
         if not enabled:
             return {"enabled": False, "nodes": []}
         nodes = probe.list_cached_nodes()
-        if refresh or not nodes:
+        if refresh or (not nodes and not probe.should_skip_sync_poll()):
             nodes = probe.poll_once(config) or nodes
         return {
             "enabled": True,
