@@ -1944,9 +1944,88 @@ class Engine:
             )
 
         # 5) 停非当班（传统模式 / 已结算班次的稳态纠偏）。物理停机就算停好，不再重发。
+        # 防断流护栏：短时间反复切排班或热回滚残留时，若某台运行中的非当班仍承接着当前 DDNS，
+        # 必须先把 DNS 切回当班并确认成功后再停它（超限机例外，优先保护流量额度）。
         all_stopped = True
+        ddns_hold_ids: set[int] = set()
+        if (
+            ddns_enabled
+            and duty_status == "Running"
+            and has_ip
+            and (settled_before or self._is_zero_downtime(group))
+        ):
+            running_standbys = [
+                s
+                for s in others
+                if int(s["id"]) not in exempt_ids
+                and int(s["id"]) not in unreadable
+                and not _is_stopped_any_mode(s)
+                and s.get("instance_status") not in TRANSIENT_STATUS
+            ]
+            if running_standbys:
+                bound_names = list(repo.dns_records_of(dns.TARGET_GROUP, group_id))
+                for rec_name in repo.dns_records_of(dns.TARGET_SERVER, int(duty["id"])):
+                    if rec_name not in bound_names:
+                        bound_names.append(rec_name)
+                duty_ips = {
+                    ip
+                    for ip in (
+                        str(duty.get("public_ip") or "").strip(),
+                        str(duty.get("public_ipv6") or "").strip(),
+                    )
+                    if ip
+                }
+                live_holders: dict[int, set[str]] = {}
+                for rec_name in bound_names:
+                    rec_row = repo.get_dns_record(rec_name) or {}
+                    last_ip = str(rec_row.get("last_ip") or "").strip()
+                    if not last_ip or last_ip in duty_ips:
+                        continue
+                    for sb in running_standbys:
+                        sb_ips = {
+                            ip
+                            for ip in (
+                                str(sb.get("public_ip") or "").strip(),
+                                str(sb.get("public_ipv6") or "").strip(),
+                            )
+                            if ip
+                        }
+                        if last_ip in sb_ips:
+                            live_holders.setdefault(int(sb["id"]), set()).add(rec_name)
+                if live_holders:
+                    pre_report = self._sync_ddns(
+                        duty,
+                        config,
+                        dns.TARGET_GROUP,
+                        group_id,
+                        verify=True,
+                    )
+                    if dns.is_success(pre_report.status):
+                        if event_id:
+                            repo.add_event_progress(
+                                event_id,
+                                f"已先将 DDNS 切回当班 {duty.get('label')}（{pre_report.detail}），再停非当班",
+                                once=True,
+                            )
+                    else:
+                        for sb in running_standbys:
+                            sb_id = int(sb["id"])
+                            if sb_id in live_holders and not guard.is_over_limit(sb):
+                                ddns_hold_ids.add(sb_id)
+                        if ddns_hold_ids:
+                            self._mark_awaiting(group_id, slot_key)
+                            if event_id:
+                                repo.add_event_progress(
+                                    event_id,
+                                    f"DDNS 切回当班暂未成功（{pre_report.status}），暂缓停非当班以避免断流",
+                                    once=True,
+                                )
+
         for server in others:
             if int(server["id"]) in exempt_ids:
+                continue
+            if int(server["id"]) in ddns_hold_ids:
+                all_stopped = False
                 continue
             if int(server["id"]) in unreadable:
                 # 状态读不到的成员：不下发停机（不知道它现在是什么状态，重发也没用），
@@ -2978,13 +3057,16 @@ class Engine:
             except Exception as exc:  # noqa: BLE001
                 log.warning("回滚拉起旧机失败 server=%s: %s", old_id, exc)
 
-        # 立即强刷 DNS 回旧机（有公网 IP 立刻切回，无需等旧机冷启或停新机）
+        # 立即强刷 DNS 回旧机（有公网 IP 立刻切回，确认成功后再停异常新机以避免断流）
         ddns_text = ""
+        ddns_ok = True
         if config.get("ddns_enabled") == "1" and str(restore_old.get("public_ip") or "").strip():
             rep, _, _ = self._cutover_dns_zero_downtime(
                 group, restore_old, config, slot_key=slot_key, verify=True
             )
             ddns_text = rep.detail
+            if self._group_cutover_records(group, old_id):
+                ddns_ok = dns.is_success(rep.status)
 
         self._quarantine_server(bad_id, quarantine_minutes, now_ts)
         repo.set_flag(f"shift_rollback_lock:{group_id}:{slot_key}")
@@ -2997,12 +3079,16 @@ class Engine:
             repo.set_flag(keep_key)
         else:
             repo.clear_flag(keep_key)
-        if not keep_failed_running and old_running:
+        if not keep_failed_running and old_running and (ddns_ok or guard.is_over_limit(failed_new)):
             try:
                 self._flush_calibration(bad_id)
                 stop_server_by_pref(failed_new, urgent=False, soft_graceful=True)
             except Exception as exc:  # noqa: BLE001
                 log.warning("回滚后停异常新机失败 server=%s: %s", bad_id, exc)
+        elif not keep_failed_running and old_running and not ddns_ok:
+            log.warning(
+                "回滚时 DDNS 切回失败，暂缓停机以避免断流 group=%s bad=%s", group_id, bad_id
+            )
 
         extra_rb: dict[str, Any] = (
             {} if old_running else {"cutover_at": 0, "readiness_ok_at": 0}
@@ -3064,8 +3150,11 @@ class Engine:
             )
             notify.note_notify(event_id, results)
 
-        if old_running:
+        if old_running and ddns_ok:
             self._clear_awaiting(group_id)
+        elif old_running and not ddns_ok:
+            self._mark_awaiting(group_id, slot_key)
+            self._schedule_next_poll(group_id, 5.0, reset_step=True)
         else:
             self._mark_awaiting(group_id, slot_key)
             self._schedule_next_poll(group_id, 3.0, reset_step=True)

@@ -1100,6 +1100,115 @@ class TestZeroDowntimeShift(ZeroDowntimeBase):
         self.assertEqual(old_run.get("phase"), shift.PHASE_SETTLED)
         self.assertEqual(int(old_run.get("draining_server_id") or 0), 0)
 
+    def test_10_ddns_synced_before_stopping_standby_and_rollback_guard(self) -> None:
+        """短时间连续翻转排班或热回滚 DDNS 失败时，绝不在域名仍指向旧机时先把它停掉。"""
+        from unittest import mock
+        s1 = self._add_server("HK-1", "i-hk-ddns-1", ip="203.0.113.1", status="Running", traffic=100.0)
+        s2 = self._add_server("HK-2", "i-hk-ddns-2", ip="203.0.113.2", status="Running", traffic=78.0)
+        repo.set_settings({"ddns_enabled": "1", "ddns_provider": "cloudflare", "ddns_cf_token": "tok", "ddns_records": '["hk.example.com"]'})
+        dns.sync_registry(repo.get_settings())
+        gid = repo.upsert_group(
+            {
+                "name": "香港双机",
+                "enabled": True,
+                "failover_enabled": True,
+                "cycle": "day",
+                "pipeline_mode": "zero_downtime",
+                "prewarm_sec": 180,
+                "drain_sec": 120,
+                "health_check": {"type": "none"},
+                "members": [
+                    {"server_id": s1, "hours": 24, "enabled": True},
+                    {"server_id": s2, "hours": 24, "enabled": True},
+                ],
+            }
+        )
+        repo.bind_dns_record("hk.example.com", dns.TARGET_GROUP, gid)
+
+        now_ts = time.time()
+        tz = owners._timezone("Asia/Shanghai")
+        now_dt = dt.datetime.fromtimestamp(now_ts, tz)
+        group = repo.get_group(gid) or {}
+        picked = shift.actual_duty(group, now_ts)
+        assert picked is not None
+        duty_id = int(picked[0]["server_id"])
+        standby_id = s2 if duty_id == s1 else s1
+        duty_ip = "203.0.113.1" if duty_id == s1 else "203.0.113.2"
+        standby_ip = "203.0.113.2" if duty_id == s1 else "203.0.113.1"
+        slot_key = str(picked[1])
+
+        repo.set_dns_state("hk.example.com", standby_ip, "✅ 已同步")
+        repo.upsert_run(gid, slot_key, phase=shift.PHASE_SETTLED, duty_server_id=duty_id)
+
+        # Case A: 稳态纠偏时 DDNS 仍指着非当班机 -> 必须先切回 DDNS 成功，再下发停机
+        call_order: list[str] = []
+
+        def fake_sync_ok(srv, cfg, kind, tid, ip=None, verify=False):  # noqa: ARG001
+            call_order.append("ddns")
+            repo.set_dns_state("hk.example.com", duty_ip, "✅ 已同步")
+            return dns.DDNSReport(
+                detail=f"hk.example.com：{standby_ip} → {duty_ip}",
+                brief="✅ 已更新",
+                status="✅ 已同步",
+            )
+
+        def fake_stop_track(srv, *args, **kwargs):  # noqa: ARG001
+            rec = repo.get_dns_record("hk.example.com") or {}
+            self.assertEqual(rec.get("last_ip"), duty_ip, "停非当班前 DDNS 必须已切回当班 IP")
+            call_order.append(f"stop:{int(srv['id'])}")
+            return "StopCharging"
+
+        with (
+            mock.patch.object(shift, "parallel_refresh", return_value={}),
+            mock.patch.object(shift.engine, "_sync_ddns", side_effect=fake_sync_ok),
+            mock.patch.object(shift, "stop_server_by_pref", side_effect=fake_stop_track),
+        ):
+            shift.engine.reconcile_group(repo.get_group(gid) or {}, repo.get_settings(), now_dt, now_ts)
+        self.assertEqual(call_order, ["ddns", f"stop:{standby_id}"])
+
+        # Case B: DDNS 切回失败且非当班未超限 -> 暂缓停机，保持加速等待重试
+        repo.set_dns_state("hk.example.com", standby_ip, "✅ 已同步")
+        repo.upsert_run(gid, slot_key, phase=shift.PHASE_SETTLED, duty_server_id=duty_id)
+        shift.engine._clear_awaiting(gid)
+        fail_report = dns.DDNSReport(
+            detail="hk.example.com：更新失败",
+            brief="❌ 更新失败",
+            status="❌ 更新失败",
+        )
+        with (
+            mock.patch.object(shift, "parallel_refresh", return_value={}),
+            mock.patch.object(shift.engine, "_sync_ddns", return_value=fail_report),
+            mock.patch.object(shift, "stop_server_by_pref") as mock_stop,
+        ):
+            res = shift.engine.reconcile_group(repo.get_group(gid) or {}, repo.get_settings(), now_dt, now_ts)
+        mock_stop.assert_not_called()
+        self.assertFalse(res.get("ready"))
+        self.assertIn(gid, shift.engine._awaiting)
+
+        # Case C: 热回滚时 DDNS 回写失败且 failed_new 未超限 -> 不提前停机、不关闭加速通道
+        shift.engine._clear_awaiting(gid)
+        srv_duty = repo.get_server(duty_id, decrypt_secret=True) or {}
+        srv_standby = repo.get_server(standby_id, decrypt_secret=True) or {}
+        with (
+            mock.patch.object(shift.engine, "_cutover_dns_zero_downtime", return_value=(fail_report, False, 60)),
+            mock.patch.object(shift, "stop_server_by_pref") as mock_rb_stop,
+        ):
+            shift.engine._execute_hot_rollback(
+                group=repo.get_group(gid) or {},
+                config=repo.get_settings(),
+                slot_key=slot_key,
+                now_ts=now_ts,
+                failed_new=srv_standby,
+                restore_old=srv_duty,
+                event_id=0,
+                reason="test_ddns_fail",
+                quarantine_minutes=15,
+                keep_failed_running=False,
+                notify_enabled=False,
+            )
+        mock_rb_stop.assert_not_called()
+        self.assertIn(gid, shift.engine._awaiting)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
